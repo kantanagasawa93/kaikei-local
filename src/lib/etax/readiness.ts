@@ -11,6 +11,8 @@
  */
 
 import { db } from "@/lib/localDb";
+import { countUnclassifiedLines } from "@/lib/account-reassign";
+import { countDateReviewRows } from "@/lib/date-review";
 
 export type CheckStatus = "ok" | "warning" | "error";
 
@@ -243,6 +245,31 @@ export async function checkReadiness(
     // 0 件は「ok」項目を増やすとリストが長くなるので非表示
   } catch {
     /* silent */
+  }
+
+  // Round 35: 未分類 (999) の明細 — 売上にも経費にも集計されないので、申告の数字が合わなくなる
+  const unclassified = await countUnclassifiedLines({ from: start, to: end });
+  if (unclassified > 0) {
+    checks.push({
+      id: "unclassified_lines",
+      label: "未分類の明細",
+      status: "error",
+      detail: `${unclassified} 行 — 売上にも経費にも集計されていません。正しい勘定科目へ付け替えてください`,
+      href: "/review?tab=unclassified",
+    });
+  }
+
+  // Round 35: 日付が怪しい領収書の仕訳 (年の読み違いで、別の年に入っているかもしれない)。
+  // 「別の年に入ってしまった」ものを探すので、対象年では絞らない
+  const suspiciousDates = await countDateReviewRows();
+  if (suspiciousDates > 0) {
+    checks.push({
+      id: "suspicious_dates",
+      label: "日付が怪しい仕訳",
+      status: "warning",
+      detail: `${suspiciousDates} 件 — 撮影日や本文と年が合いません。別の年に入っていないか確認`,
+      href: "/review?tab=dates",
+    });
   }
 
   // 5) 最終仕訳日が前年 12 月以前 (= 当年に何も入力されていない) なら警告

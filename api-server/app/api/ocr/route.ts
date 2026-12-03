@@ -7,31 +7,11 @@ import {
 } from "@/lib/license";
 import { classifyGeminiFailure, type GeminiFailureCode } from "@/lib/gemini-errors";
 import { GEMINI_MODEL, extractionGenerationConfig } from "@/lib/gemini-config";
+import { buildReceiptSystemPrompt } from "@/lib/ocr-prompt";
 
 // 約30秒タイムアウト
 export const maxDuration = 30;
 export const runtime = "nodejs";
-
-const SYSTEM_PROMPT = `あなたは日本の領収書・レシートの読み取りアシスタントです。
-画像から以下の情報を正確に抽出してJSON形式で返してください。
-
-{
-  "vendor_name": "店名・取引先名",
-  "amount": 金額（税込の合計金額、数値のみ。円マークやカンマは不要）,
-  "date": "YYYY-MM-DD形式の日付",
-  "items": [
-    { "name": "品目名", "price": 価格（税込、数値のみ。読めなければ null） }
-  ],
-  "tax_amount": 消費税額（わかる場合、数値のみ）,
-  "raw_text": "画像内の主要なテキストをそのまま書き起こし"
-}
-
-注意:
-- 金額が読み取れない場合は null
-- 日付が読み取れない場合は null（和暦は西暦に変換）
-- 品目は主要なもののみ（最大8つ）。明細単位に金額が読めるなら必ず price も埋める
-- 全品目の price 合計が amount と一致することが理想（端数で1〜2円ずれても可）
-- JSONのみ出力。説明文は不要`;
 
 function corsHeaders() {
   return {
@@ -196,7 +176,8 @@ export async function POST(req: NextRequest) {
   try {
     const text = await callGemini(
       apiKey,
-      SYSTEM_PROMPT,
+      // 今日の日付を入れるので、リクエストごとに組み立てる (lib/ocr-prompt.ts)
+      buildReceiptSystemPrompt(),
       "この領収書の内容を読み取ってください。",
       body.image,
       body.media_type,

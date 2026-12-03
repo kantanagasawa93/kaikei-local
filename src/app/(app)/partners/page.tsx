@@ -26,6 +26,12 @@ import { supabase } from "@/lib/supabase";
 import { toast } from "@/lib/toast";
 import type { Partner } from "@/types";
 import { confirmDialog } from "@/lib/confirm";
+import { AccountSelect } from "@/components/account-select";
+import {
+  PARTNER_DEFAULT_SOURCE_AUTO,
+  PARTNER_DEFAULT_SOURCE_USER,
+  getAccountByCode,
+} from "@/lib/accounts";
 
 const AUTO_LEARNED_TAG = "[auto-learned]";
 
@@ -45,6 +51,8 @@ type PartnerForm = {
   postal_code: string;
   address: string;
   notes: string;
+  /** 利用者が決めた既定の勘定科目 ("" = 決めていない) */
+  default_account_code: string;
 };
 
 const empty: PartnerForm = {
@@ -58,7 +66,17 @@ const empty: PartnerForm = {
   postal_code: "",
   address: "",
   notes: "",
+  default_account_code: "",
 };
+
+/**
+ * 利用者がこの取引先に決めた既定科目 (無ければ "")。
+ * 旧バージョンが当て推量で保存したもの (default_account_source = 'auto') は、決めたものとして扱わない。
+ */
+function decidedAccountCode(p: Partner): string {
+  if (!p.default_account_code || p.default_account_source === PARTNER_DEFAULT_SOURCE_AUTO) return "";
+  return p.default_account_code;
+}
 
 export default function PartnersPage() {
   const [partners, setPartners] = useState<Partner[]>([]);
@@ -67,6 +85,8 @@ export default function PartnersPage() {
   const [form, setForm] = useState<PartnerForm>(empty);
   // Round 28: 編集対象の partner id (null なら新規登録)
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** 編集を開いた時点の既定科目 (変えた時だけ保存するため) */
+  const [initialAccountCode, setInitialAccountCode] = useState("");
   const [saving, setSaving] = useState(false);
   // Round 22 ⓑ: auto-learned のみ表示するフィルタ + bulk select
   const [autoOnly, setAutoOnly] = useState(false);
@@ -171,12 +191,15 @@ export default function PartnersPage() {
       postal_code: p.postal_code ?? "",
       address: p.address ?? "",
       notes: p.notes ?? "",
+      default_account_code: decidedAccountCode(p),
     });
+    setInitialAccountCode(decidedAccountCode(p));
     setOpen(true);
   }
 
   function openNew() {
     setEditingId(null);
+    setInitialAccountCode("");
     setForm(empty);
     setOpen(true);
   }
@@ -190,7 +213,7 @@ export default function PartnersPage() {
   async function handleSave() {
     if (!form.name) return;
     setSaving(true);
-    const payload = {
+    const payload: Record<string, unknown> = {
       name: form.name,
       name_kana: form.name_kana || null,
       registered_number: form.registered_number || null,
@@ -202,14 +225,23 @@ export default function PartnersPage() {
       address: form.address || null,
       notes: form.notes || null,
     };
+    // 既定の科目は、変えた時だけ保存する (出所を「利用者が決めた」にする)。
+    // 触っていない時は、旧バージョンが入れた値も含めてそのままにする
+    if (form.default_account_code !== initialAccountCode) {
+      payload.default_account_code = form.default_account_code || null;
+      payload.default_account_source = form.default_account_code ? PARTNER_DEFAULT_SOURCE_USER : null;
+    }
     try {
+      // localDb は失敗しても例外を投げないので、error を見る
       if (editingId) {
         // 編集モード: UPDATE
-        await supabase.from("partners").update(payload).eq("id", editingId);
+        const { error } = await supabase.from("partners").update(payload).eq("id", editingId);
+        if (error) throw error;
         toast.success(`「${form.name}」を更新しました`);
       } else {
         // 新規登録モード: INSERT
-        await supabase.from("partners").insert(payload);
+        const { error } = await supabase.from("partners").insert(payload);
+        if (error) throw error;
         toast.success(`「${form.name}」を登録しました`);
       }
     } catch (e) {
@@ -417,10 +449,22 @@ export default function PartnersPage() {
                               auto-learned
                             </Badge>
                           )}
+                          {decidedAccountCode(p) && (
+                            <Badge
+                              variant="outline"
+                              className="text-[10px]"
+                              title="この取引先の領収書を読み取った時に、最初に入る科目"
+                            >
+                              既定: {getAccountByCode(decidedAccountCode(p))?.name ?? decidedAccountCode(p)}
+                            </Badge>
+                          )}
                           {/* Round 25 ⓐ: 使用回数 Badge (0 回 = 削除候補) */}
                           {(() => {
                             const count = usageMap[p.id] ?? 0;
                             if (count === 0) {
+                              // 領収書の科目を決めてある取引先は、仕訳がまだ無くても役目がある
+                              // (次に同じ店の領収書を読んだ時にその科目になる) ので、削除候補として出さない
+                              if (decidedAccountCode(p)) return null;
                               return (
                                 <Badge
                                   variant="outline"
@@ -549,6 +593,31 @@ export default function PartnersPage() {
                 />
                 仕入先
               </label>
+            </div>
+            <div>
+              <Label>領収書の既定の科目</Label>
+              <div className="flex items-center gap-2">
+                <div className="flex-1">
+                  <AccountSelect
+                    value={form.default_account_code || undefined}
+                    onValueChange={(code) => setForm({ ...form, default_account_code: code })}
+                    placeholder="決めていない (店名から推定)"
+                  />
+                </div>
+                {form.default_account_code && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setForm({ ...form, default_account_code: "" })}
+                  >
+                    外す
+                  </Button>
+                )}
+              </div>
+              <p className="mt-1 text-xs text-muted-foreground">
+                この取引先の領収書を読み取った時に、最初に入る科目です。
+              </p>
             </div>
             <div>
               <Label>メール</Label>

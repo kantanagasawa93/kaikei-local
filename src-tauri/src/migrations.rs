@@ -654,3 +654,24 @@ END;
 pub const SCHEMA_V15_SQL: &str = r#"
 ALTER TABLE photo_inbox ADD COLUMN source_deleted_at TEXT;
 "#;
+
+/// v16: partners.default_account_source — 取引先の既定科目を「誰が決めたか」。
+///
+///   'user' = 利用者が自分で選んだ (科目のまとめ直し画面など)
+///   'auto' = v0.3.6 以前の自動学習が、キーワードの当て推量で保存したもの
+///   NULL   = 既定科目なし
+///
+/// v0.3.6 までは、領収書を自動で仕訳にした時の科目 (キーワードの当て推量) を、そのまま
+/// 取引先の既定科目として保存していた。既定科目は次回から最優先で使われるので、
+/// 一度まちがった科目が付くと、同じ店の領収書がすべて同じ科目になっていた。
+/// このバージョンまでに保存された既定科目は、画面から設定する手段が無かったので
+/// すべて当て推量である → 'auto' の印を付け、科目の候補には使わないようにする。
+/// 値そのものは消さない (取引先一覧で「自動で付いていた科目」として見られる)。
+pub const SCHEMA_V16_SQL: &str = r#"
+ALTER TABLE partners ADD COLUMN default_account_source TEXT;
+
+UPDATE partners
+   SET default_account_source = 'auto'
+ WHERE default_account_code IS NOT NULL
+   AND default_account_code <> '';
+"#;

@@ -122,6 +122,8 @@ export function AccountSelect({
       if (a) choose(a);
     } else if (e.key === "Escape") {
       e.preventDefault();
+      // ダイアログの中で使われている時に、Esc で一覧だけを閉じる (ダイアログごと閉じない)
+      e.stopPropagation();
       setOpen(false);
     }
   };

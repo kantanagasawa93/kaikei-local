@@ -1,5 +1,5 @@
 import Tesseract from "tesseract.js";
-import { suggestAccount } from "./accounts";
+import { suggestAccountFromReceipt } from "./accounts";
 import type { OcrResult } from "@/types";
 
 export async function processReceiptImage(imageSource: string | File): Promise<OcrResult> {
@@ -33,7 +33,8 @@ export async function processReceiptImage(imageSource: string | File): Promise<O
   const amount = extractAmount(text);
   const date = extractDate(text);
   const vendorName = extractVendorName(text);
-  const suggestion = suggestAccount(text);
+  // 科目の候補は店名からだけ引く (本文全体に当てると、定型文で科目が決まってしまう)
+  const suggestion = suggestAccountFromReceipt(vendorName, []);
 
   return {
     raw_text: text,
@@ -42,6 +43,7 @@ export async function processReceiptImage(imageSource: string | File): Promise<O
     date,
     suggested_account_code: suggestion?.code ?? null,
     suggested_account_name: suggestion?.name ?? null,
+    suggested_account_source: suggestion ? "keyword" : null,
   };
 }
 

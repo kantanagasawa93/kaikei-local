@@ -1,0 +1,85 @@
+"use client";
+
+/**
+ * 帳簿の見直し。
+ *
+ * 自動で付いた科目と日付を、あとからまとめて直すための画面:
+ *   - 取引先ごと: 同じ店の領収書の科目を、まとめて付け替える / 事業用でないものを外す
+ *   - 未分類: 他社ソフトから取り込んで科目が決まらなかった明細を、元の科目名ごとに付け替える
+ *   - 日付: 年を読み違えた領収書の日付を直す
+ *
+ * タブは ?tab=accounts|unclassified|dates で指定できる (確定申告・ダッシュボードの警告からのリンク用)。
+ * static export なので useSearchParams ではなく window.location.search を読む。
+ */
+
+import { useCallback, useEffect, useState } from "react";
+import { countUnclassifiedLines } from "@/lib/account-reassign";
+import { countDateReviewRows } from "@/lib/date-review";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { DateReviewTab } from "@/components/review/DateReviewTab";
+import { ReassignTab } from "@/components/review/ReassignTab";
+
+type TabKey = "accounts" | "unclassified" | "dates";
+const TAB_KEYS: readonly TabKey[] = ["accounts", "unclassified", "dates"];
+
+export default function ReviewPage() {
+  const [tab, setTab] = useState<TabKey>("accounts");
+  const [counts, setCounts] = useState<{ unclassified: number; dates: number } | null>(null);
+
+  const refreshCounts = useCallback(async () => {
+    // 「未分類」の基準は一覧と同じ (科目表に無い科目すべて。999 だけではない)
+    const [unclassified, dates] = await Promise.all([countUnclassifiedLines(), countDateReviewRows()]);
+    setCounts({ unclassified, dates });
+  }, []);
+
+  useEffect(() => {
+    void (async () => {
+      const requested = new URLSearchParams(window.location.search).get("tab");
+      if (requested && (TAB_KEYS as readonly string[]).includes(requested)) setTab(requested as TabKey);
+      await refreshCounts();
+    })();
+  }, [refreshCounts]);
+
+  const countBadge = (n: number | undefined) =>
+    n ? (
+      <Badge variant="secondary" className="ml-1.5">
+        {n.toLocaleString("ja-JP")}
+      </Badge>
+    ) : null;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold">帳簿の見直し</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          自動で付いた科目と日付を、まとめて確かめて直します。どれを経費にするかは、ここであなたが決めます。
+        </p>
+      </div>
+
+      <Tabs value={tab} onValueChange={(v) => v && setTab(v as TabKey)}>
+        <TabsList>
+          <TabsTrigger value="accounts">取引先ごとの科目</TabsTrigger>
+          <TabsTrigger value="unclassified">
+            未分類
+            {countBadge(counts?.unclassified)}
+          </TabsTrigger>
+          <TabsTrigger value="dates">
+            日付
+            {countBadge(counts?.dates)}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="accounts">
+          <ReassignTab mode="partner" onChanged={refreshCounts} />
+        </TabsContent>
+        <TabsContent value="unclassified">
+          <ReassignTab mode="unclassified" onChanged={refreshCounts} />
+        </TabsContent>
+        <TabsContent value="dates">
+          <DateReviewTab onChanged={refreshCounts} />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}

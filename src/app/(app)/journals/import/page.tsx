@@ -391,8 +391,11 @@ export default function JournalImportPage() {
               ))}
             </ul>
             <p className="text-xs">
-              「未分類」で登録された明細は、売上・経費の集計や確定申告の計算に入りません。
-              仕訳帳で該当の仕訳を開き、正しい勘定科目を選び直してください。
+              「未分類」で登録された明細は、売上・経費の集計や確定申告の計算に入りません。{" "}
+              <Link href="/review?tab=unclassified" className="font-medium underline underline-offset-4">
+                帳簿の見直し
+              </Link>
+              で、元の科目名ごとにまとめて正しい勘定科目へ付け替えられます。
             </p>
           </CardContent>
         </Card>

@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -218,7 +219,7 @@ export default function TaxReturnPage() {
       nextWarnings.push(
         `勘定科目が未分類の明細が ${total}件あり、売上にも経費にも集計されていません: ${names}` +
           `${unclassified.size > 6 ? " ほか" : ""}。` +
-          "他のソフトから取り込んだ仕訳で科目名が一致しなかったものです。仕訳帳で正しい勘定科目を選び直してから、もう一度計算してください。",
+          "他のソフトから取り込んだ仕訳で科目名が一致しなかったものです。「帳簿の見直し」で正しい勘定科目へ付け替えてから、もう一度計算してください。",
       );
     }
 
@@ -356,6 +357,11 @@ export default function TaxReturnPage() {
               <li key={i}>{w}</li>
             ))}
           </ul>
+          {warnings.some((w) => w.includes("未分類")) && (
+            <Link href="/review?tab=unclassified" className="inline-block font-medium underline underline-offset-4">
+              未分類の明細を、元の科目名ごとにまとめて付け替える →
+            </Link>
+          )}
         </div>
       )}
 

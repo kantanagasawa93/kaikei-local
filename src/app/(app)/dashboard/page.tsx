@@ -26,6 +26,8 @@ import { toast } from "@/lib/toast";
 import { CheckCircle2, AlertCircle, Repeat } from "lucide-react";
 
 import { todayLocal } from "@/lib/date-utils";
+import { countUnclassifiedLines } from "@/lib/account-reassign";
+import { countDateReviewRows } from "@/lib/date-review";
 interface Stats {
   receiptCount: number;
   journalCount: number;
@@ -59,6 +61,8 @@ export default function DashboardPage() {
   const [availableYears, setAvailableYears] = useState<number[]>([]);
   // Round 24 ㊟: 要確認の仕訳件数 (今年度)
   const [incompleteCount, setIncompleteCount] = useState(0);
+  // Round 35: 帳簿の見直しが要るもの (日付が怪しい仕訳・未分類の明細)
+  const [reviewHints, setReviewHints] = useState({ dates: 0, unclassified: 0 });
   // Round 25 ㊠: 確定申告期の準備状況
   const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
   // Round 27 ㊤: 定期取引候補
@@ -75,6 +79,10 @@ export default function DashboardPage() {
     void checkReadiness().then((r) => {
       if (r.inWindow) setReadiness(r);
     });
+    // Round 35: 帳簿の見直しへの案内
+    void Promise.all([countDateReviewRows(), countUnclassifiedLines()]).then(([dates, unclassified]) =>
+      setReviewHints({ dates, unclassified }),
+    );
     // Round 27 ㊤: 定期取引候補
     void detectRecurringCandidates().then(setRecurring);
     // Round 28 ㊦: ルール済み判定
@@ -548,6 +556,35 @@ export default function DashboardPage() {
                 <p className="text-xs text-amber-800 mt-0.5">
                   金額が 0 / 摘要が「不明」など、確定申告前に確認すべき仕訳。
                   クリックで一覧へ。
+                </p>
+              </div>
+              <span className="text-amber-700 text-sm">→</span>
+            </CardContent>
+          </Card>
+        </Link>
+      )}
+
+      {/* Round 35: 帳簿の見直しへの案内 (該当がある時だけ表示) */}
+      {(reviewHints.dates > 0 || reviewHints.unclassified > 0) && (
+        <Link href={reviewHints.dates > 0 ? "/review?tab=dates" : "/review?tab=unclassified"} className="block">
+          <Card className="border-amber-300 bg-amber-50 hover:bg-amber-100 transition-colors cursor-pointer">
+            <CardContent className="flex items-center gap-3 py-4">
+              <AlertTriangle className="h-5 w-5 text-amber-600 flex-shrink-0" />
+              <div className="flex-1">
+                <p className="font-medium text-amber-900">
+                  帳簿の見直し:{" "}
+                  {[
+                    reviewHints.dates > 0 ? `日付が怪しい仕訳 ${reviewHints.dates.toLocaleString("ja-JP")} 件` : null,
+                    reviewHints.unclassified > 0
+                      ? `未分類の明細 ${reviewHints.unclassified.toLocaleString("ja-JP")} 行`
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join("・")}
+                </p>
+                <p className="text-xs text-amber-800 mt-0.5">
+                  年を読み違えた領収書は別の年に入り、未分類の明細は売上にも経費にも集計されません。
+                  クリックでまとめて直せます。
                 </p>
               </div>
               <span className="text-amber-700 text-sm">→</span>

@@ -23,6 +23,7 @@ import {
   Plus,
   Search,
   Smartphone,
+  ListChecks,
 } from "lucide-react";
 
 type Command = {
@@ -59,6 +60,7 @@ export function CommandPalette() {
     { id: "dashboard", label: "ダッシュボード", icon: LayoutDashboard, action: () => navigate("/dashboard"), keywords: ["ダッシュ", "ホーム", "dashboard"] },
     { id: "receipts", label: "領収書一覧", icon: Receipt, action: () => navigate("/receipts"), keywords: ["領収書", "レシート", "receipts"] },
     { id: "journals", label: "仕訳帳", icon: BookOpen, action: () => navigate("/journals"), keywords: ["仕訳", "帳簿", "journals"] },
+    { id: "review", label: "帳簿の見直し", description: "科目をまとめて付け替える・日付を直す", icon: ListChecks, action: () => navigate("/review"), keywords: ["見直し", "科目", "付け替え", "未分類", "日付", "review"] },
     { id: "invoices", label: "請求書一覧", icon: FileSignature, action: () => navigate("/invoices"), keywords: ["請求書", "invoices"] },
     { id: "reports", label: "月次推移レポート", icon: BarChart3, action: () => navigate("/reports"), keywords: ["レポート", "月次", "推移", "reports", "PL", "BS"] },
     { id: "bank-accounts", label: "口座・クレカ", icon: Landmark, action: () => navigate("/bank-accounts"), keywords: ["口座", "銀行", "bank"] },

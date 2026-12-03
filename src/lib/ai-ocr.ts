@@ -3,7 +3,11 @@
  * ユーザはライセンスキーを入力して、サーバ側で API コスト・制限を管理する。
  */
 
-import { suggestAccount } from "@/lib/accounts";
+import {
+  classifyAccountCode,
+  resolveAccountByName,
+  suggestAccountFromReceipt,
+} from "@/lib/accounts";
 import { extractOcrFields, type PartialOcrFields } from "@/lib/partial-json";
 import type { OcrResult, OcrItem } from "@/types";
 
@@ -38,9 +42,29 @@ function normalizeOcrItems(raw: unknown): OcrItem[] {
   return out;
 }
 
-/** items 配列から組合わせるテキスト (suggestAccount への入力用) */
-function itemsToCombinedText(items: OcrItem[]): string {
-  return items.map((it) => (typeof it === "string" ? it : it.name)).join(" ");
+/**
+ * 読み取り結果から科目の候補を作る。
+ *   - サーバ (AI) が科目を答えていて、それが経費 (または仕入) の科目ならそれ → "ai"
+ *   - 無ければ店名・品目名の辞書 → "keyword"
+ *
+ * 領収書の本文 (raw_text) は見ない。以前は「店名 + 品目 + 本文」をまとめてキーワードに
+ * 当てていたため、本文の定型文 (本日・日本・印紙税申告納付…) で科目が決まっていた。
+ * 古いサーバは account を返さないので、その時は辞書だけで決まる。
+ */
+export function suggestAccountFromOcr(
+  vendorName: string | null,
+  items: OcrItem[],
+  aiAccount: unknown,
+): { code: string; name: string; source: "ai" | "keyword" } | null {
+  if (typeof aiAccount === "string" && aiAccount.trim()) {
+    const resolved = resolveAccountByName(aiAccount);
+    const kind = resolved ? classifyAccountCode(resolved.code) : null;
+    if (resolved && (kind === "expense" || kind === "cogs")) {
+      return { ...resolved, source: "ai" };
+    }
+  }
+  const byKeyword = suggestAccountFromReceipt(vendorName, items);
+  return byKeyword ? { ...byKeyword, source: "keyword" } : null;
 }
 
 // デフォルトのAPIベース。
@@ -179,18 +203,19 @@ export async function ocrWithClaude(
 
   const json = await response.json();
 
-  // 勘定科目を推測
+  // 勘定科目の候補 (AI の答え → 店名・品目名の辞書)
   const items = normalizeOcrItems(json.items);
-  const combinedText = [json.vendor_name || "", itemsToCombinedText(items), json.raw_text || ""].join(" ");
-  const suggested = suggestAccount(combinedText);
+  const vendorName: string | null = json.vendor_name || null;
+  const suggested = suggestAccountFromOcr(vendorName, items, json.account);
 
   const result = {
     raw_text: json.raw_text || "",
-    vendor_name: json.vendor_name || null,
+    vendor_name: vendorName,
     amount: toAmount(json.amount),
     date: json.date || null,
     suggested_account_code: suggested?.code || null,
     suggested_account_name: suggested?.name || null,
+    suggested_account_source: suggested?.source ?? null,
     items, // Round 7 ㊐ + Round 8 ㊕: 仕訳分割で参照 (price 付き対応)
     usage: json.usage,
   };
@@ -291,20 +316,17 @@ export async function ocrWithClaudeStream(
   }
 
   const items = normalizeOcrItems(finalParsed.items);
-  const combinedText = [
-    (finalParsed.vendor_name as string) || "",
-    itemsToCombinedText(items),
-    (finalParsed.raw_text as string) || "",
-  ].join(" ");
-  const suggested = suggestAccount(combinedText);
+  const vendorName = (finalParsed.vendor_name as string) || null;
+  const suggested = suggestAccountFromOcr(vendorName, items, finalParsed.account);
 
   const result = {
     raw_text: (finalParsed.raw_text as string) || "",
-    vendor_name: (finalParsed.vendor_name as string) || null,
+    vendor_name: vendorName,
     amount: toAmount(finalParsed.amount),
     date: (finalParsed.date as string) || null,
     suggested_account_code: suggested?.code || null,
     suggested_account_name: suggested?.name || null,
+    suggested_account_source: suggested?.source ?? null,
     items, // Round 7 ㊐ + Round 8 ㊕
     usage,
   };

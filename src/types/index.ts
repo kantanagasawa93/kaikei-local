@@ -62,6 +62,11 @@ export interface Partner {
   postal_code: string | null;
   address: string | null;
   default_account_code: string | null;
+  /**
+   * 既定科目の出所 (migration v16)。"user" = 利用者が決めた / "auto" = v0.3.6 以前の
+   * 自動学習が当て推量で保存したもの (科目の候補には使わない)。
+   */
+  default_account_source?: string | null;
   notes: string | null;
   created_at: string;
 }
@@ -233,6 +238,12 @@ export interface OcrResult {
   date: string | null;
   suggested_account_code: string | null;
   suggested_account_name: string | null;
+  /**
+   * suggested_account_* の出所。"ai" = AI 読み取りが答えた科目 / "keyword" = 店名・品目名の辞書。
+   * 無い (undefined) のは v0.3.6 以前に保存された読み取り結果で、その科目は
+   * 「領収書の本文全体へのキーワード一致」なので信用しない。
+   */
+  suggested_account_source?: "ai" | "keyword" | null;
   /**
    * AI OCR が返す品目一覧。
    * 旧形式: ["コーヒー", "ノート"]  (Round 7 ㊐)

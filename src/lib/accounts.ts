@@ -81,92 +81,403 @@ export const DEFAULT_ACCOUNTS: Account[] = [
   { code: "699", name: "雑費",         category: "expense", name_en: "Miscellaneous",     is_default: true },
 ];
 
-// キーワード → 勘定科目コードのマッピング（自動推測の初期辞書）
-const KEYWORD_MAP: { keywords: string[]; account_code: string }[] = [
-  { keywords: ["タクシー", "JR", "電車", "バス", "Suica", "PASMO", "新幹線", "飛行機", "航空", "ANA", "JAL", "定期"], account_code: "604" },
-  { keywords: ["ドコモ", "ソフトバンク", "au", "KDDI", "NTT", "AWS", "Google Cloud", "Azure", "サーバー", "ドメイン", "レンタルサーバ", "インターネット", "Wi-Fi", "携帯"], account_code: "605" },
-  { keywords: ["Amazon", "アマゾン", "文房具", "コピー用紙", "トナー", "USB", "充電", "ケーブル", "電池", "100均", "ダイソー", "セリア"], account_code: "610" },
-  { keywords: ["居酒屋", "レストラン", "焼肉", "寿司", "飲み会", "宴会", "バー", "ビール", "ワイン", "お中元", "お歳暮", "ギフト"], account_code: "607" },
-  { keywords: ["家賃", "マンション", "オフィス", "事務所", "駐車場", "レンタルオフィス", "コワーキング"], account_code: "616" },
-  { keywords: ["電気", "ガス", "水道", "東京電力", "東京ガス", "関西電力", "光熱費"], account_code: "603" },
-  { keywords: ["広告", "Google Ads", "Facebook広告", "チラシ", "名刺", "看板", "SNS広告"], account_code: "606" },
-  { keywords: ["振込手数料", "ATM手数料", "PayPal", "Stripe", "決済手数料", "仲介手数料"], account_code: "622" },
-  { keywords: ["外注", "クラウドワークス", "ランサーズ", "ココナラ", "業務委託", "デザイン依頼"], account_code: "614" },
-  { keywords: ["宅急便", "ゆうパック", "ヤマト", "佐川", "送料", "配送", "郵便"], account_code: "602" },
-  { keywords: ["保険", "損害保険", "生命保険", "火災保険"], account_code: "608" },
-  { keywords: ["修理", "修繕", "メンテナンス", "リフォーム"], account_code: "609" },
-  { keywords: ["書籍", "本", "雑誌", "新聞", "サブスクリプション", "Kindle", "日経", "技術書"], account_code: "620" },
-  { keywords: ["カフェ", "スターバックス", "ドトール", "タリーズ", "コメダ", "会議室", "打ち合わせ"], account_code: "621" },
-  { keywords: ["印紙", "収入印紙", "固定資産税", "自動車税", "住民税", "所得税", "国民年金", "国民健康保険"], account_code: "601" },
+// ---------------------------------------------------------------------------
+// 科目の当て推量 (店名・品目名・明細の摘要 → 勘定科目)
+// ---------------------------------------------------------------------------
+
+/**
+ * キーワード → 勘定科目の辞書 (当て推量の初期値)。
+ *
+ * 当てる相手は「店名」「品目名」「銀行・カード明細の摘要」のような短い文字列だけ。
+ * 領収書の本文全体には当てない。以前は本文全体に部分一致で当てていたため、
+ *   - 「本」(日本・本日・本体価格) → 新聞図書費
+ *   - 「印紙」(レシートの定型文「印紙税申告納付につき…承認済」) → 租税公課
+ *   - 「バー」(バーコード・メンバー) → 接待交際費
+ *   - 「駐車場」(駐車場サービス券の案内) → 地代家賃
+ * のように、店と無関係な定型文で科目が決まっていた。
+ *
+ * 載せる基準:
+ *   - その語が店名や品目名に入っていれば、ほぼその科目だと言えるものだけ
+ *   - 他の語の一部になりやすい短い語は載せない (本・バー・バス・au・ガス・保険 など)
+ *   - 事業の経費にならないもの (所得税・住民税・国民年金・国民健康保険・生命保険) は載せない
+ *   - スーパー・コンビニ・ドラッグストアは載せない (何を買ったかで科目が変わる。利用者が決める)
+ *
+ * keywords: 店名・摘要・品目名のどれにも当てる語
+ * vendorOnly: 店名・摘要にだけ当てる語 (業態やチェーン名。品目名に出ても科目は決まらない)
+ */
+interface KeywordRule {
+  account_code: string;
+  keywords: string[];
+  vendorOnly?: string[];
+}
+
+const KEYWORD_RULES: KeywordRule[] = [
+  {
+    account_code: "604", // 旅費交通費
+    keywords: [
+      "タクシー", "新幹線", "乗車券", "定期券", "高速バス", "路線バス", "バス運賃", "バス代",
+      "航空券", "通行料", "高速料金", "駐車料", "宿泊",
+    ],
+    vendorOnly: [
+      "JR", "電車", "地下鉄", "鉄道", "Suica", "PASMO", "ICOCA", "航空", "ANA", "JAL",
+      "高速道路", "NEXCO", "ETC", "コインパーキング", "パーキング", "駐車場", "ホテル",
+    ],
+  },
+  {
+    account_code: "623", // 車両費
+    keywords: ["ガソリン", "ハイオク", "軽油", "給油", "洗車", "車検", "オイル交換"],
+    vendorOnly: [
+      "ENEOS", "エネオス", "出光", "コスモ石油", "apollostation", "オートバックス",
+      "イエローハット", "タイヤ館", "カー用品",
+    ],
+  },
+  {
+    account_code: "605", // 通信費
+    keywords: [
+      "携帯電話", "携帯料金", "通信料", "レンタルサーバ", "サーバー利用料", "ドメイン",
+      "切手", "はがき", "ハガキ", "レターパック",
+    ],
+    vendorOnly: [
+      "ドコモ", "docomo", "ソフトバンク", "SoftBank", "KDDI", "NTT", "楽天モバイル",
+      "インターネット", "プロバイダ", "AWS", "Google Cloud", "Azure",
+    ],
+  },
+  {
+    account_code: "602", // 荷造運賃
+    keywords: [
+      "宅急便", "宅配便", "ゆうパック", "送料", "配送料", "梱包", "段ボール", "ダンボール",
+    ],
+    vendorOnly: ["ヤマト運輸", "クロネコ", "佐川急便"],
+  },
+  {
+    account_code: "610", // 消耗品費
+    keywords: [
+      "文房具", "文具", "事務用品", "コピー用紙", "トナー", "USB", "充電器", "ケーブル", "電池",
+    ],
+    vendorOnly: [
+      "Amazon", "アマゾン", "100均", "ダイソー", "セリア", "キャンドゥ", "ヤマダデンキ",
+      "ヤマダ電機", "ビックカメラ", "ヨドバシ", "エディオン", "ケーズデンキ", "ホームセンター",
+      "ニトリ", "無印良品",
+    ],
+  },
+  {
+    account_code: "607", // 接待交際費
+    keywords: ["飲み会", "宴会", "お中元", "お歳暮", "手土産"],
+    vendorOnly: [
+      "居酒屋", "レストラン", "焼肉", "焼鳥", "寿司", "鮨", "割烹", "料亭", "ビストロ",
+      "ダイニング", "酒場",
+    ],
+  },
+  {
+    account_code: "621", // 会議費
+    keywords: ["会議室", "打ち合わせ"],
+    vendorOnly: [
+      "カフェ", "喫茶", "珈琲", "コーヒー", "COFFEE", "スターバックス", "STARBUCKS", "ドトール",
+      "タリーズ", "コメダ",
+    ],
+  },
+  {
+    account_code: "616", // 地代家賃
+    keywords: [
+      "家賃", "月極", "月極駐車場", "賃料", "共益費", "レンタルオフィス", "コワーキング",
+      "シェアオフィス",
+    ],
+  },
+  {
+    account_code: "603", // 水道光熱費
+    keywords: [
+      "電気料金", "電気代", "ガス料金", "ガス代", "水道料金", "水道代", "光熱費", "灯油",
+    ],
+    vendorOnly: [
+      "水道局", "東京電力", "関西電力", "中部電力", "九州電力", "東北電力", "東京ガス",
+      "大阪ガス", "西部ガス",
+    ],
+  },
+  {
+    account_code: "606", // 広告宣伝費
+    keywords: [
+      "広告費", "広告料", "広告掲載", "Google Ads", "Facebook広告", "Meta広告", "Instagram広告",
+      "SNS広告", "チラシ印刷", "名刺", "看板",
+    ],
+    vendorOnly: ["ラクスル", "プリントパック"],
+  },
+  {
+    account_code: "622", // 支払手数料
+    keywords: ["振込手数料", "ATM手数料", "決済手数料", "仲介手数料"],
+    vendorOnly: [
+      "PayPal", "Stripe", "税理士", "司法書士", "行政書士", "社会保険労務士", "弁護士",
+    ],
+  },
+  {
+    account_code: "614", // 外注工賃
+    keywords: ["外注", "業務委託", "デザイン依頼"],
+    vendorOnly: ["クラウドワークス", "ランサーズ", "ココナラ"],
+  },
+  {
+    account_code: "608", // 損害保険料
+    keywords: ["損害保険", "火災保険", "自動車保険", "地震保険", "賠償責任保険"],
+    vendorOnly: ["損保", "海上日動", "三井住友海上"],
+  },
+  {
+    account_code: "609", // 修繕費
+    keywords: ["修理", "修繕", "メンテナンス", "リフォーム"],
+  },
+  {
+    account_code: "620", // 新聞図書費
+    keywords: ["書籍", "雑誌", "新聞", "技術書", "Kindle"],
+    vendorOnly: [
+      "書店", "ブックス", "BOOK", "BOOKS", "日経", "紀伊國屋", "紀伊国屋", "丸善", "ジュンク堂",
+    ],
+  },
+  {
+    account_code: "601", // 租税公課
+    keywords: [
+      "収入印紙", "印紙代", "固定資産税", "自動車税", "事業税", "登録免許税", "交付手数料",
+    ],
+  },
+  {
+    account_code: "624", // 研修費
+    keywords: ["セミナー", "受講料", "講習会", "研修"],
+  },
 ];
 
-export function suggestAccount(text: string): { code: string; name: string } | null {
-  const normalizedText = text.toLowerCase();
-  for (const mapping of KEYWORD_MAP) {
-    for (const keyword of mapping.keywords) {
-      if (normalizedText.includes(keyword.toLowerCase())) {
-        const account = DEFAULT_ACCOUNTS.find((a) => a.code === mapping.account_code);
-        if (account) {
-          return { code: account.code, name: account.name };
-        }
-      }
+/** テストから辞書そのものを検査するための出口 (科目表との整合・紛らわしい語が戻っていないこと)。 */
+export const __accountKeywordRules: readonly Readonly<KeywordRule>[] = KEYWORD_RULES;
+
+/** 突き合わせ用の正規化: 全角/半角の差 (半角カナ・全角英数) と大文字小文字を無視する。 */
+function normalizeForKeyword(s: string): string {
+  return s.normalize("NFKC").toLowerCase();
+}
+
+interface CompiledKeyword {
+  code: string;
+  keyword: string;
+  /** 英数字だけの語か (単語の一部に当たらないよう、前後が英数字でないことを確かめる) */
+  ascii: boolean;
+  vendorOnly: boolean;
+  /** 辞書に載っている順 (同じ長さの語が複数当たった時の優先順) */
+  order: number;
+}
+
+const COMPILED_KEYWORDS: CompiledKeyword[] = (() => {
+  const out: CompiledKeyword[] = [];
+  let order = 0;
+  for (const rule of KEYWORD_RULES) {
+    const push = (kw: string, vendorOnly: boolean) => {
+      const keyword = normalizeForKeyword(kw);
+      out.push({
+        code: rule.account_code,
+        keyword,
+        ascii: /^[\x20-\x7e]+$/.test(keyword),
+        vendorOnly,
+        order: order++,
+      });
+    };
+    for (const kw of rule.keywords) push(kw, false);
+    for (const kw of rule.vendorOnly ?? []) push(kw, true);
+  }
+  return out;
+})();
+
+function isAsciiAlnum(ch: string | undefined): boolean {
+  return ch !== undefined && /[a-z0-9]/.test(ch);
+}
+
+/**
+ * text に keyword が含まれるか。英数字だけの語は、単語として現れた時だけ当たる
+ * ("ANA" が "BANANA" に、"BOOK" が "Facebook" に当たらないように)。
+ * 後読み (?<!…) は古い WKWebView (macOS 11〜12) で構文エラーになるので使わない。
+ */
+function containsKeyword(text: string, k: CompiledKeyword): boolean {
+  if (!k.ascii) return text.includes(k.keyword);
+  let from = 0;
+  for (;;) {
+    const i = text.indexOf(k.keyword, from);
+    if (i < 0) return false;
+    if (!isAsciiAlnum(text[i - 1]) && !isAsciiAlnum(text[i + k.keyword.length])) return true;
+    from = i + 1;
+  }
+}
+
+/** 当たった語のうち、いちばん長い語の科目を返す (月極駐車場 > 駐車場、カフェレストラン → レストラン)。 */
+function matchKeyword(text: string, includeVendorOnly: boolean): CompiledKeyword | null {
+  const t = normalizeForKeyword(text);
+  if (!t.trim()) return null;
+  let best: CompiledKeyword | null = null;
+  for (const k of COMPILED_KEYWORDS) {
+    if (k.vendorOnly && !includeVendorOnly) continue;
+    if (!containsKeyword(t, k)) continue;
+    if (
+      !best ||
+      k.keyword.length > best.keyword.length ||
+      (k.keyword.length === best.keyword.length && k.order < best.order)
+    ) {
+      best = k;
     }
   }
+  return best;
+}
+
+function toSuggestion(code: string | null | undefined): { code: string; name: string } | null {
+  if (!code) return null;
+  const account = DEFAULT_ACCOUNTS.find((a) => a.code === code);
+  return account ? { code: account.code, name: account.name } : null;
+}
+
+/**
+ * 店名・明細の摘要のような短い文字列から科目を当て推量する。
+ * 領収書の本文全体を渡さないこと (定型文に当たって科目が決まってしまう)。
+ */
+export function suggestAccount(text: string): { code: string; name: string } | null {
+  return toSuggestion(matchKeyword(text, true)?.code);
+}
+
+/** 品目名から科目を当て推量する (業態・チェーン名の語は使わない)。 */
+export function suggestAccountForItem(itemName: string): { code: string; name: string } | null {
+  return toSuggestion(matchKeyword(itemName, false)?.code);
+}
+
+/**
+ * 領収書の店名と品目名から科目を当て推量する。
+ *   1. 店名で決まればそれ
+ *   2. 決まらなければ品目名。ただし品目の半分以上が同じ科目を指している時だけ
+ *      (8 品のうち 1 品が「書籍」でも、領収書全体を新聞図書費にはしない)
+ */
+export function suggestAccountFromReceipt(
+  vendorName: string | null | undefined,
+  items: readonly (string | { name: string })[] = [],
+): { code: string; name: string } | null {
+  const byVendor = vendorName ? suggestAccount(vendorName) : null;
+  if (byVendor) return byVendor;
+
+  const names = items
+    .map((it) => (typeof it === "string" ? it : it?.name ?? "").trim())
+    .filter((n) => n.length > 0);
+  if (names.length === 0) return null;
+  const votes = new Map<string, number>();
+  for (const n of names) {
+    const hit = suggestAccountForItem(n);
+    if (hit) votes.set(hit.code, (votes.get(hit.code) ?? 0) + 1);
+  }
+  let top: { code: string; count: number } | null = null;
+  for (const [code, count] of votes) {
+    if (!top || count > top.count) top = { code, count };
+  }
+  if (!top || top.count * 2 < names.length) return null;
+  return toSuggestion(top.code);
+}
+
+/** 科目の候補がどこから来たか。partner = 利用者が取引先ごとに決めた科目 / ai = AI 読み取り / keyword = 辞書 */
+export type AccountSuggestionSource = "partner" | "ai" | "keyword";
+
+export interface AccountSuggestion {
+  code: string;
+  name: string;
+  source: AccountSuggestionSource;
+}
+
+/** partners.default_account_source: 利用者が決めた既定科目か、旧バージョンが当て推量で保存したものか */
+export const PARTNER_DEFAULT_SOURCE_USER = "user";
+export const PARTNER_DEFAULT_SOURCE_AUTO = "auto";
+
+/** 取引先名の突き合わせ用キー (全角/半角・大文字小文字・空白の差を無視) */
+export function partnerNameKey(name: string): string {
+  return name.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+}
+
+interface PartnerDefaultRow {
+  name: string | null;
+  default_account_code: string | null;
+  default_account_source: string | null;
+}
+
+/**
+ * 利用者がその取引先に決めた既定科目を引く (無ければ null)。
+ *
+ * 旧バージョン (〜v0.3.6) は、キーワードの当て推量を取引先の既定科目として保存していた。
+ * そのため一度まちがった科目が付くと、同じ店の領収書がずっと同じ科目になっていた。
+ * 当て推量で入った既定科目 (default_account_source = 'auto') は、ここでは使わない。
+ *
+ * 突き合わせるのは店名だけ。領収書の本文は見ない (本文にはカード会社や施設名など
+ * 別の取引先の名前が出てくる)。
+ */
+export async function findPartnerDefaultAccount(
+  vendorName: string | null | undefined,
+): Promise<{ code: string; name: string } | null> {
+  const vendorKey = partnerNameKey(vendorName ?? "");
+  if (vendorKey.length < 2) return null;
+  let rows: PartnerDefaultRow[] = [];
+  try {
+    const { db } = await import("@/lib/localDb");
+    const { data, error } = await db
+      .from("partners")
+      .select("name, default_account_code, default_account_source");
+    if (error) return null;
+    rows = (data as PartnerDefaultRow[] | null) ?? [];
+  } catch {
+    return null; // 取引先を読めない時は、当て推量に任せる
+  }
+
+  let best: { key: string; code: string } | null = null;
+  for (const p of rows) {
+    if (!p.default_account_code || !p.name) continue;
+    if (p.default_account_source === PARTNER_DEFAULT_SOURCE_AUTO) continue;
+    const key = partnerNameKey(p.name);
+    if (key === vendorKey) {
+      best = { key, code: p.default_account_code };
+      break;
+    }
+    // 店舗名つきの表記ゆれ: 「タリーズコーヒー 千代田店」→ 取引先「タリーズコーヒー」
+    if (key.length >= 3 && vendorKey.includes(key) && (!best || key.length > best.key.length)) {
+      best = { key, code: p.default_account_code };
+    }
+  }
+  return toSuggestion(best?.code);
+}
+
+/**
+ * 領収書の科目の候補を返す。優先順:
+ *   1. 利用者がその取引先に決めた既定科目
+ *   2. AI 読み取りが答えた科目 (サーバが対応している時だけ)
+ *   3. 店名・品目名のキーワード
+ * どれでも決まらなければ null (呼び出し側が雑費にする)。
+ * 2 と 3 は当て推量なので、取引先の既定科目としては保存しない。
+ */
+export async function suggestAccountForVendor(
+  vendorName: string | null | undefined,
+  opts: {
+    items?: readonly (string | { name: string })[];
+    aiAccountCode?: string | null;
+  } = {},
+): Promise<AccountSuggestion | null> {
+  const byPartner = await findPartnerDefaultAccount(vendorName);
+  if (byPartner) return { ...byPartner, source: "partner" };
+
+  const byAi = toSuggestion(opts.aiAccountCode);
+  if (byAi) return { ...byAi, source: "ai" };
+
+  const byKeyword = suggestAccountFromReceipt(vendorName, opts.items ?? []);
+  if (byKeyword) return { ...byKeyword, source: "keyword" };
   return null;
 }
 
 /**
- * Round 24 ㊞: partners.default_account_code を優先してから suggestAccount.
+ * 読み取り結果 (受信箱に保存済みのものを含む) から、領収書の科目の候補を決める。
  *
- * - vendor_name が partners と完全一致 (or 部分一致) かつ default_account_code
- *   が登録されてれば、その科目を即返す (ユーザがその取引先用に決めた科目)
- * - ヒットしなければキーワードマップ (suggestAccount) に fallback
- *
- * 効果: 「タリーズコーヒー」を partners に登録 + default_account_code='621'
- *       (会議費) にしておけば、以後 OCR で同じ vendor が来た瞬間に会議費が
- *       自動セットされる。ユーザの「毎回科目を選ぶ」操作が消える。
+ * 読み取り結果に入っている suggested_account_* は、出所が "ai" の時だけ使う。
+ * 出所の無いものは v0.3.6 以前が「領収書の本文全体へのキーワード一致」で付けた科目で、
+ * 信用できないので、店名と品目名から決め直す。
  */
-export async function suggestAccountForVendor(
-  vendorName: string | null | undefined,
-  fullText: string,
-): Promise<{ code: string; name: string } | null> {
-  // partners 検索 (vendor_name が空なら skip)
-  if (vendorName && vendorName.trim().length >= 2) {
-    try {
-      const { db } = await import("@/lib/localDb");
-      // 1) 完全一致
-      const { data: exact } = await db
-        .from("partners")
-        .select("name, default_account_code")
-        .eq("name", vendorName.trim())
-        .single();
-      const exactRow = exact as
-        | { name: string; default_account_code: string | null }
-        | null;
-      if (exactRow?.default_account_code) {
-        const acc = DEFAULT_ACCOUNTS.find((a) => a.code === exactRow.default_account_code);
-        if (acc) return { code: acc.code, name: acc.name };
-      }
-      // 2) text に partners.name の一部が含まれているか部分一致
-      //    (店舗名表記揺れ対策: "タリーズコーヒー トリアス久山店" → "タリーズコーヒー")
-      const { data: all } = await db
-        .from("partners")
-        .select("name, default_account_code");
-      const rows = (all as { name: string; default_account_code: string | null }[] | null) ?? [];
-      const haystack = `${vendorName} ${fullText}`.toLowerCase();
-      for (const p of rows) {
-        if (!p.default_account_code || !p.name || p.name.length < 2) continue;
-        if (haystack.includes(p.name.toLowerCase())) {
-          const acc = DEFAULT_ACCOUNTS.find((a) => a.code === p.default_account_code);
-          if (acc) return { code: acc.code, name: acc.name };
-        }
-      }
-    } catch {
-      /* partners 取得失敗は致命的ではない、suggestAccount に fallback */
-    }
-  }
-  // partners ヒットなし → 既存のキーワードマッチ
-  return suggestAccount(`${vendorName ?? ""} ${fullText}`);
+export async function suggestAccountForOcrResult(ocr: {
+  vendor_name: string | null;
+  items?: readonly (string | { name: string })[] | null;
+  suggested_account_code?: string | null;
+  suggested_account_source?: string | null;
+}): Promise<AccountSuggestion | null> {
+  return suggestAccountForVendor(ocr.vendor_name, {
+    items: ocr.items ?? [],
+    aiAccountCode: ocr.suggested_account_source === "ai" ? ocr.suggested_account_code : null,
+  });
 }
 
 export function getAccountByCode(code: string): Account | undefined {

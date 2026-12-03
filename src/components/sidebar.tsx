@@ -24,6 +24,7 @@ import {
   FileSignature,
   Settings as SettingsIcon,
   Inbox,
+  ListChecks,
 } from "lucide-react";
 import { useState } from "react";
 import { cn } from "@/lib/utils";
@@ -36,6 +37,7 @@ const navigation = [
   { name: "領収書", href: "/receipts", icon: Receipt },
   { name: "スマホ取込", href: "/phone-upload", icon: Smartphone },
   { name: "仕訳帳", href: "/journals", icon: BookOpen },
+  { name: "帳簿の見直し", href: "/review", icon: ListChecks },
   { name: "請求書", href: "/invoices", icon: FileSignature },
   { name: "月次レポート", href: "/reports", icon: BarChart3 },
 ];

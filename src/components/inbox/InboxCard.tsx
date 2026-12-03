@@ -123,6 +123,10 @@ export function InboxCard({
               date: (updated.date as string | null) ?? null,
               suggested_account_code: (updated.suggested_account_code as string | null) ?? null,
               suggested_account_name: (updated.suggested_account_name as string | null) ?? null,
+              suggested_account_source:
+                updated.suggested_account_source === "ai" || updated.suggested_account_source === "keyword"
+                  ? updated.suggested_account_source
+                  : null,
               items: Array.isArray(updated.items)
                 ? (updated.items as import("@/types").OcrItem[])
                 : [],

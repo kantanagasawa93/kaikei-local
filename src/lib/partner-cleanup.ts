@@ -17,8 +17,11 @@ export interface FindOrCreatePartnerArgs {
   isVendor?: boolean;
   /** OCR 学習の出所 (notes に追記) — "OCR 領収書" / "OCR 発注書" 等 */
   source?: string;
-  /** receipts.account_code 相当。partners.default_account_code に入れる */
-  defaultAccountCode?: string | null;
+  /**
+   * 新しく登録する時の備考。渡すと [auto-learned] の印を付けずに、この文をそのまま入れる
+   * (利用者が自分で決めて登録した取引先。「自動学習・要レビュー」「未使用なので削除候補」として扱わない)。
+   */
+  note?: string;
 }
 
 const NAME_NOISE_RE = /^(不明|nil|null|none|n\/a|-+|\?+)$/i;
@@ -71,33 +74,28 @@ export async function findOrCreatePartner(
 
   // 新規 INSERT
   const id = crypto.randomUUID();
-  const note = `${AUTO_LEARNED_NOTE} ${args.source ?? "OCR"} で初出 — レビューしてください`;
-  try {
-    await db.from("partners").insert({
-      id,
-      name: rawName,
-      address: args.address ?? null,
-      is_customer: isCustomer,
-      is_vendor: isVendor,
-      default_account_code: args.defaultAccountCode ?? null,
-      notes: note,
-    });
-    return id;
-  } catch (e) {
-    // UNIQUE 違反など競合時は再 SELECT
-    console.warn("findOrCreatePartner: insert failed:", e);
-    try {
-      const { data } = await db
-        .from("partners")
-        .select("id")
-        .eq("name", rawName)
-        .single();
-      const row = data as { id: string } | null;
-      return row?.id ?? null;
-    } catch {
-      return null;
-    }
-  }
+  const note = args.note ?? `${AUTO_LEARNED_NOTE} ${args.source ?? "OCR"} で初出 — レビューしてください`;
+  // localDb は失敗しても例外を投げない。error を見ないと、保存されていない id を返してしまう
+  // (その id を明細や領収書の partner_id に入れると、存在しない取引先を指すことになる)。
+  const { error: insertError } = await db.from("partners").insert({
+    id,
+    name: rawName,
+    address: args.address ?? null,
+    is_customer: isCustomer,
+    is_vendor: isVendor,
+    // 既定科目は入れない。自動で付けた科目は当て推量なので、ここに保存すると
+    // 「利用者がこの取引先に決めた科目」として次回以降ずっと使われてしまう
+    // (v0.3.6 まではそうなっていて、一度の誤判定が同じ店の全部の領収書に広がった)。
+    // 既定科目を入れるのは、利用者が自分で科目を選んだ時だけ (account-reassign.ts)。
+    default_account_code: null,
+    notes: note,
+  });
+  if (!insertError) return id;
+
+  // 競合 (同時に同じ名前を登録した等) の時は、登録済みの方を返す
+  console.warn("findOrCreatePartner: insert failed:", insertError);
+  const { data: existing } = await db.from("partners").select("id").eq("name", rawName).single();
+  return (existing as { id: string } | null)?.id ?? null;
 }
 
 /**
@@ -116,6 +114,7 @@ export async function findOrCreatePartner(
 
 import { db } from "@/lib/localDb";
 import { toast } from "@/lib/toast";
+import { PARTNER_DEFAULT_SOURCE_AUTO } from "@/lib/accounts";
 
 const SETTING_LAST_CHECK = "partner_cleanup_last_check_unix";
 const AUTO_LEARNED_TAG = "[auto-learned]";
@@ -147,18 +146,29 @@ export async function checkPartnerCleanup(): Promise<PartnerCleanupResult> {
   // すべての partners を取得
   const { data: ps } = await db
     .from("partners")
-    .select("id, notes, created_at");
+    .select("id, notes, created_at, default_account_code, default_account_source");
   const partners =
-    (ps as { id: string; notes: string | null; created_at: string }[] | null) ?? [];
+    (ps as
+      | {
+          id: string;
+          notes: string | null;
+          created_at: string;
+          default_account_code: string | null;
+          default_account_source: string | null;
+        }[]
+      | null) ?? [];
 
-  // 30 日以上前の auto-learned partner だけ抽出
+  // 30 日以上前の auto-learned partner だけ抽出。
+  // 利用者が領収書の科目を決めてある取引先は、仕訳が 1 件も無くても役目がある
+  // (次に同じ店の領収書を読んだ時に、その科目になる) ので、削除候補にしない
   const cutoff = new Date(Date.now() - 30 * 24 * 3600 * 1000).toISOString();
   const autoOld = partners.filter(
     (p) =>
       p.notes &&
       p.notes.includes(AUTO_LEARNED_TAG) &&
       p.created_at &&
-      p.created_at < cutoff,
+      p.created_at < cutoff &&
+      !(p.default_account_code && p.default_account_source !== PARTNER_DEFAULT_SOURCE_AUTO),
   );
   if (autoOld.length === 0) {
     await markChecked(now);

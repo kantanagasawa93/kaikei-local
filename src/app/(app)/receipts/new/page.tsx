@@ -10,6 +10,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { processReceiptImage } from "@/lib/ocr";
+import { suggestAccountForOcrResult, type AccountSuggestion } from "@/lib/accounts";
 import {
   ocrWithClaude,
   ocrWithClaudeStream,
@@ -91,6 +92,8 @@ function NewReceiptPageInner() {
   const [date, setDate] = useState("");
   const [accountCode, setAccountCode] = useState("");
   const [accountName, setAccountName] = useState("");
+  // 科目の候補とその出所 (取引先の既定 / AI / 店名・品目名)。利用者に「なぜこの科目か」を見せる
+  const [accountSuggestion, setAccountSuggestion] = useState<AccountSuggestion | null>(null);
 
   // 初期化: API キーの有無を確認
   useState(() => {
@@ -133,9 +136,19 @@ function NewReceiptPageInner() {
             if (r.vendor_name) setVendorName(r.vendor_name);
             if (r.amount != null) setAmount(String(r.amount));
             if (r.date) setDate(r.date);
-            if (r.suggested_account_code) {
-              setAccountCode(r.suggested_account_code);
-              setAccountName(r.suggested_account_name ?? "");
+            // 科目は、保存されている値をそのまま使わず決め直す (取引先に決めた既定科目が
+            // 最優先。v0.3.6 以前に保存された科目は本文全体へのキーワード一致で信用できない)
+            const suggested = await suggestAccountForOcrResult({
+              vendor_name: typeof r.vendor_name === "string" ? r.vendor_name : null,
+              items: Array.isArray(r.items) ? r.items : [],
+              suggested_account_code: r.suggested_account_code ?? null,
+              suggested_account_source: r.suggested_account_source ?? null,
+            });
+            if (cancelled) return;
+            setAccountSuggestion(suggested);
+            if (suggested) {
+              setAccountCode(suggested.code);
+              setAccountName(suggested.name);
             }
             usedClaude = true;
           } catch {
@@ -283,9 +296,12 @@ function NewReceiptPageInner() {
       if (result.vendor_name) setVendorName(result.vendor_name);
       if (result.amount) setAmount(result.amount.toString());
       if (result.date) setDate(result.date);
-      if (result.suggested_account_code) {
-        setAccountCode(result.suggested_account_code);
-        setAccountName(result.suggested_account_name || "");
+      // 取引先に決めた既定科目 → AI の答え → 店名・品目名の辞書、の順で候補を入れる
+      const suggested = await suggestAccountForOcrResult(result);
+      setAccountSuggestion(suggested);
+      if (suggested) {
+        setAccountCode(suggested.code);
+        setAccountName(suggested.name);
       }
     } catch (err) {
       console.error("OCR処理に失敗しました:", err);
@@ -594,10 +610,19 @@ function NewReceiptPageInner() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            {ocrResult.suggested_account_name && (
+            {accountSuggestion && (
               <div className="flex items-center gap-2">
-                <Badge variant="secondary">自動分類</Badge>
-                <span className="text-sm">{ocrResult.suggested_account_name}</span>
+                <Badge variant="secondary">
+                  {accountSuggestion.source === "partner"
+                    ? "取引先の既定科目"
+                    : accountSuggestion.source === "ai"
+                      ? "AI の推定"
+                      : "店名・品目から推定"}
+                </Badge>
+                <span className="text-sm">{accountSuggestion.name}</span>
+                {accountSuggestion.source !== "partner" && (
+                  <span className="text-xs text-muted-foreground">（推定です。違っていたら下で選び直してください）</span>
+                )}
               </div>
             )}
 

@@ -354,3 +354,231 @@ describe("bulkDeleteJournals / undoBulkDelete — 仕訳削除と関連データ
     expect(inboxState("p1")).toBe("imported");
   });
 });
+
+describe("自動仕訳の科目 — 当て推量を固定しない", () => {
+  const debitLines = () =>
+    t.all<{ account_code: string; debit_amount: number }>(
+      "SELECT account_code, debit_amount FROM journal_lines WHERE debit_amount > 0 ORDER BY debit_amount DESC",
+    );
+  const run = (id: string) =>
+    autoJournalizeOne({ id, file_path: `/tmp/inbox/${id}.jpg`, ocr_text: null });
+
+  it("AI が答えた科目を使う。取引先は名前だけ覚え、既定科目は保存しない", async () => {
+    addInbox("p1");
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "テストSS 千代田", amount: 5500, date: "2026-03-09", items: [], account: "車両費" }),
+    );
+    await run("p1");
+    expect(debitLines()).toEqual([{ account_code: "623", debit_amount: 5500 }]);
+    expect(t.scalar("SELECT description FROM journals")).toBe("テストSS 千代田 - 車両費");
+    const partner = t.all<{ code: string | null; source: string | null }>(
+      "SELECT default_account_code AS code, default_account_source AS source FROM partners WHERE name = 'テストSS 千代田'",
+    );
+    expect(partner).toEqual([{ code: null, source: null }]);
+  });
+
+  it("同じ店の 2 枚目が、1 枚目の当て推量に引きずられない", async () => {
+    addInbox("p1");
+    addInbox("p2");
+    const answers = ["消耗品費", "会議費"];
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "テスト商店", amount: 1000, date: "2026-03-09", items: [], account: answers.shift() }),
+    );
+    await run("p1");
+    await run("p2");
+    const codes = t
+      .all<{ account_code: string }>("SELECT account_code FROM journal_lines WHERE debit_amount > 0 ORDER BY rowid")
+      .map((l) => l.account_code);
+    expect(codes).toEqual(["610", "621"]);
+    expect(count("partners", "default_account_code IS NOT NULL")).toBe(0);
+  });
+
+  it("領収書の本文に定型文があっても、科目は決まらない (科目が決まらなければ雑費)", async () => {
+    addInbox("p1");
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({
+        vendor_name: "フードマート千代田店",
+        amount: 2480,
+        date: "2026-03-09",
+        items: [{ name: "牛乳", price: 280 }, { name: "弁当", price: 2200 }],
+        raw_text: "本日はご来店ありがとうございます 印紙税申告納付につき麹町税務署承認済 会員ナンバー 駐車場サービス券",
+      }),
+    );
+    await run("p1");
+    expect(debitLines()).toEqual([{ account_code: "699", debit_amount: 2480 }]);
+  });
+
+  it("利用者が取引先に決めた科目は、AI の答えや品目のキーワードより優先し、品目で割らない", async () => {
+    addInbox("p1");
+    t.raw.exec(
+      "INSERT INTO partners (id, name, default_account_code, default_account_source) VALUES ('pt', 'テスト通販', '190', 'user')",
+    );
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({
+        vendor_name: "テスト通販",
+        amount: 3000,
+        date: "2026-03-09",
+        items: [{ name: "技術書", price: 2000 }, { name: "コピー用紙", price: 1000 }],
+        account: "消耗品費",
+      }),
+    );
+    await run("p1");
+    // 事業主貸 (事業用でない) 1 行だけ。消費税は立てない
+    expect(
+      t.all("SELECT account_code, debit_amount, tax_code, tax_amount FROM journal_lines WHERE debit_amount > 0"),
+    ).toEqual([{ account_code: "190", debit_amount: 3000, tax_code: "OUT", tax_amount: 0 }]);
+  });
+
+  it("旧バージョンが保存した既定科目 (auto) は使わない", async () => {
+    addInbox("p1");
+    t.raw.exec(
+      "INSERT INTO partners (id, name, default_account_code, default_account_source) VALUES ('pt', 'フードマート千代田店', '620', 'auto')",
+    );
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "フードマート千代田店", amount: 900, date: "2026-03-09", items: [] }),
+    );
+    await run("p1");
+    expect(debitLines()).toEqual([{ account_code: "699", debit_amount: 900 }]);
+    // 取引先の記録は書き換えない
+    expect(t.scalar("SELECT default_account_source FROM partners WHERE id='pt'")).toBe("auto");
+  });
+
+  it("保存済みの読み取り結果で作り直す時、v0.3.6 以前の科目 (出所なし) は引き継がない", async () => {
+    addInbox("p1");
+    await run("p1");
+    const journalId = t.scalar<string>("SELECT id FROM journals");
+    await rejournalize(journalId, {
+      presetOcr: {
+        raw_text: "本日はご来店ありがとうございます",
+        vendor_name: "フードマート千代田店",
+        amount: 1200,
+        date: "2026-03-08",
+        suggested_account_code: "620",
+        suggested_account_name: "新聞図書費",
+        items: [],
+      },
+    });
+    expect(debitLines()).toEqual([{ account_code: "699", debit_amount: 1200 }]);
+  });
+});
+
+describe("自動仕訳の日付 — 年の読み違いを撮影日と本文で確かめる", () => {
+  const run = (id: string) =>
+    autoJournalizeOne({ id, file_path: `/tmp/inbox/${id}.jpg`, ocr_text: null });
+
+  it("「26年03月09日」を 2014 年と読んでいても、本文を根拠に 2026 年の仕訳にする", async () => {
+    addInbox("p1"); // 撮影日 2026-03-10
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({
+        vendor_name: "テスト商店",
+        amount: 1100,
+        date: "2014-03-09",
+        items: [],
+        raw_text: "テスト商店 26年03月09日 合計 1,100",
+      }),
+    );
+    await run("p1");
+    expect(t.scalar("SELECT date FROM journals")).toBe("2026-03-09");
+    expect(t.scalar("SELECT date FROM receipts")).toBe("2026-03-09");
+    expect(t.scalar("SELECT status FROM receipts")).toBe("confirmed");
+  });
+
+  it("AI の書き起こしに無くても、端末内 OCR のテキストに根拠があれば直す", async () => {
+    addInbox("p1");
+    t.raw.exec("UPDATE photo_inbox SET ocr_text = '令和8年3月9日 合計 1,100' WHERE id = 'p1'");
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "テスト商店", amount: 1100, date: "2024-03-09", items: [] }),
+    );
+    await run("p1");
+    expect(t.scalar("SELECT date FROM journals")).toBe("2026-03-09");
+  });
+
+  it("根拠が無い時は日付を書き換えず、要確認として残す", async () => {
+    addInbox("p1");
+    t.raw.exec("UPDATE photo_inbox SET ocr_text = NULL WHERE id = 'p1'");
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "テスト商店", amount: 1100, date: "2023-05-17", items: [], raw_text: "R5年5月17日" }),
+    );
+    await run("p1");
+    expect(t.scalar("SELECT date FROM journals")).toBe("2023-05-17");
+    expect(t.scalar("SELECT status FROM receipts")).toBe("pending");
+  });
+
+  it("撮影日より後の日付 (有効期限など) も、書き換えずに要確認", async () => {
+    addInbox("p1");
+    t.raw.exec("UPDATE photo_inbox SET ocr_text = NULL WHERE id = 'p1'");
+    fetchSpy.mockImplementation(async () =>
+      ocrResponse({ vendor_name: "テスト保険", amount: 12000, date: "2027-02-01", items: [] }),
+    );
+    await run("p1");
+    expect(t.scalar("SELECT date FROM journals")).toBe("2027-02-01");
+    expect(t.scalar("SELECT status FROM receipts")).toBe("pending");
+  });
+
+  describe("撮影日が分からない写真 (撮影日時が 1970-01-01 で記録されている)", () => {
+    // 基準日は「今日」になる。時計だけを固定する (タイマーはそのまま)
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(2026, 11, 3, 12, 0));
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("本文に候補があっても日付を書き換えず、要確認として残す (いつの書類か分からない)", async () => {
+      addInbox("p1", "receipt", "1970-01-01T00:00:00Z");
+      fetchSpy.mockImplementation(async () =>
+        ocrResponse({
+          vendor_name: "テスト商店",
+          amount: 1100,
+          date: "2014-03-09",
+          items: [],
+          raw_text: "テスト商店 26年03月09日 合計 1,100",
+        }),
+      );
+      await run("p1");
+      expect(t.scalar("SELECT date FROM journals")).toBe("2014-03-09");
+      expect(t.scalar("SELECT date FROM receipts")).toBe("2014-03-09");
+      expect(t.scalar("SELECT status FROM receipts")).toBe("pending");
+    });
+
+    it("今日から見てあり得る日付は、そのまま確定する (「撮影日より後」とは扱わない)", async () => {
+      addInbox("p1", "receipt", "1970-01-01T00:00:00Z");
+      fetchSpy.mockImplementation(async () =>
+        ocrResponse({ vendor_name: "テスト商店", amount: 1100, date: "2026-11-20", items: [] }),
+      );
+      await run("p1");
+      expect(t.scalar("SELECT date FROM journals")).toBe("2026-11-20");
+      expect(t.scalar("SELECT status FROM receipts")).toBe("confirmed");
+    });
+
+    it("日付が読めない時は、1970 年ではなく今日の日付で要確認にする", async () => {
+      addInbox("p1", "receipt", "1970-01-01T00:00:00Z");
+      fetchSpy.mockImplementation(async () =>
+        ocrResponse({ vendor_name: "不明な店", amount: 500, date: "読み取り不可", items: [] }),
+      );
+      await run("p1");
+      expect(t.scalar("SELECT date FROM journals")).toBe("2026-12-03");
+      expect(t.scalar("SELECT date FROM receipts")).toBeNull();
+      expect(t.scalar("SELECT status FROM receipts")).toBe("pending");
+    });
+  });
+
+  it("利用者が受信箱で直した日付 (presetOcr) は、確かめ直さずそのまま使う", async () => {
+    addInbox("p1");
+    await run("p1");
+    const journalId = t.scalar<string>("SELECT id FROM journals");
+    await rejournalize(journalId, {
+      presetOcr: {
+        raw_text: "26年03月09日",
+        vendor_name: "セブン-イレブン",
+        amount: 1100,
+        date: "2014-03-09",
+        suggested_account_code: null,
+        suggested_account_name: null,
+        items: [],
+      },
+    });
+    expect(t.scalar("SELECT date FROM journals")).toBe("2014-03-09");
+  });
+});

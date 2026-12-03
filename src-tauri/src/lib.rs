@@ -1330,6 +1330,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V15_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 16,
+            description: "partners_default_account_source",
+            sql: migrations::SCHEMA_V16_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

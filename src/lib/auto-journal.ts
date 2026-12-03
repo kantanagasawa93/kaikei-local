@@ -20,9 +20,10 @@
 
 import { db } from "@/lib/localDb";
 import { ocrWithClaude, getApiKey, hasAiOcrConsent } from "@/lib/ai-ocr";
-import { suggestAccount, suggestAccountForVendor } from "@/lib/accounts";
+import { suggestAccountForItem, suggestAccountForOcrResult } from "@/lib/accounts";
 import { defaultTaxCodeForAccountCode, extractTaxFromIncluded } from "@/lib/tax-classes";
 import { toLocalDateString, todayLocal } from "@/lib/date-utils";
+import { captureDateOfTimestamp, checkReceiptDate } from "@/lib/receipt-date";
 import type { OcrResult } from "@/types";
 
 const BATCH_SIZE = 100;
@@ -37,8 +38,8 @@ export interface AutoJournalResult {
 /**
  * Round 7 ㊐ + Round 8 ㊕: 借方を品目で分割するヘルパ。
  *
- * items を suggestAccount で分類 → 同じ勘定科目の品目をグループ化 → 各
- * グループに金額を按分する。Round 8 ㊕ から price 付き品目に対応:
+ * items を suggestAccountForItem (品目名用の辞書) で分類 → 同じ勘定科目の品目を
+ * グループ化 → 各グループに金額を按分する。Round 8 ㊕ から price 付き品目に対応:
  *   - price が全品目に揃っている → 価格按分 (正確)
  *   - price が無い品目があれば → 件数按分 (Round 7 と同じ近似)
  *
@@ -81,7 +82,7 @@ export function splitDebitByItems(
     ];
   }
 
-  // 各品目に suggestAccount をかけてグループ化
+  // 各品目を品目名用の辞書にかけてグループ化 (業態・チェーン名の語は品目には当てない)
   interface Bucket {
     name: string;
     items: NormalizedItem[];
@@ -89,7 +90,7 @@ export function splitDebitByItems(
   }
   const buckets = new Map<string, Bucket>();
   for (const item of norm) {
-    const acc = suggestAccount(item.name);
+    const acc = suggestAccountForItem(item.name);
     const code = acc?.code ?? defaultCode;
     const name = acc?.name ?? defaultName;
     const cur = buckets.get(code);
@@ -234,19 +235,15 @@ async function logAiOcr(opts: {
  * 自動学習する薄いラッパ。実体は partner-cleanup.ts の findOrCreatePartner で、
  * 発注書 OCR 経路 (customer 役割) と共通のロジックを使う。
  *
- * @param defaultAccountCode receipts.account_code と同じ値を使うと、次回以降の
- *   仕訳でこの partner を選んだ時にデフォルト科目を引きやすい。
+ * 覚えるのは取引先の名前だけ。自動で付けた科目は当て推量なので、取引先の既定科目には
+ * しない (以前は保存していて、一度の誤判定が同じ店の領収書すべてに広がっていた)。
  */
-export async function learnVendorAsPartner(
-  vendorName: string | null,
-  defaultAccountCode: string | null,
-): Promise<string | null> {
+export async function learnVendorAsPartner(vendorName: string | null): Promise<string | null> {
   const { findOrCreatePartner } = await import("@/lib/partner-cleanup");
   return findOrCreatePartner({
     name: vendorName,
     isVendor: true,
     isCustomer: false,
-    defaultAccountCode,
     source: "OCR 領収書",
   });
 }
@@ -288,14 +285,6 @@ export function normalizeOcrDate(raw: string | null | undefined): string | null 
   const dt = new Date(y, mo - 1, d);
   if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null; // 2/30 等
   return toLocalDateString(dt);
-}
-
-/** photo_inbox.taken_at (ISO / SQLite 形式どちらも) → ローカル日付。読めなければ null。 */
-function takenDateLocal(takenAt: string | null | undefined): string | null {
-  if (!takenAt) return null;
-  const iso = takenAt.includes("T") ? takenAt : takenAt.replace(" ", "T") + "Z";
-  const d = new Date(iso);
-  return isNaN(d.getTime()) ? null : toLocalDateString(d);
 }
 
 /**
@@ -407,23 +396,44 @@ async function journalizeLocked(
   const filePath = fresh.file_path ?? inboxRow.file_path;
   if (!filePath) throw new Error("file_path がありません");
 
-  // 勘定科目: 取引先ごとに利用者が決めた既定科目 (suggestAccountForVendor が partners
-  // から引く) を最優先にする。AI OCR 側の suggested_account_* は店名や本文の
-  // キーワード一致にすぎないので、その次。
-  const suggested = await suggestAccountForVendor(ocr.vendor_name, ocr.raw_text || "");
-  const accountCode = suggested?.code || ocr.suggested_account_code || "699";
-  const accountName = suggested?.name || ocr.suggested_account_name || "雑費";
+  // 勘定科目: (1) 利用者がその取引先に決めた既定科目 → (2) AI 読み取りが答えた科目 →
+  // (3) 店名・品目名のキーワード → (4) 雑費。
+  // 読み取り結果に出所 (suggested_account_source) が無いものは、旧バージョンが
+  // 「領収書の本文全体へのキーワード一致」で付けた科目なので使わず、店名と品目から決め直す。
+  const suggested = await suggestAccountForOcrResult(ocr);
+  const accountCode = suggested?.code ?? "699";
+  const accountName = suggested?.name ?? "雑費";
 
-  // Round 21 ⓕ: vendor_name が partners に無ければ自動学習として新規登録。
-  const partnerId = await learnVendorAsPartner(ocr.vendor_name ?? null, accountCode);
+  // Round 21 ⓕ: vendor_name が partners に無ければ自動学習として新規登録 (名前だけ)。
+  const partnerId = await learnVendorAsPartner(ocr.vendor_name ?? null);
 
-  const ocrDate = normalizeOcrDate(ocr.date);
+  // 日付: AI が読んだ日付を、撮影日と本文に照らして確かめる (receipt-date.ts)。
+  //   - 年の読み違いで、本文に正しい年の根拠がある → 直す
+  //   - 撮影日より後・何年も前で、根拠が無い → 日付はそのまま「要確認」にする
+  // 利用者が受信箱で直した値 (presetOcr) は、利用者の入力なので確かめ直さない。
+  // 撮影日が分からない写真は今日を基準にするが、その時は直さずに要確認にする
+  // (いつの書類か分からないので、本文の 2 桁の年を今年と決めつけない)。
+  const takenDate = captureDateOfTimestamp(fresh.taken_at);
+  const aiDate = normalizeOcrDate(ocr.date);
+  const dateVerdict = opts.presetOcr
+    ? null
+    : checkReceiptDate({
+        aiDate,
+        rawText: [ocr.raw_text, fresh.ocr_text].filter(Boolean).join("\n"),
+        referenceDate: takenDate ?? todayLocal(),
+        referenceKind: takenDate ? "taken" : "imported",
+      });
+  const ocrDate = dateVerdict ? dateVerdict.date : aiDate;
   // 日付が読めない時は「今日」ではなく、まず写真の撮影日を使う
   // (月末に溜めて処理すると、今日の日付では月も年度もずれる)
-  const journalDate = ocrDate || takenDateLocal(fresh.taken_at) || todayLocal();
+  const journalDate = ocrDate || takenDate || todayLocal();
   const amount = ocr.amount != null && Number.isFinite(ocr.amount) ? Math.round(ocr.amount) : 0;
-  // 金額か日付が読めていないもの・Vision フォールバックは「要確認」として残す
-  const needsReview = ocr.fallback === "vision" || ocr.amount == null || !ocrDate;
+  // 金額か日付が読めていないもの・日付が怪しいもの・Vision フォールバックは「要確認」として残す
+  const needsReview =
+    ocr.fallback === "vision" ||
+    ocr.amount == null ||
+    !ocrDate ||
+    dateVerdict?.status === "suspicious";
 
   const receiptId = crypto.randomUUID();
   const journalId = crypto.randomUUID();
@@ -458,9 +468,15 @@ async function journalizeLocked(
     if (journalError) throw journalError;
     journalInserted = true;
 
-    // 借方分割: items を suggestAccount でグループ化
-    // (items[] が複数の異なる勘定科目候補を含む時は、勘定科目ごとに別行にする)
-    const debitGroups = splitDebitByItems(ocr.items ?? [], accountCode, accountName, amount);
+    // 借方分割: items[] が複数の異なる勘定科目候補を含む時は、勘定科目ごとに別行にする。
+    // ただし利用者がこの取引先の科目を決めている時は割らない (品目のキーワードは
+    // 当て推量なので、利用者の決定を上書きさせない)。
+    const debitGroups = splitDebitByItems(
+      suggested?.source === "partner" ? [] : (ocr.items ?? []),
+      accountCode,
+      accountName,
+      amount,
+    );
     const lineRows: Record<string, unknown>[] = debitGroups.map((g) => {
       // 税区分は科目から決める (租税公課・保険料などに一律 10% の仕入税額を立てない)
       const taxCode = defaultTaxCodeForAccountCode(g.account_code);
