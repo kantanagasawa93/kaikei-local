@@ -250,8 +250,11 @@ export function DateReviewTab({ onChanged }: { onChanged?: () => void }) {
                           {referenceLabel} {r.referenceDate}
                         </p>
                       </TableCell>
-                      <TableCell className="max-w-48 align-top text-sm">
-                        <p className="truncate">{r.vendorName || r.description || "（店名なし）"}</p>
+                      {/* 店名は切らずに折り返す (終わりの方でしか見分けられない店名がある)。幅は 16rem まで */}
+                      <TableCell className="min-w-32 align-top text-sm whitespace-normal">
+                        <p className="max-w-64 [overflow-wrap:anywhere] [word-break:break-word]">
+                          {r.vendorName || r.description || "（店名なし）"}
+                        </p>
                         <p className="text-xs tabular-nums text-muted-foreground">{yen(r.amount)}</p>
                         <button
                           type="button"

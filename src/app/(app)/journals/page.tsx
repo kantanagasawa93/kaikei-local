@@ -740,6 +740,9 @@ export default function JournalsPage() {
           value={monthFilter}
           onChange={(e) => setMonthFilter(e.target.value)}
           className="w-44"
+          placeholder="月 (例: 2026-04)"
+          aria-label="月で絞り込む"
+          title="月で絞り込む (例: 2026-04)"
         />
         {/* Round 21 ⓒ: タグでの絞り込み */}
         {allTags.length > 0 && (
@@ -961,12 +964,15 @@ export default function JournalsPage() {
                           >
                             {journal.date}
                           </TableCell>
+                          {/* 摘要は切らずに折り返す。長い摘要でも、右端の編集・削除ボタンが枠の外に出ないように */}
                           <TableCell
                             rowSpan={displayLines(journal).length}
-                            className="align-top"
+                            className="min-w-40 align-top whitespace-normal"
                           >
                             <div className="flex items-center gap-1.5 flex-wrap">
-                              <span>{journal.description}</span>
+                              <span className="min-w-0 [overflow-wrap:anywhere] [word-break:break-word]">
+                                {journal.description}
+                              </span>
                               {/* Round 23 ⓓ: 不完全な仕訳に amber Badge */}
                               {isIncomplete(journal) && (
                                 <Badge
@@ -1021,7 +1027,8 @@ export default function JournalsPage() {
                           </TableCell>
                         </>
                       ) : null}
-                      <TableCell>
+                      {/* 科目名も折り返す (他社ソフトから取り込んだ科目名は長いことがある) */}
+                      <TableCell className="min-w-28 whitespace-normal [overflow-wrap:anywhere] [word-break:break-word]">
                         <span className="text-xs text-muted-foreground mr-1">
                           {line.account_code}
                         </span>

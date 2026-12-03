@@ -243,6 +243,9 @@ export default function TransactionsPage() {
           value={monthFilter}
           onChange={(e) => setMonthFilter(e.target.value)}
           className="w-44"
+          placeholder="月 (例: 2026-04)"
+          aria-label="月で絞り込む"
+          title="月で絞り込む (例: 2026-04)"
         />
       </div>
 

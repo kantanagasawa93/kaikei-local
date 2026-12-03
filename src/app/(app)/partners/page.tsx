@@ -436,9 +436,10 @@ export default function PartnersPage() {
                           )}
                         </button>
                       </TableCell>
-                      <TableCell className="font-medium">
+                      {/* 名前は切らずに折り返す。長い店名でも、右端の編集・削除ボタンが枠の外に出ないように */}
+                      <TableCell className="min-w-40 font-medium whitespace-normal">
                         <div className="flex items-center gap-1.5 flex-wrap">
-                          <span>{p.name}</span>
+                          <span className="min-w-0 [overflow-wrap:anywhere] [word-break:break-word]">{p.name}</span>
                           {auto && (
                             <Badge
                               variant="outline"
@@ -495,12 +496,13 @@ export default function PartnersPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex gap-1">
-                          {p.is_customer && (
+                          {/* DB からは 0 / 1 で返るので Boolean() を通す (そのまま && に掛けると「0」が表示される) */}
+                          {Boolean(p.is_customer) && (
                             <Badge variant="default" className="text-xs">
                               顧客
                             </Badge>
                           )}
-                          {p.is_vendor && (
+                          {Boolean(p.is_vendor) && (
                             <Badge variant="secondary" className="text-xs">
                               仕入先
                             </Badge>

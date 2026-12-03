@@ -8,8 +8,10 @@
  *
  * 使い方:
  *   npm run build
- *   node scripts/preview-db-server.mjs --db <スクラッチ>/kaikei.db [--port 4174]
+ *   node scripts/preview-db-server.mjs --db <スクラッチ>/kaikei.db [--port 4174] [--seed scripts/preview-seed.sql]
  *   → http://127.0.0.1:4174/review/
+ *
+ *   --seed: 新しく作る DB に、画面確認用の架空のデータを入れる (既にある DB には入れない)
  *
  * 安全のための決まり:
  *   - 127.0.0.1 でだけ待ち受ける。呼び出しには専用ヘッダが要り、Host が 127.0.0.1 / localhost 以外の
@@ -50,6 +52,7 @@ const DB_PATH = path.resolve(
   argOf("--db", process.env.KAIKEI_PREVIEW_DB ?? path.join(os.tmpdir(), "kaikei-preview", "kaikei.db")),
 );
 const DATA_DIR = path.dirname(DB_PATH);
+const SEED_PATH = argOf("--seed", null);
 const REAL_DATA_DIR = path.join(os.homedir(), "Library", "Application Support", "dev.kaikei.app");
 
 function fail(message) {
@@ -79,6 +82,11 @@ const realpathOrSelf = (p) => {
   if (inside(realpathOrSelf(REAL_DATA_DIR), resolved)) {
     fail("本物のアプリのデータフォルダは開きません。VACUUM INTO で作ったコピーを --db に渡してください");
   }
+}
+if (SEED_PATH) {
+  // 架空のデータは、このサーバが新しく作る DB にだけ入れる (実データのコピーに混ぜない)
+  if (fs.existsSync(DB_PATH)) fail("--seed は新しく作る DB にだけ使えます。--db に、まだ無いファイルを指定してください");
+  if (!fs.existsSync(path.resolve(SEED_PATH))) fail(`--seed のファイルがありません: ${path.resolve(SEED_PATH)}`);
 }
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
@@ -117,6 +125,10 @@ db.exec("PRAGMA foreign_keys = ON;");
     db.prepare("INSERT INTO _preview_migrations (version) VALUES (?)").run(m.version);
     console.log(`[preview-db] migration v${m.version} (${m.description}) を適用`);
   }
+}
+if (SEED_PATH) {
+  db.exec(fs.readFileSync(path.resolve(SEED_PATH), "utf-8"));
+  console.log(`[preview-db] 架空のデータを入れました (${path.relative(ROOT, path.resolve(SEED_PATH))})`);
 }
 
 /** sqlx 流の $1 を SQLite の ?1 に読み替える (文字列リテラルの中の $ は対象外) */
@@ -183,6 +195,9 @@ function invoke(cmd, a) {
       return [];
     case "photos_authorization_status":
       return 0;
+    case "launchd_status":
+      // 定期スキャンは未設定として返す (null だと設定 → 写真スキャンのページが開けない)
+      return { installed: false };
     default:
       if (!unknownSeen.has(cmd)) {
         unknownSeen.add(cmd);
