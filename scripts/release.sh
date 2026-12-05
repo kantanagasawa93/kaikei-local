@@ -408,6 +408,16 @@ PYJSON
       cat "$LATEST_JSON"
       echo ""
 
+      # 公開する前に、署名・tar の中身・latest.json を確かめる。ここが合わないと、配布済みのアプリは
+      # 更新を受け付けず (署名した鍵が、アプリに埋め込んだ公開鍵と違う時など)、こちらからは失敗が見えない。
+      # 片方のアーキだけ署名に失敗した時も、ここで止まる (以前は、そのアーキ抜きで公開していた)
+      echo "==> 1.7 updater bundle の確認 (scripts/verify-updater.mjs)"
+      if ! node scripts/verify-updater.mjs "$UPDATER_DIR" --version "$VERSION"; then
+        echo "ERROR: 自動アップデート用ファイルに問題があるため、公開を中止します"
+        exit 1
+      fi
+      echo ""
+
       ASSETS+=("$LATEST_JSON")
       ASSETS+=("${UPDATER_ASSETS[@]}")
       echo "==> updater 用 ${#UPDATER_ASSETS[@]} ファイル + latest.json をリリースに同梱"

@@ -10,14 +10,18 @@
 #   1. gh release view で release が存在する
 #   2. 各 DMG asset の URL (latest/download) が HTTP 200 を返す
 #   3. arm64 / x64 / latest 互換 の 3 ファイルが揃っている
-#   4. ダウンロードした DMG が:
+#   4. ダウンロードした DMG (Apple Silicon 用・Intel 用) が:
 #      - 署名済み (spctl --assess --type install)
 #      - 公証ステープル済み (xcrun stapler validate)
-#      - 期待アーキテクチャの .app が中に入っている (file コマンドで確認)
+#      - 期待したアーキテクチャ・バージョンの .app が中に入っている
+#   5. 自動アップデート用ファイル (latest.json + .app.tar.gz + .sig) が:
+#      - 入っているアプリが読みに行く latest.json に、このバージョンが載っている
+#      - 署名が、アプリに埋め込んだ公開鍵で検証できる / tar の中身が正しい (scripts/verify-updater.mjs)
+#   6. docs サイトからダウンロードできる
 #
 # 使い方:
 #   scripts/verify-release.sh v0.3.0
-#   QUICK=1 scripts/verify-release.sh v0.3.0   # DL+公証チェック skip (URL 200 だけ)
+#   QUICK=1 scripts/verify-release.sh v0.3.0   # ダウンロードして調べる検査を省く (URL と latest.json だけ)
 # ============================================================
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -40,6 +44,13 @@ warn() { printf "  ${WARN_COLOR}!${RESET} %s\n" "$1"; warnings=$((warnings+1)); 
 
 REPO=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || echo "?/?")
 LATEST_BASE="https://github.com/${REPO}/releases/latest/download"
+# このタグ自身のファイル (latest は、あとで別のバージョンを公開すると中身が変わる)
+TAG_BASE="https://github.com/${REPO}/releases/download/${TAG}"
+TAG_BARE="${TAG#v}"  # v0.3.0 → 0.3.0
+latest_tag=""
+
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 echo ""
 echo "==> 1. GitHub Release の存在確認 (tag=$TAG)"
@@ -116,64 +127,110 @@ if [ -n "${QUICK:-}" ]; then
   echo "==> 4. DL + 公証チェックは QUICK=1 のためスキップ"
 else
   echo ""
-  echo "==> 4. ARM DMG をダウンロードして公証 + 署名 + .app 抽出を検証"
-  TMP=$(mktemp -d)
-  trap 'rm -rf "$TMP"' EXIT
-  arm_dmg="$TMP/KAIKEI_LOCAL_arm64.dmg"
+  echo "==> 4. DMG をダウンロードして、公証・署名・中の .app を確かめる"
+  # $1 = ファイル名 / $2 = 中の実行ファイルに期待するアーキテクチャ
+  check_dmg() {
+    local asset="$1" want_arch="$2"
+    local dmg="$TMP/$asset"
+    if ! curl -fsSL --max-time 300 "${TAG_BASE}/${asset}" -o "$dmg" 2>/dev/null; then
+      warn "$asset: ダウンロードできませんでした (中身の検査を省略)"
+      return
+    fi
+    pass "$asset: DL 完了 ($(du -h "$dmg" | awk '{print $1}'))"
 
-  if curl -fsSL --max-time 120 "${LATEST_BASE}/KAIKEI_LOCAL_arm64.dmg" -o "$arm_dmg" 2>/dev/null; then
-    pass "DL 完了 ($(du -h "$arm_dmg" | awk '{print $1}'))"
-
-    # 公証ステープル済みか
-    if xcrun stapler validate "$arm_dmg" 2>&1 | grep -q "ready to be distributed"; then
-      pass "stapler validate: 公証ステープル済み"
+    # 公証のチケットが付いているか。出力の文言ではなく終了コードで判定する
+    # (以前は "ready to be distributed" を探していたが、stapler はその文言を出さないので、毎回「失敗」と警告していた)
+    if xcrun stapler validate "$dmg" >/dev/null 2>&1; then
+      pass "$asset: stapler validate — 公証ステープル済み"
     else
-      warn "stapler validate 失敗 — 公証なし or staple 未実行 (Gatekeeper 警告が出る可能性)"
+      warn "$asset: stapler validate 失敗 — 公証なし or staple 未実行 (Gatekeeper 警告が出る可能性)"
     fi
 
     # spctl で Gatekeeper 受け入れチェック
-    if spctl -a -vv --type install "$arm_dmg" 2>&1 | grep -q "accepted"; then
-      pass "spctl: Gatekeeper accepted"
+    if spctl -a -vv --type install "$dmg" 2>&1 | grep -q "accepted"; then
+      pass "$asset: spctl — Gatekeeper accepted"
     else
-      warn "spctl: Gatekeeper not accepted — 未署名 / 公証なしの可能性"
+      warn "$asset: spctl — Gatekeeper not accepted (未署名 / 公証なしの可能性)"
     fi
 
-    # マウントして .app の architecture を確認
-    mount_point=$(hdiutil attach -nobrowse -noverify -noautoopen "$arm_dmg" 2>/dev/null | tail -1 | awk '{print $NF}' || true)
+    # マウントして、中の .app のアーキテクチャとバージョンを確かめる
+    # (マウント先はタブ区切りの最後の欄。同じ名前のボリュームが既にあると "… 1" のように空白が入る)
+    local mount_point
+    mount_point=$(hdiutil attach -nobrowse -noverify -noautoopen -readonly "$dmg" 2>/dev/null | tail -1 | awk -F'\t' '{print $NF}' || true)
     if [ -n "$mount_point" ] && [ -d "$mount_point" ]; then
-      app="$mount_point/KAIKEI LOCAL.app"
-      if [ -d "$app" ]; then
-        bin="$app/Contents/MacOS/kaikei"
-        if [ -x "$bin" ]; then
-          arch_info=$(file "$bin" 2>&1 | head -1)
-          if echo "$arch_info" | grep -q "arm64"; then
-            pass ".app の binary は arm64 ✓"
-          else
-            warn ".app の binary が arm64 ではない: $arch_info"
-          fi
+      local app="$mount_point/KAIKEI LOCAL.app"
+      if [ -x "$app/Contents/MacOS/kaikei" ]; then
+        local archs app_version
+        archs=$(lipo -archs "$app/Contents/MacOS/kaikei" 2>/dev/null || echo "?")
+        app_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || echo "?")
+        if [ "$archs" = "$want_arch" ]; then
+          pass "$asset: 中の .app は $archs"
         else
-          fail ".app の binary (kaikei) が見つかりません"
+          fail "$asset: 中の .app が $want_arch ではない ($archs)"
+        fi
+        if [ "$app_version" = "$TAG_BARE" ]; then
+          pass "$asset: 中の .app のバージョンは $app_version"
+        else
+          fail "$asset: 中の .app のバージョンが $app_version (タグは $TAG)"
         fi
       else
-        fail ".app が DMG にマウントされていません"
+        fail "$asset: DMG の中に KAIKEI LOCAL.app (実行ファイル) が見つかりません"
       fi
       hdiutil detach -quiet "$mount_point" 2>/dev/null || true
     else
-      warn "DMG をマウントできませんでした (中身検査 skip)"
+      warn "$asset: DMG をマウントできませんでした (中身の検査を省略)"
     fi
+  }
+  check_dmg "KAIKEI_LOCAL_arm64.dmg" "arm64"
+  check_dmg "KAIKEI_LOCAL_x64.dmg" "x86_64"
+fi
+
+echo ""
+echo "==> 5. 自動アップデート用ファイル (入っているアプリに更新が届くか)"
+if ! echo "$asset_names" | grep -qx "latest.json"; then
+  # UPDATER_SKIP=1 / UNSIGNED=1 で公開したリリースには無い
+  warn "このリリースに latest.json がありません — 入っているアプリには、このバージョンの更新が届きません"
+else
+  # 入っているアプリは ${LATEST_BASE}/latest.json を読む。ここが古いままだと「最新です」としか出ない
+  served_version=$(curl -fsSL --max-time 60 "${LATEST_BASE}/latest.json" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('version', ''))" 2>/dev/null || echo "")
+  if [ -z "$served_version" ]; then
+    fail "latest.json を取得できません (${LATEST_BASE}/latest.json) — 入っているアプリに更新が届きません"
+  elif [ "$served_version" = "$TAG_BARE" ]; then
+    pass "アプリが読む latest.json は $served_version"
+  elif [ "$latest_tag" = "$TAG" ]; then
+    fail "アプリが読む latest.json が $served_version のまま ($TAG が最新のリリースなのに、更新が届きません)"
   else
-    warn "DL 失敗 (URL は 200 を返したが本体取れず) — 中身検査 skip"
+    warn "アプリが読む latest.json は $served_version ($TAG は最新のリリースではない)"
+  fi
+
+  if [ -n "${QUICK:-}" ]; then
+    echo "  (署名と tar の中身の検査は QUICK=1 のためスキップ)"
+  else
+    mkdir -p "$TMP/updater"
+    updater_ok=1
+    for f in latest.json KAIKEI_LOCAL_aarch64.app.tar.gz KAIKEI_LOCAL_aarch64.app.tar.gz.sig KAIKEI_LOCAL_x64.app.tar.gz KAIKEI_LOCAL_x64.app.tar.gz.sig; do
+      if ! curl -fsSL --max-time 300 "${TAG_BASE}/${f}" -o "$TMP/updater/$f" 2>/dev/null; then
+        fail "$f をダウンロードできません (${TAG_BASE}/${f})"
+        updater_ok=0
+      fi
+    done
+    if [ "$updater_ok" = "1" ]; then
+      if node scripts/verify-updater.mjs "$TMP/updater" --version "$TAG_BARE"; then
+        pass "署名・tar の中身・latest.json: 問題なし"
+      else
+        fail "自動アップデート用ファイルに問題があります (上の ✗ を参照)"
+      fi
+    fi
   fi
 fi
 
 echo ""
-echo "==> 5. docs サイト (kantanagasawa93.github.io) の導線確認"
+echo "==> 6. docs サイト (kantanagasawa93.github.io) の導線確認"
 # Round 25 ⓔ + Round 26 ⓔ: install.html / index.html で
 #  - DMG リンク (latest/download or releases/download) が含まれてるか
 #  - リリースタグ (= $TAG) が body 内に文字列として現れるか
 #    → 古いバージョンが LP に残っていないかの「最新追従」確認
 DOCS_BASE="https://kantanagasawa93.github.io/kaikei-local"
-TAG_BARE="${TAG#v}"  # v0.3.0 → 0.3.0
 for path in "/install.html" "/"; do
   url="${DOCS_BASE}${path}"
   status=$(curl -sILo /dev/null -w "%{http_code}" "$url" -L --max-time 30 || echo "000")
@@ -184,12 +241,16 @@ for path in "/install.html" "/"; do
     else
       warn "${path} — 200 だが DMG リンクが見つからない (LP 更新忘れ?)"
     fi
-    # Round 26 ⓔ: リリースタグが LP 本文に現れているか
-    # (latest/download URL を使う場合は version が出ない可能性もあるので warn 止め)
-    if echo "$body" | grep -q "v${TAG_BARE}\|$TAG"; then
+    # Round 26 ⓔ: 古いバージョンの表記が残っていないか。
+    # バージョンを書いていないページ (latest の URL だけを使う) は古くならないので、警告しない
+    # (以前は「このタグが本文に無い」だけで毎回警告していて、本当の警告が埋もれていた)
+    other_versions=$(echo "$body" | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | sort -u | grep -vxF "v${TAG_BARE}" | tr '\n' ' ' || true)
+    if echo "$body" | grep -qF "v${TAG_BARE}"; then
       pass "${path} — リリース v${TAG_BARE} が LP に反映されている"
+    elif [ -z "$other_versions" ]; then
+      pass "${path} — バージョンの表記なし (latest の URL を使っているので、古くならない)"
     else
-      warn "${path} — LP 本文に v${TAG_BARE} が見つからない (latest URL 利用なら OK / 旧 ver 表記が残ってる可能性)"
+      warn "${path} — 古いバージョンの表記が残っている: ${other_versions}"
     fi
   elif [ "$status" = "404" ]; then
     if [ "$path" = "/" ]; then
