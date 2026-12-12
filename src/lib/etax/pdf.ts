@@ -370,17 +370,27 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
     text(ctx, "期首", 260, { bold: true });
     text(ctx, "期末", 420, { bold: true });
     ctx.y -= 14;
+    const bs = b.bs;
+    // 決算書 4 ページ目と同じ並び。専用の欄が無い科目 (追加科目) は、資産・負債それぞれの最後に科目名で出す
     const bsRows: Array<[string, number | undefined, number | undefined]> = [
-      ["現金", b.bs.genkin_kishu, b.bs.genkin_kimatsu],
-      ["普通預金", b.bs.sonota_yokin_kishu, b.bs.sonota_yokin_kimatsu],
-      ["定期預金", b.bs.teiki_kishu, b.bs.teiki_kimatsu],
-      ["売掛金", b.bs.urikake_kishu, b.bs.urikake_kimatsu],
-      ["棚卸資産", b.bs.tanaoroshi_kishu, b.bs.tanaoroshi_kimatsu],
-      ["前払金", b.bs.maebarai_kishu, b.bs.maebarai_kimatsu],
-      ["貸付金", b.bs.kashitsuke_kishu, b.bs.kashitsuke_kimatsu],
-      ["建物", b.bs.tatemono_kishu, b.bs.tatemono_kimatsu],
-      ["工具・器具・備品", b.bs.kogu_kishu, b.bs.kogu_kimatsu],
-      ["土地", b.bs.tochi_kishu, b.bs.tochi_kimatsu],
+      ["現金", bs.genkin_kishu, bs.genkin_kimatsu],
+      ["当座預金", bs.toza_kishu, bs.toza_kimatsu],
+      ["定期預金", bs.teiki_kishu, bs.teiki_kimatsu],
+      ["その他の預金", bs.sonota_yokin_kishu, bs.sonota_yokin_kimatsu],
+      ["受取手形", bs.uketori_tegata_kishu, bs.uketori_tegata_kimatsu],
+      ["売掛金", bs.urikake_kishu, bs.urikake_kimatsu],
+      ["有価証券", bs.yuka_shoken_kishu, bs.yuka_shoken_kimatsu],
+      ["棚卸資産", bs.tanaoroshi_kishu, bs.tanaoroshi_kimatsu],
+      ["前払金", bs.maebarai_kishu, bs.maebarai_kimatsu],
+      ["貸付金", bs.kashitsuke_kishu, bs.kashitsuke_kimatsu],
+      ["建物", bs.tatemono_kishu, bs.tatemono_kimatsu],
+      ["建物附属設備", bs.tatemono_fuzoku_kishu, bs.tatemono_fuzoku_kimatsu],
+      ["機械装置", bs.kikai_kishu, bs.kikai_kimatsu],
+      ["車両運搬具", bs.sharyo_kishu, bs.sharyo_kimatsu],
+      ["工具・器具・備品", bs.kogu_kishu, bs.kogu_kimatsu],
+      ["土地", bs.tochi_kishu, bs.tochi_kimatsu],
+      ...(bs.extra_assets ?? []).map((r): [string, number | undefined, number | undefined] => [r.name, r.kishu, r.kimatsu]),
+      ["事業主貸", undefined, bs.jigyonushi_kashi_kimatsu],
     ];
     for (const [lbl, ki, km] of bsRows) {
       if (ki || km) {
@@ -390,20 +400,30 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
         ctx.y -= 14;
       }
     }
-    if (b.bs.shisan_goukei_kishu || b.bs.shisan_goukei_kimatsu) {
+    if (bs.shisan_goukei_kishu || bs.shisan_goukei_kimatsu) {
       text(ctx, "資産合計", 50, { bold: true });
-      text(ctx, fmtYen(b.bs.shisan_goukei_kishu), 260, { bold: true });
-      text(ctx, fmtYen(b.bs.shisan_goukei_kimatsu), 420, { bold: true });
+      text(ctx, fmtYen(bs.shisan_goukei_kishu), 260, { bold: true });
+      text(ctx, fmtYen(bs.shisan_goukei_kimatsu), 420, { bold: true });
       ctx.y -= 18;
     }
     // 負債・資本
+    ctx = nextPageIfNeeded(ctx, 260);
     const fusaiRows: Array<[string, number | undefined, number | undefined]> = [
-      ["支払手形", b.bs.shiharai_tegata_kishu, b.bs.shiharai_tegata_kimatsu],
-      ["買掛金", b.bs.kaikake_kishu, b.bs.kaikake_kimatsu],
-      ["借入金", b.bs.kariirekin_kishu, b.bs.kariirekin_kimatsu],
-      ["未払金", b.bs.miharaikin_kishu, b.bs.miharaikin_kimatsu],
-      ["預り金", b.bs.azukari_kishu, b.bs.azukari_kimatsu],
-      ["元入金", b.bs.motoire_kishu, b.bs.motoire_kimatsu],
+      ["支払手形", bs.shiharai_tegata_kishu, bs.shiharai_tegata_kimatsu],
+      ["買掛金", bs.kaikake_kishu, bs.kaikake_kimatsu],
+      ["借入金", bs.kariirekin_kishu, bs.kariirekin_kimatsu],
+      ["未払金", bs.miharaikin_kishu, bs.miharaikin_kimatsu],
+      ["前受金", bs.maeuke_kishu, bs.maeuke_kimatsu],
+      ["預り金", bs.azukari_kishu, bs.azukari_kimatsu],
+      ...(bs.extra_liabilities ?? []).map((r): [string, number | undefined, number | undefined] => [
+        r.name,
+        r.kishu,
+        r.kimatsu,
+      ]),
+      ["貸倒引当金", bs.kashidaore_hikiate_kishu, bs.kashidaore_hikiate_kimatsu],
+      ["事業主借", undefined, bs.jigyonushi_kari_kimatsu],
+      ["元入金", bs.motoire_kishu, bs.motoire_kimatsu],
+      ["青色申告特別控除前の所得金額", undefined, bs.aoiro_mae_shotoku_kimatsu],
     ];
     for (const [lbl, ki, km] of fusaiRows) {
       if (ki || km) {
@@ -413,10 +433,10 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
         ctx.y -= 14;
       }
     }
-    if (b.bs.fusai_goukei_kishu || b.bs.fusai_goukei_kimatsu) {
+    if (bs.fusai_goukei_kishu || bs.fusai_goukei_kimatsu) {
       text(ctx, "負債・資本合計", 50, { bold: true });
-      text(ctx, fmtYen(b.bs.fusai_goukei_kishu), 260, { bold: true });
-      text(ctx, fmtYen(b.bs.fusai_goukei_kimatsu), 420, { bold: true });
+      text(ctx, fmtYen(bs.fusai_goukei_kishu), 260, { bold: true });
+      text(ctx, fmtYen(bs.fusai_goukei_kimatsu), 420, { bold: true });
       ctx.y -= 14;
     }
   }

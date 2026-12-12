@@ -675,3 +675,35 @@ UPDATE partners
  WHERE default_account_code IS NOT NULL
    AND default_account_code <> '';
 "#;
+
+/// v17 (Round 37): 給与所得のある年の申告
+///
+/// withholding_slips.income_kind — どの所得の源泉徴収か:
+///   'salary'   = 給与所得の源泉徴収票。支払金額は給与の収入として申告書に足す
+///   'business' = 報酬・料金などの支払調書 (事業の売上から源泉徴収された分)。
+///                売上は帳簿に入っているので、源泉徴収税額だけを申告書に足す
+/// これまでの行は、画面が「源泉徴収票」だったので 'salary' にする (違う時は画面で直す)。
+/// withholding_slips.shumoku — e-Tax の「所得の内訳」の種目 (給料・賞与 / 原稿料 など)。空なら種類ごとの既定
+///
+/// tax_returns:
+///   salary_revenue / salary_income — 給与の収入金額 / 給与所得 (給与所得控除の後)
+///   extra_social_insurance — 源泉徴収票に載っていない社会保険料 (国民年金・国民健康保険など)
+///   extra_withholding      — 源泉徴収票を登録していない源泉徴収税額
+/// これまでは「源泉徴収票があれば、その合計で画面の入力を置き換える」だったので、
+/// 入力していた分 (= 保存された額 − その年の源泉徴収票の合計) を extra_* に移す。
+pub const SCHEMA_V17_SQL: &str = r#"
+ALTER TABLE withholding_slips ADD COLUMN income_kind TEXT NOT NULL DEFAULT 'salary'
+  CHECK (income_kind IN ('salary', 'business'));
+ALTER TABLE withholding_slips ADD COLUMN shumoku TEXT;
+
+ALTER TABLE tax_returns ADD COLUMN salary_revenue INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN salary_income INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN extra_social_insurance INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN extra_withholding INTEGER DEFAULT 0;
+
+UPDATE tax_returns
+   SET extra_social_insurance = MAX(0, COALESCE(social_insurance_deduction, 0) - COALESCE(
+         (SELECT SUM(w.social_insurance) FROM withholding_slips w WHERE w.year = tax_returns.year), 0)),
+       extra_withholding = MAX(0, COALESCE(withholding_total, 0) - COALESCE(
+         (SELECT SUM(w.withholding_tax) FROM withholding_slips w WHERE w.year = tax_returns.year), 0));
+"#;

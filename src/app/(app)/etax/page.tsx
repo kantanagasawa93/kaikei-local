@@ -37,14 +37,16 @@ import {
   EyeOff,
 } from "lucide-react";
 import type { TaxReturn, JournalLine, WithholdingSlip, FixedAsset, FixedAssetDepreciation } from "@/types";
+import { loadAccountDirectory, type AccountCategoryMap } from "@/lib/accounts";
 import {
   EMPTY_YOTEI_NOUZEI,
-  aggregateBalanceSheet,
   aggregateBlueReturnData,
+  buildBalanceSheet,
   buildConsumptionTaxSimplifiedXtx,
   buildConsumptionTaxStandardXtx,
   buildEtaxConfirmationPdf,
   buildShotokuShinkokuXtx,
+  computeBlueProfitLoss,
   consumptionResultToSimplifiedData,
   consumptionResultToStandardData,
   crossCheckShotoku,
@@ -56,6 +58,7 @@ import {
   taxReturnToIncomeReturnData,
   validateTaxpayer,
   withholdingSlipsToIncomeDetails,
+  type BalanceSheetAggregate,
   type EtaxContext,
   type JournalLike,
   type TaxpayerInfo,
@@ -333,15 +336,23 @@ export default function EtaxPage() {
       }
 
       let blue: ReturnType<typeof aggregateBlueReturnData> | undefined;
+      let balanceSheet: BalanceSheetAggregate | undefined;
       if (taxReturn.return_type === "blue") {
-        blue = aggregateBlueReturnData(taxReturn, journalsYear);
-        // 貸借対照表を全仕訳から集計
-        blue.bs = aggregateBalanceSheet(targetYear, journalsAll);
+        // 科目の区分・名前は DB の科目 (マスタ取込・追加した科目) も含めて引く
+        const accounts = await loadAccountDirectory();
+        const categories: AccountCategoryMap = new Map([...accounts].map(([code, a]) => [code, a.category]));
+        blue = aggregateBlueReturnData(taxReturn, journalsYear, { categories });
+        // 貸借対照表を全仕訳から集計。控除前の所得金額は損益計算書と同じ額にする
+        balanceSheet = buildBalanceSheet(targetYear, journalsAll, {
+          accounts,
+          aoiroMae: computeBlueProfitLoss(blue).aoiro_mae,
+        });
+        blue.bs = balanceSheet.bs;
         // 減価償却の明細を固定資産から
         blue.depreciation = fixedAssetsToDepreciationItems(assets, deps, targetYear);
       }
 
-      const warnings = crossCheckShotoku(income, blue);
+      const warnings = crossCheckShotoku(income, blue, { balanceSheet });
       const xtx = buildShotokuShinkokuXtx(ctx, { income, blue });
       const blob = new Blob([xtx.xml], { type: "application/xml" });
 
@@ -541,9 +552,14 @@ export default function EtaxPage() {
                 <p className="text-sm text-muted-foreground">{year}年分を読み込んでいます…</p>
               ) : taxReturn ? (
                 <p className="text-sm text-muted-foreground">
-                  {taxReturn.return_type === "blue" ? "青色申告" : "白色申告"} / 収入 ¥
-                  {taxReturn.revenue_total.toLocaleString()} / 所得 ¥{taxReturn.income_total.toLocaleString()} /
-                  納税額 ¥{taxReturn.tax_due.toLocaleString()}
+                  {taxReturn.return_type === "blue" ? "青色申告" : "白色申告"} / 事業の収入 ¥
+                  {taxReturn.revenue_total.toLocaleString()} / 事業所得 ¥{taxReturn.income_total.toLocaleString()} /
+                  {(taxReturn.salary_revenue ?? 0) > 0 && (
+                    <> 給与所得 ¥{(taxReturn.salary_income ?? 0).toLocaleString()} /</>
+                  )}{" "}
+                  {taxReturn.tax_due < 0
+                    ? `還付 ¥${(-taxReturn.tax_due).toLocaleString()}`
+                    : `納税額 ¥${taxReturn.tax_due.toLocaleString()}`}
                 </p>
               ) : (
                 <p className="text-sm text-yellow-700">

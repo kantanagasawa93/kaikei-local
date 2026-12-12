@@ -58,6 +58,16 @@ export async function exportTaxReturnPdf(
     ["Income (net)", taxReturn.income_total],
     ["Blue special deduction", -taxReturn.blue_special_deduction],
   ];
+  // 給与のある年: 給与の収入・給与所得控除・給与所得
+  const salaryRevenue = taxReturn.salary_revenue ?? 0;
+  if (salaryRevenue > 0) {
+    const salaryIncome = taxReturn.salary_income ?? 0;
+    rows1.push(
+      ["Salary revenue", salaryRevenue],
+      ["Employment income deduction", -(salaryRevenue - salaryIncome)],
+      ["Salary income", salaryIncome],
+    );
+  }
   for (const [label, amount] of rows1) {
     drawText(label, 60);
     drawText(`${amount.toLocaleString()} JPY`, 380);

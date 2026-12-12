@@ -8,7 +8,9 @@
 --   - 日付の読み違い (年が 2 桁の日付・和暦・撮影日より後・ファイルで取り込んだ古い書類)
 --   - 仕入先だけの取引先 (is_customer = 0。真偽値が 0 / 1 で返るのをそのまま描画していないか)
 --   - 支払方法の印字 (クレジット・お預り・交通系 IC・カードの売上票・案内の定型文)
---   - 口座・カードの明細 (長い摘要 / 同じ支払いの領収書がある明細 / 明細と領収書の両方から作った仕訳)
+--   - 口座・カードの明細 (長い摘要 / 同じ支払いの領収書がある明細 / 明細と領収書の両方から作った仕訳 /
+--     カードの引き落とし / 通帳の ATM 引き出し)
+--   - 源泉徴収票 (給与・事業の報酬 / 長い支払者名 / 所在地なし / 報酬らしい「給与」)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -140,6 +142,27 @@ INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, i
  ('bt6', 'ba-card', '2026-03-20', 'ネンカイヒ', 1375, 0, NULL, 'ignored'),
  ('bt7', 'ba-bank', '2026-10-02', 'デビツト カクウスイサン チヨダテン', 2200, 0, NULL, 'unmatched'),
  ('bt8', 'ba-bank', '2026-10-10', 'フリコミ カ)カクウシヨウジ', 110000, 1, NULL, 'unmatched');
+
+-- カードの引き落とし (銀行口座の明細。明細取込 / 帳簿の見直し → 支払元)。
+--   bt9: 摘要からカードの引き落としと読める・未処理 → 「未払金の支払いとして仕訳」の案内が出る
+--   bt10: 引き落としを「仕訳」で雑費にしてしまった (sj2) → 見直しの「経費で仕訳したカードの引き落とし」に出る
+--   bt11: 通帳の ATM 引き出し (摘要が「カード」だけ) → 引き落としとは見ない
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('sj2', '2026-09-27', 'クレジツト カクウカ-ド', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('sl2', 'sj2', '699', '雑費', 45678, 0, 'P10', 4152), ('sl2c', 'sj2', '110', '普通預金', 0, 45678, 'OUT', 0);
+INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, journal_id, status) VALUES
+ ('bt9', 'ba-bank', '2026-10-27', 'ｺｳｻﾞﾌﾘｶｴ ｶｸｳｶ-ﾄﾞ', 52300, 0, NULL, 'unmatched'),
+ ('bt10', 'ba-bank', '2026-09-27', 'クレジツト カクウカ-ド', 45678, 0, 'sj2', 'matched'),
+ ('bt11', 'ba-bank', '2026-10-05', 'カード', 30000, 0, NULL, 'unmatched');
+
+-- 源泉徴収票 (/withholding・/tax-return)。確定申告ページは前の年分から選ぶので 2025 年分に入れる。
+--   ws1: 給与 (長い支払者名・所在地) / ws2: 事業の報酬 (支払者の所在地なし → e-Tax に要る、の注意) /
+--   ws3: 「給与」で登録したが、源泉徴収税額がちょうど 10.21% で社会保険料なし → 報酬の支払調書かも、の注意
+INSERT INTO withholding_slips (id, year, income_kind, shumoku, payer_name, payer_address, payment_amount, withholding_tax, social_insurance, life_insurance_deduction) VALUES
+ ('ws1', 2025, 'salary', NULL, '株式会社カクウ商事 千代田本社 営業本部 第二営業部 （とても長い支払者名の例）', '東京都千代田区千代田1-1-1 カクウビルディング 12 階 （とても長い所在地の例）', 1240000, 15800, 180000, 40000),
+ ('ws2', 2025, 'business', '原稿料', '架空出版', NULL, 300000, 30630, 0, 0),
+ ('ws3', 2025, 'salary', NULL, '架空デザイン事務所', '東京都千代田区千代田1-1-1', 50000, 5105, 0, 0);
 
 -- 消費税 (/consumption-tax)。税率・税区分を混ぜ、端数処理が見えるように金額を半端にしてある:
 --   売上 10% / 売上 軽減 8% / 輸出免税 / 非課税の受取利息 (課税売上割合にだけ効く) /

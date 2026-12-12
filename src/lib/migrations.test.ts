@@ -140,3 +140,44 @@ describe("v14: photo_inbox.state_changed_at はトリガで維持される", () 
     raw.close();
   });
 });
+
+describe("DB マイグレーション v17 (給与所得のある年の申告)", () => {
+  it("源泉徴収票は「給与」になり、確定申告で直接入れていた社会保険料・源泉徴収税額を extra_* に移す", () => {
+    const raw = new DatabaseSync(":memory:");
+    const migs = loadMigrations();
+    for (const m of migs.filter((x) => x.version <= 16)) raw.exec(m.sql);
+    raw.exec(`
+      INSERT INTO withholding_slips (id, year, payment_amount, withholding_tax, social_insurance) VALUES
+        ('s1', 2025, 1200000, 20000, 150000),
+        ('s2', 2025, 300000, 30630, 0);
+      INSERT INTO tax_returns (id, year, social_insurance_deduction, withholding_total) VALUES
+        ('with-slips', 2025, 150000, 50630),
+        ('typed', 2024, 210000, 5000),
+        ('more-than-slips', 2023, 0, 0);
+      INSERT INTO withholding_slips (id, year, payment_amount, withholding_tax, social_insurance) VALUES
+        ('s3', 2023, 100000, 1000, 9000);
+    `);
+    raw.exec(migs.find((x) => x.version === 17)!.sql);
+    const slips = raw.prepare("SELECT id, income_kind, shumoku FROM withholding_slips ORDER BY id").all();
+    expect(slips).toEqual([
+      { id: "s1", income_kind: "salary", shumoku: null },
+      { id: "s2", income_kind: "salary", shumoku: null },
+      { id: "s3", income_kind: "salary", shumoku: null },
+    ]);
+    const returns = raw
+      .prepare(
+        "SELECT id, salary_revenue, salary_income, extra_social_insurance, extra_withholding FROM tax_returns ORDER BY id",
+      )
+      .all();
+    expect(returns).toEqual([
+      // 源泉徴収票の分は、源泉徴収票から足すので extra に入れない
+      { id: "more-than-slips", salary_revenue: 0, salary_income: 0, extra_social_insurance: 0, extra_withholding: 0 },
+      // 源泉徴収票の無い年: 画面で入れていた額
+      { id: "typed", salary_revenue: 0, salary_income: 0, extra_social_insurance: 210000, extra_withholding: 5000 },
+      { id: "with-slips", salary_revenue: 0, salary_income: 0, extra_social_insurance: 0, extra_withholding: 0 },
+    ]);
+    // 種類は 2 つだけ
+    expect(() => raw.exec("UPDATE withholding_slips SET income_kind = 'pension' WHERE id = 's1'")).toThrow();
+    raw.close();
+  });
+});

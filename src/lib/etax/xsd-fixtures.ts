@@ -12,6 +12,7 @@ import type { ConsumptionTaxStandardData } from "./rsh0010";
 import type { ConsumptionTaxSimplifiedData } from "./rsh0030";
 import type { JournalLike } from "./mapping";
 import type { FixedAsset, FixedAssetDepreciation, TaxReturn, WithholdingSlip } from "@/types";
+import { computeIncomeTaxReturn, taxReturnColumns, type IncomeTaxReturnInput } from "@/lib/income-tax-return";
 
 /** 必須の項目だけを入れた納税者 */
 export const TAXPAYER_MINIMAL: TaxpayerInfo = {
@@ -325,6 +326,25 @@ export const BLUE_FULL: BlueReturnData = {
 
   bs: {
     kimatsu_date: "2025-12-31",
+    // 追加科目 (専用の欄が無い科目) は、資産・負債それぞれ 7 行まで。科目名は 10 文字まで
+    extra_assets: [
+      { name: "仮払金", kishu: 1_001, kimatsu: 1_002 },
+      { name: "ソフトウェア", kimatsu: 2_002 },
+      { name: "敷金", kishu: 3_001 },
+      { name: "差入保証金", kishu: 4_001, kimatsu: 4_002 },
+      { name: "仮払消費税", kimatsu: -5_002 },
+      { name: "未収入金", kishu: 6_001, kimatsu: 6_002 },
+      { name: "その他", kishu: 7_001, kimatsu: 7_002 },
+    ],
+    extra_liabilities: [
+      { name: "未払消費税", kishu: 1_101, kimatsu: 1_102 },
+      { name: "仮受消費税", kimatsu: 2_102 },
+      { name: "仮受金", kishu: 3_101 },
+      { name: "未払費用（とても長い科目の名前）", kishu: 4_101, kimatsu: 4_102 },
+      { name: "源泉所得税預り", kimatsu: 5_102 },
+      { name: "長期未払金", kishu: 6_101, kimatsu: 6_102 },
+      { name: "その他", kishu: 7_101, kimatsu: 7_102 },
+    ],
     genkin_kishu: 100_001,
     genkin_kimatsu: 110_002,
     toza_kishu: 200_003,
@@ -518,42 +538,67 @@ export const BLUE_LOSS: BlueReturnData = {
 // 画面と同じ経路 (DB の行 → mapping.ts → XTX) を通すための、アプリの形のデータ
 // ──────────────────────────────────────────────────────────
 
-/** 確定申告の計算結果 (青色・2025 年分)。税額は計算として辻褄が合う値 */
-export const APP_TAX_RETURN: TaxReturn = {
-  id: "tr-2025",
+/** 給与の源泉徴収票 (2025 年分) */
+export const APP_SLIP: WithholdingSlip = {
+  id: "ws-1",
   user_id: "local-user",
   year: 2025,
-  return_type: "blue",
-  status: "calculated",
-  revenue_total: 8_000_000,
-  expense_total: 3_000_000,
-  income_total: 5_000_000,
-  basic_deduction: 580_000,
-  social_insurance_deduction: 600_000,
+  income_kind: "salary",
+  shumoku: null,
+  payer_name: "株式会社サンプル",
+  payer_address: "東京都千代田区千代田1-1-1",
+  payment_amount: 1_200_000,
+  withholding_tax: 20_000,
+  social_insurance: 0,
   life_insurance_deduction: 0,
   earthquake_insurance_deduction: 0,
-  spouse_deduction: 0,
-  dependents_deduction: 0,
-  medical_deduction: 0,
-  small_business_deduction: 0,
-  blue_special_deduction: 650_000,
-  // 5,000,000 − 650,000 − 580,000 − 600,000
-  taxable_income: 3_170_000,
-  // 3,170,000 × 10% − 97,500
-  income_tax: 219_500,
-  // 219,500 × 2.1% (1 円未満切捨て)
-  reconstruction_tax: 4_609,
-  withholding_total: 20_000,
-  // 219,500 + 4,609 − 20,000 = 204,109 → 百円未満切捨て
-  tax_due: 204_100,
-  consumption_tax_amount: 0,
-  consumption_tax_type: "standard",
-  my_number_encrypted: null,
-  etax_submission_id: null,
-  etax_submitted_at: null,
+  housing_loan_deduction: 0,
+  dependents_count: 0,
+  image_url: null,
+  ocr_text: null,
   created_at: "",
-  updated_at: "",
 };
+
+/**
+ * 確定申告ページの入力 (青色・2025 年分): 売上 8,000,000 / 経費 3,000,000 / 給与 1,200,000
+ * (源泉徴収税額 20,000) / 国民年金など 600,000。
+ *   事業所得 5,000,000 − 650,000 = 4,350,000 / 給与所得 1,200,000 − 650,000 = 550,000 / 合計 4,900,000
+ *   基礎控除 630,000 (2025 年分・489 万円超) → 課税される所得 3,670,000 → 所得税 306,500 / 復興 6,436
+ *   312,936 − 20,000 = 292,936 → 百円未満切捨て 292,900
+ */
+export const APP_RETURN_INPUT: IncomeTaxReturnInput = {
+  year: 2025,
+  returnType: "blue",
+  revenue: 8_000_000,
+  expense: 3_000_000,
+  slips: [APP_SLIP],
+  extraSocialInsurance: 600_000,
+  extraWithholding: 0,
+  lifeInsurance: 0,
+  earthquakeInsurance: 0,
+  spouse: 0,
+  dependents: 0,
+  medical: 0,
+  smallBusiness: 0,
+};
+
+/** 確定申告ページが保存する行 (APP_RETURN_INPUT を計算した結果) */
+export function appTaxReturn(input: IncomeTaxReturnInput = APP_RETURN_INPUT): TaxReturn {
+  return {
+    id: `tr-${input.year}`,
+    user_id: "local-user",
+    ...taxReturnColumns(input, computeIncomeTaxReturn(input)),
+    consumption_tax_amount: 0,
+    consumption_tax_type: "standard",
+    my_number_encrypted: null,
+    etax_submission_id: null,
+    etax_submitted_at: null,
+    created_at: "",
+    updated_at: "",
+  };
+}
+
+export const APP_TAX_RETURN: TaxReturn = appTaxReturn();
 
 /** APP_TAX_RETURN と辻褄の合う仕訳 (売上 8,000,000 / 経費 3,000,000) */
 export const APP_JOURNALS: JournalLike[] = [
@@ -574,25 +619,6 @@ export const APP_JOURNALS: JournalLike[] = [
     ],
   },
 ];
-
-/** 源泉徴収票 (源泉徴収税額は APP_TAX_RETURN.withholding_total と同じ) */
-export const APP_SLIP: WithholdingSlip = {
-  id: "ws-1",
-  user_id: "local-user",
-  year: 2025,
-  payer_name: "株式会社サンプル",
-  payer_address: "東京都千代田区千代田1-1-1",
-  payment_amount: 1_200_000,
-  withholding_tax: 20_000,
-  social_insurance: 0,
-  life_insurance_deduction: 0,
-  earthquake_insurance_deduction: 0,
-  housing_loan_deduction: 0,
-  dependents_count: 0,
-  image_url: null,
-  ocr_text: null,
-  created_at: "",
-};
 
 export const APP_ASSET: FixedAsset = {
   id: "fa-1",

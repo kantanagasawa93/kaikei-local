@@ -40,6 +40,8 @@ import {
   type ReceiptJournalRef,
 } from "@/lib/statement-receipt-match";
 import { ReceiptPreviewDialog } from "@/components/review/ReceiptPreviewDialog";
+import { looksLikeCardSettlement } from "@/lib/card-settlement";
+import { confirmDialog } from "@/lib/confirm";
 import type { BankAccount, BankTransaction } from "@/types";
 
 export default function TransactionsPage() {
@@ -142,12 +144,23 @@ export default function TransactionsPage() {
     }
   }
 
-  async function handleCreateJournal(transaction: BankTransaction) {
+  async function handleCreateJournal(transaction: BankTransaction, opts: { asCardSettlement?: boolean } = {}) {
     if (busyIds.current.has(transaction.id)) return;
+    const account = bankAccounts.find((a) => a.id === transaction.bank_account_id);
+    // カードの引き落としを経費で仕訳すると、カードで使った分 (領収書・カードの明細) と二重になる
+    if (!opts.asCardSettlement && looksLikeCardSettlement(transaction, account)) {
+      const ok = await confirmDialog(
+        "この明細はカードの引き落としに見えます。カードで使った分は、領収書やカードの明細で経費になっているので、" +
+          "ここで経費として仕訳すると二重に計上されます。\n\nカードの引き落としなら、「未払金の支払いとして仕訳」を押してください。" +
+          "カードの引き落としではない時だけ、経費として仕訳します。",
+        "経費として仕訳しますか？",
+      );
+      if (!ok) return;
+    }
     busyIds.current.add(transaction.id);
     try {
-      const account = bankAccounts.find((a) => a.id === transaction.bank_account_id);
-      await journalizeBankTransaction(transaction, account);
+      await journalizeBankTransaction(transaction, account, opts);
+      if (opts.asCardSettlement) toast.success("未払金の支払い (カードの引き落とし) として仕訳しました");
     } catch (e) {
       if (e instanceof BankTxAlreadyHandledError) toast.info(e.message);
       else toast.error(`仕訳を作成できませんでした: ${(e as Error)?.message || String(e)}`);
@@ -308,6 +321,12 @@ export default function TransactionsPage() {
       </Card>
 
       {/* 取込済み明細 */}
+      {bankAccounts.find((a) => a.id === selectedAccountId)?.account_type === "bank" && (
+        <p className="text-xs text-muted-foreground">
+          カード会社への支払い (引き落とし) は、経費ではなく「未払金の支払い」として仕訳します。摘要からカード会社と読めた行には案内を出します。
+          読めなかった行は、自動登録ルールで科目を「未払金」にすると、次から同じように仕訳できます。
+        </p>
+      )}
       <div className="flex gap-2">
         <Input
           type="month"
@@ -346,6 +365,9 @@ export default function TransactionsPage() {
                 {filteredTransactions.map((t) => {
                   const candidate = t.status === "unmatched" ? candidates.get(t.id) : undefined;
                   const linked = t.status === "matched" ? linkedReceipts.get(t.id) : undefined;
+                  const settlement =
+                    t.status === "unmatched" &&
+                    looksLikeCardSettlement(t, bankAccounts.find((a) => a.id === t.bank_account_id));
                   return (
                   <TableRow key={t.id}>
                     <TableCell className="text-sm align-top">{t.date}</TableCell>
@@ -356,6 +378,23 @@ export default function TransactionsPage() {
                         <Badge variant="secondary" className="text-xs mt-1">
                           {t.category}
                         </Badge>
+                      )}
+                      {settlement && (
+                        <div className="mt-1.5 space-y-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-900">
+                          <p>
+                            カードの引き落としに見えます。カードで使った分は、領収書やカードの明細で経費になっているので、
+                            引き落としは「未払金の支払い」として仕訳します (経費には入れません)。
+                          </p>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-6 bg-background text-xs"
+                            onClick={() => handleCreateJournal(t, { asCardSettlement: true })}
+                          >
+                            <CreditCard className="h-3 w-3 mr-1" />
+                            未払金の支払いとして仕訳
+                          </Button>
+                        </div>
                       )}
                       {candidate && (
                         <div className="mt-1.5 space-y-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-900">

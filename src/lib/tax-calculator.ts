@@ -66,6 +66,68 @@ export function calculateBasicDeduction(income: number, year?: number): number {
 }
 
 /**
+ * 給与所得 (給与所得控除後の給与等の金額)。国税庁タックスアンサー No.1410 (令和8年4月1日現在法令等)。
+ *
+ * revenue は給与等の収入金額 (源泉徴収票の支払金額。2 か所以上から受けていれば、その合計)。
+ * 660 万円未満は所得税法別表第五 (年末調整等のための給与所得控除後の給与等の金額の表) で求める決まりで、
+ * 表の値は、収入金額 ÷ 4 の千円未満を切り捨てた額 (A) を使う次の式と同じになる。
+ *
+ *   給与所得控除の最低額   令和2〜6年分 55 万円 / 令和7年分 65 万円 /
+ *                          令和8・9年分 74 万円 (69 万円 + 特例 5 万円) / 令和10年分以後 69 万円
+ *
+ * 最低額が効く範囲の終わりの行 (令和2〜6年分の 1,619,000〜1,627,999 円、令和8・9年分の
+ * 2,191,000〜2,199,999 円) は、表の行の下限で決まる値なので、表のとおりに書く。
+ * 令和10年分以後は、その境目の行がまだ公表されていないので「最低額を引いた額」と「式」の小さい方にする
+ * (表が公表されたら確かめる)。令和元年分以前は扱わない (令和2年分の表で計算する)。
+ */
+export function calculateSalaryIncome(revenue: number, year: number): number {
+  const x = Math.max(0, Math.floor(revenue || 0));
+  if (x >= 8_500_000) return x - 1_950_000;
+  // 6,600,000 円以上は式。0.9 を浮動小数で掛けない (端数が 1 円ずれる)
+  if (x >= 6_600_000) return Math.floor((x * 9) / 10) - 1_100_000;
+
+  const a = Math.floor(x / 4000) * 1000;
+  const byFormula = (): number => {
+    if (x >= 3_600_000) return (a * 32) / 10 - 440_000;
+    if (x >= 1_800_000) return (a * 28) / 10 - 80_000;
+    return (a * 24) / 10 + 100_000; // 1,628,000〜1,799,999 円 (令和2〜6年分だけが使う)
+  };
+
+  if (year <= 2024) {
+    if (x < 551_000) return 0;
+    if (x < 1_619_000) return x - 550_000;
+    if (x < 1_620_000) return 1_069_000;
+    if (x < 1_622_000) return 1_070_000;
+    if (x < 1_624_000) return 1_072_000;
+    if (x < 1_628_000) return 1_074_000;
+    return byFormula();
+  }
+  if (year === 2025) {
+    if (x < 651_000) return 0;
+    if (x < 1_900_000) return x - 650_000;
+    return byFormula();
+  }
+  if (year === 2026 || year === 2027) {
+    if (x < 741_000) return 0;
+    if (x < 2_191_000) return x - 740_000;
+    if (x < 2_193_000) return 1_451_000;
+    if (x < 2_196_000) return 1_453_000;
+    if (x < 2_200_000) return 1_456_000;
+    return byFormula();
+  }
+  // 令和10年分以後
+  if (x < 691_000) return 0;
+  if (x < 1_800_000) return x - 690_000;
+  return Math.min(x - 690_000, byFormula());
+}
+
+/** 給与所得控除の額 (給与の収入 − 給与所得) */
+export function salaryDeductionOf(revenue: number, year: number): number {
+  const x = Math.max(0, Math.floor(revenue || 0));
+  return x - calculateSalaryIncome(x, year);
+}
+
+/**
  * 青色申告特別控除の額。事業の所得 (売上 − 経費) を超えては引けない
  * (赤字や少額の黒字の年に、所得をマイナスにする控除はできない)。
  */

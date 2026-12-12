@@ -1336,6 +1336,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V16_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 17,
+            description: "salary_income_and_withholding_kind",
+            sql: migrations::SCHEMA_V17_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

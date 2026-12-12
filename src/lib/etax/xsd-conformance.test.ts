@@ -27,7 +27,8 @@ import { NAMESPACES, PROCEDURE_CODES, FORM_VERSIONS } from "./codes";
 import { wrapInEnvelope } from "./envelope";
 import { buildItSection } from "./it-section";
 import { buildKOA020Part, type IncomeReturnData } from "./koa020";
-import { buildKOA210Part, type BlueReturnData } from "./koa210";
+import { buildKOA210Part, computeBlueProfitLoss, type BlueReturnData } from "./koa210";
+import { crossCheckShotoku } from "./cross-check";
 import { buildShotokuShinkokuXtx } from "./rko0010";
 import { buildConsumptionTaxStandardXtx } from "./rsh0010";
 import { buildConsumptionTaxSimplifiedXtx } from "./rsh0030";
@@ -47,8 +48,10 @@ import {
   APP_ASSET,
   APP_DEPRECIATION,
   APP_JOURNALS,
+  APP_RETURN_INPUT,
   APP_SLIP,
   APP_TAX_RETURN,
+  appTaxReturn,
   BLUE_FULL,
   BLUE_LOSS,
   BLUE_MANY_ASSETS,
@@ -247,7 +250,7 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       const income = taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei });
       income.income_details = withholdingSlipsToIncomeDetails([APP_SLIP]);
       const blue = aggregateBlueReturnData(taxReturn, APP_JOURNALS);
-      blue.bs = aggregateBalanceSheet(taxReturn.year, APP_JOURNALS);
+      blue.bs = aggregateBalanceSheet(taxReturn.year, APP_JOURNALS, { aoiroMae: computeBlueProfitLoss(blue).aoiro_mae });
       blue.depreciation = fixedAssetsToDepreciationItems([APP_ASSET], [APP_DEPRECIATION], taxReturn.year);
       return buildShotokuShinkokuXtx(fixtureContext(), { income, blue });
     };
@@ -255,7 +258,7 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
     it.each([
       ["予定納税なし", 0],
       ["予定納税あり (納める税金が残る)", 100_000],
-      ["予定納税が申告納税額と同じ (納める税金 0 円)", 204_100],
+      ["予定納税が申告納税額と同じ (納める税金 0 円)", 292_900],
       ["予定納税の方が多い (還付される税金)", 300_000],
     ])("所得税: %s", (label, yotei) => {
       const xtx = shotokuFromApp(yotei);
@@ -263,23 +266,40 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
     });
 
     it("所得税: 源泉徴収税額の方が多い (申告納税額がマイナス)", () => {
-      const xtx = shotokuFromApp(0, { ...APP_TAX_RETURN, withholding_total: 300_000, tax_due: -75_891 });
+      const refund = appTaxReturn({ ...APP_RETURN_INPUT, extraWithholding: 380_000 });
+      expect(refund.tax_due).toBe(-87_064);
+      const xtx = shotokuFromApp(0, refund);
       expect(validate(xtx.xml, "RKO0010", "RKO0010-app-refund")).toEqual([]);
     });
 
-    it("所得税: 赤字の年", () => {
-      const loss: typeof APP_TAX_RETURN = {
-        ...APP_TAX_RETURN,
-        revenue_total: 8_000_000,
-        expense_total: 9_000_000,
-        income_total: -1_000_000,
-        taxable_income: 0,
-        income_tax: 0,
-        reconstruction_tax: 0,
-        tax_due: -20_000,
-      };
+    it("所得税: 事業が赤字の年 (給与所得と損益通算して、合計がマイナス)", () => {
+      const loss = appTaxReturn({ ...APP_RETURN_INPUT, expense: 9_000_000 });
+      expect(loss.income_total).toBe(-1_000_000);
+      expect(loss.tax_due).toBe(-20_000);
       const xtx = shotokuFromApp(0, loss);
+      expect(xtx.xml).toContain("<ABB00410>-450000</ABB00410>");
       expect(validate(xtx.xml, "RKO0010", "RKO0010-app-loss")).toEqual([]);
+    });
+
+    it("所得税: 給与の欄と、報酬の支払調書 (所得の内訳の「営業等」)", () => {
+      const businessSlip = { ...APP_SLIP, id: "ws-2", income_kind: "business" as const, payment_amount: 300_000, withholding_tax: 30_630 };
+      const input = { ...APP_RETURN_INPUT, slips: [APP_SLIP, businessSlip] };
+      const taxReturn = appTaxReturn(input);
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      income.income_details = withholdingSlipsToIncomeDetails(input.slips);
+      expect(income.kyuyo_income).toBe(1_200_000);
+      expect(income.kyuyo_shotoku).toBe(550_000);
+      expect(income.goukei_shotoku).toBe(4_900_000);
+      expect(income.gensen_choshu).toBe(50_630);
+      expect(income.income_details.map((r) => [r.kind, r.shumoku])).toEqual([
+        ["給与", "給料・賞与"],
+        ["営業等", "報酬"],
+      ]);
+      expect(crossCheckShotoku(income)).toEqual([]);
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      expect(xtx.xml).toContain("<ABB00080>1200000</ABB00080>");
+      expect(xtx.xml).toContain("<ABB00370>550000</ABB00370>");
+      expect(validate(xtx.xml, "RKO0010", "RKO0010-app-salary")).toEqual([]);
     });
 
     const SALES = { standard: 8_800_000, reduced: 1_080_000 };

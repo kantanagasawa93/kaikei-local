@@ -13,6 +13,7 @@
  *
  * 下には、明細取込と二重になっている支払い (領収書の仕訳と、明細から作った仕訳の両方がある) を出す
  * (statement-receipt-match.ts)。同じ支払いかどうかは利用者が 1 件ずつ決める。
+ * その下に、経費で仕訳したカードの引き落とし (card-settlement.ts) を出し、未払金の支払いに直せるようにする。
  */
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -27,6 +28,11 @@ import {
   type UndoInfo,
 } from "@/lib/account-reassign";
 import { counterAccountOf } from "@/lib/bank-journal";
+import {
+  CARD_PAYABLE,
+  findSettlementsBookedAsExpense,
+  type SettlementBookedAsExpense,
+} from "@/lib/card-settlement";
 import { confirmDialog } from "@/lib/confirm";
 import { todayLocal } from "@/lib/date-utils";
 import {
@@ -86,6 +92,8 @@ export function PaymentSourceTab({
   const [undo, setUndo] = useState<UndoInfo | null>(null);
   /** 明細取込と二重になっている支払い */
   const [doubles, setDoubles] = useState<DoubleCounted[]>([]);
+  /** 経費で仕訳したカードの引き落とし */
+  const [settlements, setSettlements] = useState<SettlementBookedAsExpense[]>([]);
 
   /** 選んだ明細 (貸方の行) */
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -103,7 +111,7 @@ export function PaymentSourceTab({
     try {
       const range =
         year === "all" ? { from: "0000-01-01", to: "9999-12-31" } : { from: `${year}-01-01`, to: `${year}-12-31` };
-      const [result, last, doubled] = await Promise.all([
+      const [result, last, doubled, settled] = await Promise.all([
         listPaymentGroups(range),
         getLastReassign(),
         // 二重計上の一覧が読めなくても、支払元の一覧は使えるようにする
@@ -111,11 +119,16 @@ export function PaymentSourceTab({
           console.warn("[payment-source] 二重計上の一覧を読めませんでした:", e);
           return [] as DoubleCounted[];
         }),
+        findSettlementsBookedAsExpense(year === "all" ? undefined : range).catch((e) => {
+          console.warn("[payment-source] カードの引き落としの一覧を読めませんでした:", e);
+          return [] as SettlementBookedAsExpense[];
+        }),
       ]);
       if (seq !== loadSeq.current) return;
       setData(result);
       setUndo(last);
       setDoubles(doubled);
+      setSettlements(settled);
       setError(null);
     } catch (e) {
       if (seq !== loadSeq.current) return;
@@ -237,6 +250,31 @@ export function PaymentSourceTab({
     } catch (e) {
       if (e instanceof LinkTargetChangedError) toast.info(e.message);
       else toast.error(`まとめられませんでした: ${errorMessage(e)}`);
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 経費で仕訳したカードの引き落としを、未払金の支払いに直す (取り消しの履歴は支払元の付け替えと共通) */
+  async function fixSettlements(items: SettlementBookedAsExpense[]) {
+    if (items.length === 0 || busy || loading) return;
+    const total = items.reduce((s, i) => s + i.amount, 0);
+    const ok = await confirmDialog(
+      `カードの引き落とし ${items.length} 件 (${yen(total)}) の科目を、経費から「${CARD_PAYABLE.name}」に付け替えます。` +
+        "経費は、カードで使った時の仕訳 (領収書・カードの明細) の側にだけ残ります。\n\n" +
+        "カードで使った分をまだ記帳していない時は、経費が減るだけになります (領収書やカードの明細を先に登録してください)。" +
+        "直後なら「取り消す」で元に戻せます。",
+      "未払金の支払いに直しますか？",
+    );
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const result = await reassignLines({ lineIds: items.flatMap((i) => i.lineIds), toCode: CARD_PAYABLE.code });
+      toast.success(`${result.lines} 件を「${result.toName}」の支払いに直しました`);
+      await afterChange();
+    } catch (e) {
+      toast.error(`直せませんでした: ${errorMessage(e)}`);
       await load();
     } finally {
       setBusy(false);
@@ -595,6 +633,54 @@ export function PaymentSourceTab({
                   </div>
                   <Button variant="outline" size="sm" onClick={() => handleMerge(d)} disabled={busy}>
                     1 つにする
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      )}
+
+      {settlements.length > 0 && (
+        <Card className={cn("border-amber-300", loading && "pointer-events-none opacity-60")}>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <CardTitle className="text-base">
+                経費で仕訳したカードの引き落とし ({settlements.length.toLocaleString("ja-JP")} 件)
+              </CardTitle>
+              {settlements.length > 1 && (
+                <Button variant="outline" size="sm" onClick={() => fixSettlements(settlements)} disabled={busy}>
+                  まとめて未払金の支払いに直す
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              銀行口座の明細のうち、摘要からカードの引き落としと読めたものを、経費の科目で仕訳しています。
+              カードで使った分を領収書やカードの明細で記帳していれば、同じ支払いが経費に 2 回入っています。
+              引き落としは「未払金の支払い」(借方 未払金 / 貸方 普通預金) にします。カードの引き落としでないものは、そのままで構いません。
+            </p>
+            <ul className="divide-y divide-border">
+              {settlements.map((item) => (
+                <li key={item.tx.id} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 py-2 text-sm">
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <p className="font-medium tabular-nums">
+                      {item.tx.date}・{yen(item.amount)}
+                      {item.account && <span className="ml-2 font-normal text-muted-foreground">{item.account.name}</span>}
+                    </p>
+                    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere] [word-break:break-word]">
+                      {item.tx.description}（いまの科目: {item.accountNames.join("・")}）{" "}
+                      <Link
+                        href={`/journals/edit/?id=${item.journalId}`}
+                        className="whitespace-nowrap text-primary underline-offset-4 hover:underline"
+                      >
+                        仕訳を開く
+                      </Link>
+                    </p>
+                  </div>
+                  <Button variant="outline" size="sm" onClick={() => fixSettlements([item])} disabled={busy}>
+                    未払金の支払いに直す
                   </Button>
                 </li>
               ))}

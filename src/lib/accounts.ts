@@ -541,6 +541,32 @@ export async function loadAccountCategoryMap(): Promise<AccountCategoryMap> {
   return map;
 }
 
+/** コード → 科目名と区分 (既定の科目表 + DB の科目) */
+export type AccountDirectory = ReadonlyMap<string, { name: string; category: Account["category"] }>;
+
+/** 既定の科目表だけの AccountDirectory */
+export const DEFAULT_ACCOUNT_DIRECTORY: AccountDirectory = new Map(
+  DEFAULT_ACCOUNTS.map((a) => [a.code, { name: a.name, category: a.category }]),
+);
+
+/**
+ * 既定の科目表 + DB の accounts テーブルの「コード → 科目名と区分」。loadAccountCategoryMap と同じく、
+ * 既定のコードは DB 側で上書きさせない。DB を読めなかった時は投げる (申告書の科目を黙って落とさない)
+ */
+export async function loadAccountDirectory(): Promise<AccountDirectory> {
+  const map = new Map(DEFAULT_ACCOUNT_DIRECTORY);
+  const { db } = await import("@/lib/localDb");
+  const { data, error } = await db.from("accounts").select("code, name, category");
+  if (error) throw error;
+  for (const row of (data as { code: string; name: string | null; category: string }[] | null) ?? []) {
+    const cat = row.category as Account["category"];
+    if (row.code && !map.has(row.code) && CATEGORIES.includes(cat)) {
+      map.set(row.code, { name: (row.name ?? "").trim() || row.code, category: cat });
+    }
+  }
+  return map;
+}
+
 /** 損益計算書・貸借対照表のどこに入るか。 */
 export type AccountKind = "revenue" | "cogs" | "expense" | "bs";
 

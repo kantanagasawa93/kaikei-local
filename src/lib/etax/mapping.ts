@@ -21,6 +21,8 @@ import type {
   DepreciationItem,
   BalanceSheetData,
 } from "./index";
+import { BS_EXTRA_ROWS_MAX, type BalanceSheetExtraRow } from "./koa210";
+import { DEFAULT_SHUMOKU, slipKind } from "@/lib/income-tax-return";
 import type { ShohiCommonData } from "./shohi-common";
 import { settleThirdPeriod } from "./koa020";
 import type { ConsumptionTaxResult } from "@/lib/consumption-tax";
@@ -33,8 +35,10 @@ import type {
 import { straightLineRate, monthsInService } from "@/lib/depreciation";
 import {
   classifyAccountCode,
+  DEFAULT_ACCOUNT_DIRECTORY,
   DEFAULT_CATEGORY_MAP,
   type AccountCategoryMap,
+  type AccountDirectory,
 } from "@/lib/accounts";
 
 // ──────────────────────────────────────────────────────────
@@ -87,6 +91,10 @@ const EXPENSE_CODE_MAP: Record<string, keyof BlueReturnData> = {
  * コードから経費キーを解決。専用の欄が無い経費は "zappi" (雑費) に寄せる。
  * 完全一致のみ (前方一致で別の科目に寄せると、桁数の違うコードが誤って入る)。
  */
+/** 期首商品棚卸高・期末商品棚卸高 (科目表 accounts.ts) */
+const OPENING_INVENTORY_CODE = "500";
+const CLOSING_INVENTORY_CODE = "502";
+
 export function resolveExpenseKey(accountCode: string): keyof BlueReturnData {
   return EXPENSE_CODE_MAP[accountCode] ?? "zappi";
 }
@@ -139,6 +147,9 @@ export function taxReturnToIncomeReturnData(
   const shotokuzeiNoGaku = tr.income_tax + tr.reconstruction_tax;
   // 事業所得 = 売上 − 経費 − 青色申告特別控除
   const businessIncome = tr.income_total - blueSpecial;
+  // 給与 (確定申告ページで源泉徴収票から計算した額。migration v17 より前の行は 0)
+  const salaryRevenue = Math.max(0, Math.round(tr.salary_revenue ?? 0));
+  const salaryIncome = salaryRevenue > 0 ? Math.max(0, Math.round(tr.salary_income ?? 0)) : 0;
 
   // 申告納税額 (ABB00720) = 所得税等の額 − 源泉徴収税額。黒字の時は百円未満切捨て・赤字 (還付) はそのまま
   // (KOA020 項目の仕様書の計算式。外国税額控除等は扱っていない)
@@ -152,12 +163,15 @@ export function taxReturnToIncomeReturnData(
 
     // 収入金額等
     eigyo_income: tr.revenue_total,
+    kyuyo_income: salaryRevenue > 0 ? salaryRevenue : undefined,
 
     // 所得金額等。tax_returns.income_total は「売上 − 経費」(青色申告特別控除前) なので、
     // 申告書の所得金額 (①・⑫) には控除後の金額を入れる。控除前のままだと
     // 決算書の所得金額と一致せず、⑫ − 所得控除 ≠ 課税される所得金額 になる。
     eigyo_shotoku: businessIncome,
-    goukei_shotoku: businessIncome,
+    kyuyo_shotoku: salaryRevenue > 0 ? salaryIncome : undefined,
+    // 合計 (⑫)。事業の赤字は給与所得から差し引く (損益通算)
+    goukei_shotoku: businessIncome + salaryIncome,
 
     // 所得控除
     iryo_kojo: tr.medical_deduction,
@@ -221,6 +235,9 @@ export function aggregateBlueReturnData(
 
   let uriage = 0;
   let shiire = 0;
+  // 期首・期末の商品棚卸高 (500・502) は、決算書の別の欄に書く (仕入金額に混ぜない)
+  let kishuTanaoroshi = 0;
+  let kimatsuTanaoroshi = 0;
 
   for (const j of journals) {
     // "YYYY-MM-DD" の月をそのまま読む (new Date() だと UTC 解釈でタイムゾーンによっては前月になる)
@@ -236,10 +253,16 @@ export function aggregateBlueReturnData(
         uriage += amount;
         if (monthly[month]) monthly[month].income! += amount;
       } else if (kind === "cogs") {
-        // 売上原価 (仕入)
+        // 売上原価。期首・期末の商品棚卸高は別の欄、それ以外は仕入金額 (月別の仕入金額にも入れる)
         const amount = l.debit_amount - l.credit_amount;
-        shiire += amount;
-        if (monthly[month]) monthly[month].cost! += amount;
+        if (code === OPENING_INVENTORY_CODE) {
+          kishuTanaoroshi += amount;
+        } else if (code === CLOSING_INVENTORY_CODE) {
+          kimatsuTanaoroshi -= amount; // 期末棚卸高は貸方 (売上原価から引く)
+        } else {
+          shiire += amount;
+          if (monthly[month]) monthly[month].cost! += amount;
+        }
       } else if (kind === "expense") {
         // 経費
         const amount = l.debit_amount - l.credit_amount;
@@ -254,6 +277,8 @@ export function aggregateBlueReturnData(
     jigyo_kikan_itaru_to: `${tr.year}-12-31`,
     uriage,
     shiire,
+    kishu_tanaoroshi: kishuTanaoroshi || undefined,
+    kimatsu_tanaoroshi: kimatsuTanaoroshi || undefined,
     monthly,
     aoiro_tokubetsu_kojo: opts?.aoiroTokubetsuKojo ?? tr.blue_special_deduction,
     senjusha_kyuyo: opts?.senjushaKyuyo,
@@ -295,14 +320,18 @@ export function aggregateBlueReturnData(
 export function withholdingSlipsToIncomeDetails(
   slips: WithholdingSlip[]
 ): IncomeBreakdownItem[] {
-  return slips.map((s) => ({
-    kind: "給与",
-    shumoku: "給料・賞与",
-    payer_name: (s.payer_name ?? "").trim(),
-    payer_identifier: (s.payer_address ?? "").trim() || undefined,
-    income: s.payment_amount,
-    withholding: s.withholding_tax,
-  }));
+  // 所得の種類: 給与の源泉徴収票は「給与」、報酬の支払調書は事業所得の「営業等」
+  return slips.map((s) => {
+    const kind = slipKind(s);
+    return {
+      kind: kind === "business" ? "営業等" : "給与",
+      shumoku: (s.shumoku ?? "").trim() || DEFAULT_SHUMOKU[kind],
+      payer_name: (s.payer_name ?? "").trim(),
+      payer_identifier: (s.payer_address ?? "").trim() || undefined,
+      income: s.payment_amount,
+      withholding: s.withholding_tax,
+    };
+  });
 }
 
 /** 支払者の名前か所在地が入っていない源泉徴収票の枚数 (e-Tax の「所得の内訳」では、どちらも要る) */
@@ -369,55 +398,16 @@ export function fixedAssetsToDepreciationItems(
 // ──────────────────────────────────────────────────────────
 
 /**
- * 勘定科目コード → 貸借対照表項目キー へのマッピング。
- * 先頭桁で科目区分が決まるので、詳細マップを使う。
- *
- * 1xx = 流動資産
- *   111 現金
- *   112 当座預金 / 普通預金
- *   113 定期預金
- *   114 売掛金
- *   115 棚卸資産
- *   116 前払金
- *   117 貸付金
- * 13x = 固定資産
- *   131 建物
- *   132 建物附属設備
- *   133 機械装置
- *   134 車両運搬具
- *   135 工具・器具・備品
- *   136 土地
- * 2xx = 負債
- *   211 支払手形
- *   212 買掛金
- *   213 借入金
- *   214 未払金
- *   215 前受金
- *   216 預り金
- *   218 貸倒引当金
- * 3xx = 資本
- *   311 元入金
- *   312 事業主貸
- *   313 事業主借
- */
-function bsKeyFromAccountCode(code: string): {
-  side: "asset" | "liability";
-  base: string;
-} | null {
-  return BS_CODE_MAP[code] ?? null;
-}
-
-/**
  * アプリの勘定科目コード → 貸借対照表 (KOA210) の欄。
  *
- * 以前は上のコメントにある古いコード体系 (111=現金、112=普通預金、311=元入金…) を
+ * 以前は古いコード体系 (111=現金、112=普通預金、311=元入金…) を
  * 前提にしていたため、現在の科目表 (100=現金、110=普通預金、300=元入金…) では
  * ほぼ全ての残高がどの欄にも入らず、貸借対照表が日付だけになっていた。
  * 一致してしまう一部のコードは逆に別の欄へ入っていた (111 当座預金 → 現金 など)。
  *
  * 決算書に専用の欄が無い科目 (未収入金・仮払金・仮払/仮受消費税・ソフトウェア・
- * 未払消費税・仮受金) は対応させていない。これらに残高がある場合、貸借の合計は
- * 手で空欄に書き足す必要がある。
+ * 未払消費税・仮受金・マスタ取込で増やした科目) は、追加科目の行に科目名で書く (buildBalanceSheet)。
+ * 事業主貸 (190)・事業主借 (290)・元入金 (300) は、それぞれの欄に別の求め方で入れる。
  */
 const BS_CODE_MAP: Record<string, { side: "asset" | "liability"; base: string }> = {
   "100": { side: "asset", base: "genkin" }, // 現金
@@ -444,114 +434,224 @@ const BS_CODE_MAP: Record<string, { side: "asset" | "liability"; base: string }>
   "230": { side: "liability", base: "maeuke" }, // 前受金
   "240": { side: "liability", base: "kariirekin" }, // 短期借入金
   "241": { side: "liability", base: "kariirekin" }, // 長期借入金
-  "300": { side: "liability", base: "motoire" }, // 元入金
 };
 
+/** 事業主貸・事業主借・元入金 (貸借対照表で別の欄に書く科目) */
+const OWNER_DRAW_CODE = "190";
+const OWNER_INVESTMENT_CODE = "290";
+
+/** 貸借対照表の集計結果と、合わない時の原因を調べるための情報 */
+export interface BalanceSheetAggregate {
+  bs: BalanceSheetData;
+  /** 帳簿から求めた、この年の損益 (収益 − 売上原価 − 経費)。決算書の「青色申告特別控除前の所得金額」と同じはず */
+  ledgerProfit: number;
+  /** 決算書に書いた「青色申告特別控除前の所得金額」 */
+  aoiroMae: number;
+  /** 科目表に無い科目の残高 (借方 − 貸方)。貸借対照表のどこにも入れられない */
+  unplaced: Array<{ code: string; kishu: number; kimatsu: number }>;
+  /** 年の初日にある、元入金を動かす仕訳 (開始残高として期首に入れた) */
+  openingJournalIds: string[];
+  /** 年の途中で元入金を動かした額 (貸方 − 借方)。事業主借 (プラス)・事業主貸 (マイナス) に入れた */
+  capitalMovedInYear: number;
+  /** 追加科目の行が足りず「その他」にまとめた科目の名前 */
+  mergedExtra: string[];
+  /** マイナスになった残高 (資産・負債の科目) */
+  negatives: Array<{ code: string; name: string; when: "kishu" | "kimatsu"; amount: number }>;
+}
+
 /**
- * 仕訳全行から BalanceSheetData を集計する。
+ * 仕訳全部から、青色申告決算書の貸借対照表 (4 ページ目) を作る。
  *
- * 前提:
- *   - 期首残高: 前年末時点までの累積 (year の 1/1 時点)
- *   - 期末残高: year の 12/31 時点の残高
- *   - 資産勘定は借方残高 (debit - credit)
- *   - 負債・資本勘定は貸方残高 (credit - debit)
+ * 個人事業の貸借対照表は、毎年 1 月 1 日に事業主貸・事業主借・前の年の所得を元入金に入れ直す。
+ * 帳簿 (仕訳) ではその振替をしないので、ここで次のように組み立てる:
+ *   - 資産・負債の科目: 期首 = 前の年までの仕訳の残高、期末 = その年の末日までの残高
+ *   - 元入金 (期首・期末とも) = 期首の資産の合計 − 期首の負債の合計
+ *     (前の年までの事業主貸・事業主借・所得・元入金の仕訳は、すべてここに入る)
+ *   - 事業主貸・事業主借 (期末だけ) = その年の仕訳の分だけ
+ *   - 青色申告特別控除前の所得金額 (期末だけ) = 損益計算書の金額 (opts.aoiroMae。無ければ帳簿の損益)
+ * これで「期末の資産 + 事業主貸 = 負債 + 事業主借 + 元入金 + 控除前の所得」が成り立つ
+ * (成り立たない時は、科目表に無い科目の仕訳があるか、損益計算書が帳簿と合っていない)。
  *
- * 簡易実装: year 以前の全仕訳の累積で期首残高、year 末までの累積で期末残高。
+ * その年の 1 月 1 日付けで、元入金を動かす資産・負債だけの仕訳 (開始残高の入力) は、期首の残高に入れる。
+ * それ以外の日付で元入金を動かした分は、事業主借 (貸方) ・事業主貸 (借方) として扱う
+ * (年の途中に元入金は変わらない。事業に入れたお金は事業主借)。
+ *
+ * 決算書に専用の欄が無い科目 (未収入金・仮払金・ソフトウェア・未払消費税など) は「追加科目」の行に、
+ * 科目名と金額で書く (資産・負債それぞれ 7 行まで。超えた分は「その他」にまとめる)。
  */
-export function aggregateBalanceSheet(
+export function buildBalanceSheet(
   year: number,
-  allJournals: JournalLike[]
-): BalanceSheetData {
-  const kishuBalance: Record<string, number> = {};
-  const kimatsuBalance: Record<string, number> = {};
+  allJournals: JournalLike[],
+  opts: {
+    /** 科目の名前と区分 (省略時は既定の科目表) */
+    accounts?: AccountDirectory;
+    /** 損益計算書の「青色申告特別控除前の所得金額」(computeBlueProfitLoss の aoiro_mae) */
+    aoiroMae?: number;
+  } = {},
+): BalanceSheetAggregate {
+  const directory = opts.accounts ?? DEFAULT_ACCOUNT_DIRECTORY;
+  const start = `${year}-01-01`;
+  const end = `${year}-12-31`;
+  const categoryOf = (code: string) => directory.get(code)?.category ?? null;
+  const nameOf = (code: string) => directory.get(code)?.name ?? code;
+
+  // 資産・負債の科目ごとの残高 (資産は借方残、負債は貸方残)
+  const kishu = new Map<string, number>();
+  const kimatsu = new Map<string, number>();
+  const unplacedKishu = new Map<string, number>();
+  const unplacedKimatsu = new Map<string, number>();
+  let ownerDraw = 0;
+  let ownerInvestment = 0;
+  let capitalMoved = 0;
+  let ledgerProfit = 0;
+  const openingJournalIds: string[] = [];
+  const add = (m: Map<string, number>, code: string, v: number) => m.set(code, (m.get(code) ?? 0) + v);
 
   for (const j of allJournals) {
-    const jYear = Number(j.date.slice(0, 4)); // 文字列の年をそのまま読む (タイムゾーン非依存)
-    if (jYear > year) continue; // 未来年の仕訳は無視
-    const isKishu = jYear < year; // 前年以前なら期首のみ
-    for (const l of j.lines || []) {
-      const map = bsKeyFromAccountCode(l.account_code);
-      if (!map) continue;
-      const signed =
-        map.side === "asset"
-          ? l.debit_amount - l.credit_amount
-          : l.credit_amount - l.debit_amount;
-      if (isKishu) {
-        kishuBalance[map.base] = (kishuBalance[map.base] || 0) + signed;
+    const date = (j.date ?? "").slice(0, 10);
+    if (!date || date > end) continue; // 次の年以後の仕訳は入れない
+    const lines = j.lines ?? [];
+    const inYear = date >= start;
+    const opening =
+      inYear &&
+      date === start &&
+      lines.some((l) => categoryOf(l.account_code) === "equity") &&
+      lines.every((l) => {
+        const c = categoryOf(l.account_code);
+        return c === "asset" || c === "liability" || c === "equity";
+      });
+    if (opening) openingJournalIds.push(j.id);
+    // 期首の残高に入れる仕訳: 前の年まで + その年の開始残高
+    const beforeYear = !inYear || opening;
+
+    for (const l of lines) {
+      const code = l.account_code;
+      const debit = Number(l.debit_amount) || 0;
+      const credit = Number(l.credit_amount) || 0;
+      const category = categoryOf(code);
+      if (category === "asset" || category === "liability") {
+        if (code === OWNER_DRAW_CODE || code === OWNER_INVESTMENT_CODE) {
+          // 前の年までの分は元入金に入る (期首の資産 − 負債で求まる)。この年の分だけを期末に書く
+          if (!beforeYear) {
+            if (code === OWNER_DRAW_CODE) ownerDraw += debit - credit;
+            else ownerInvestment += credit - debit;
+          }
+          continue;
+        }
+        const signed = category === "asset" ? debit - credit : credit - debit;
+        add(kimatsu, code, signed);
+        if (beforeYear) add(kishu, code, signed);
+      } else if (category === "equity") {
+        // 元入金など。前の年まで・開始残高の分は、期首の「資産 − 負債」に入っている
+        if (!beforeYear) capitalMoved += credit - debit;
+      } else if (category === "revenue") {
+        if (!beforeYear) ledgerProfit += credit - debit;
+      } else if (category === "expense") {
+        if (!beforeYear) ledgerProfit -= debit - credit;
+      } else {
+        // 科目表に無い科目 (取込で付いた 999 = 未分類 など)
+        add(unplacedKimatsu, code, debit - credit);
+        if (beforeYear) add(unplacedKishu, code, debit - credit);
       }
-      // 期末は全て累積 (前年以前も含む)
-      kimatsuBalance[map.base] = (kimatsuBalance[map.base] || 0) + signed;
     }
   }
 
-  const bs: BalanceSheetData = {
-    kimatsu_date: `${year}-12-31`,
+  const bs: BalanceSheetData = { kimatsu_date: end };
+  const fields = bs as Record<string, unknown>;
+  const addField = (key: string, v: number) => {
+    if (!v) return;
+    fields[key] = ((fields[key] as number | undefined) ?? 0) + v;
   };
 
-  // 資産側
-  const assetFields: Array<[string, keyof BalanceSheetData, keyof BalanceSheetData]> = [
-    ["genkin", "genkin_kishu", "genkin_kimatsu"],
-    ["toza", "toza_kishu", "toza_kimatsu"],
-    ["sonota_yokin", "sonota_yokin_kishu", "sonota_yokin_kimatsu"],
-    ["teiki", "teiki_kishu", "teiki_kimatsu"],
-    ["uketori_tegata", "uketori_tegata_kishu", "uketori_tegata_kimatsu"],
-    ["urikake", "urikake_kishu", "urikake_kimatsu"],
-    ["tanaoroshi", "tanaoroshi_kishu", "tanaoroshi_kimatsu"],
-    ["maebarai", "maebarai_kishu", "maebarai_kimatsu"],
-    ["kashitsuke", "kashitsuke_kishu", "kashitsuke_kimatsu"],
-    ["tatemono", "tatemono_kishu", "tatemono_kimatsu"],
-    ["tatemono_fuzoku", "tatemono_fuzoku_kishu", "tatemono_fuzoku_kimatsu"],
-    ["kikai", "kikai_kishu", "kikai_kimatsu"],
-    ["sharyo", "sharyo_kishu", "sharyo_kimatsu"],
-    ["kogu", "kogu_kishu", "kogu_kimatsu"],
-    ["tochi", "tochi_kishu", "tochi_kimatsu"],
-  ];
-  const liabilityFields: Array<[string, keyof BalanceSheetData, keyof BalanceSheetData]> = [
-    ["shiharai_tegata", "shiharai_tegata_kishu", "shiharai_tegata_kimatsu"],
-    ["kaikake", "kaikake_kishu", "kaikake_kimatsu"],
-    ["kariirekin", "kariirekin_kishu", "kariirekin_kimatsu"],
-    ["miharaikin", "miharaikin_kishu", "miharaikin_kimatsu"],
-    ["maeuke", "maeuke_kishu", "maeuke_kimatsu"],
-    ["azukari", "azukari_kishu", "azukari_kimatsu"],
-    ["kashidaore_hikiate", "kashidaore_hikiate_kishu", "kashidaore_hikiate_kimatsu"],
-    ["motoire", "motoire_kishu", "motoire_kimatsu"],
-  ];
-
-  let assetTotalKishu = 0;
-  let assetTotalKimatsu = 0;
-  let liabilityTotalKishu = 0;
-  let liabilityTotalKimatsu = 0;
-  for (const [base, kKey, kmKey] of assetFields) {
-    const ki = kishuBalance[base] || 0;
-    const km = kimatsuBalance[base] || 0;
-    if (ki) {
-      (bs as Record<string, number>)[kKey as string] = ki;
-      assetTotalKishu += ki;
+  // 専用の欄に入る科目は欄へ、入らない科目は追加科目の行へ
+  const codes = [...new Set([...kishu.keys(), ...kimatsu.keys()])].sort();
+  const extra: Record<"asset" | "liability", BalanceSheetExtraRow[]> = { asset: [], liability: [] };
+  const negatives: BalanceSheetAggregate["negatives"] = [];
+  let assetKishu = 0;
+  let assetKimatsu = 0;
+  let liabilityKishu = 0;
+  let liabilityKimatsu = 0;
+  for (const code of codes) {
+    const side = categoryOf(code) as "asset" | "liability";
+    const ki = Math.round(kishu.get(code) ?? 0);
+    const km = Math.round(kimatsu.get(code) ?? 0);
+    if (!ki && !km) continue;
+    if (ki < 0) negatives.push({ code, name: nameOf(code), when: "kishu", amount: ki });
+    if (km < 0) negatives.push({ code, name: nameOf(code), when: "kimatsu", amount: km });
+    if (side === "asset") {
+      assetKishu += ki;
+      assetKimatsu += km;
+    } else {
+      liabilityKishu += ki;
+      liabilityKimatsu += km;
     }
-    if (km) {
-      (bs as Record<string, number>)[kmKey as string] = km;
-      assetTotalKimatsu += km;
-    }
-  }
-  for (const [base, kKey, kmKey] of liabilityFields) {
-    const ki = kishuBalance[base] || 0;
-    const km = kimatsuBalance[base] || 0;
-    if (ki) {
-      (bs as Record<string, number>)[kKey as string] = ki;
-      liabilityTotalKishu += ki;
-    }
-    if (km) {
-      (bs as Record<string, number>)[kmKey as string] = km;
-      liabilityTotalKimatsu += km;
+    const mapped = BS_CODE_MAP[code];
+    if (mapped && mapped.side === side) {
+      addField(`${mapped.base}_kishu`, ki);
+      addField(`${mapped.base}_kimatsu`, km);
+    } else {
+      extra[side].push({ name: nameOf(code), kishu: ki || undefined, kimatsu: km || undefined });
     }
   }
 
-  if (assetTotalKishu) bs.shisan_goukei_kishu = assetTotalKishu;
-  if (assetTotalKimatsu) bs.shisan_goukei_kimatsu = assetTotalKimatsu;
-  if (liabilityTotalKishu) bs.fusai_goukei_kishu = liabilityTotalKishu;
-  if (liabilityTotalKimatsu) bs.fusai_goukei_kimatsu = liabilityTotalKimatsu;
+  // 追加科目は 7 行まで。超える時は 6 行 + 「その他」
+  const mergedExtra: string[] = [];
+  const fitRows = (rows: BalanceSheetExtraRow[]): BalanceSheetExtraRow[] => {
+    if (rows.length <= BS_EXTRA_ROWS_MAX) return rows;
+    const kept = rows.slice(0, BS_EXTRA_ROWS_MAX - 1);
+    const rest = rows.slice(BS_EXTRA_ROWS_MAX - 1);
+    mergedExtra.push(...rest.map((r) => r.name));
+    const ki = rest.reduce((a, r) => a + (r.kishu ?? 0), 0);
+    const km = rest.reduce((a, r) => a + (r.kimatsu ?? 0), 0);
+    return [...kept, { name: "その他", kishu: ki || undefined, kimatsu: km || undefined }];
+  };
+  if (extra.asset.length > 0) bs.extra_assets = fitRows(extra.asset);
+  if (extra.liability.length > 0) bs.extra_liabilities = fitRows(extra.liability);
 
-  return bs;
+  // 元入金 = 期首の資産 − 負債 (期首・期末とも同じ額)
+  const motoire = assetKishu - liabilityKishu;
+  const kashi = ownerDraw + Math.max(0, -capitalMoved);
+  const kari = ownerInvestment + Math.max(0, capitalMoved);
+  const aoiroMae = Math.round(opts.aoiroMae ?? ledgerProfit);
+  addField("motoire_kishu", motoire);
+  addField("motoire_kimatsu", motoire);
+  addField("jigyonushi_kashi_kimatsu", Math.round(kashi));
+  addField("jigyonushi_kari_kimatsu", Math.round(kari));
+  addField("aoiro_mae_shotoku_kimatsu", aoiroMae);
+
+  addField("shisan_goukei_kishu", assetKishu);
+  addField("fusai_goukei_kishu", liabilityKishu + motoire);
+  addField("shisan_goukei_kimatsu", assetKimatsu + Math.round(kashi));
+  addField("fusai_goukei_kimatsu", liabilityKimatsu + Math.round(kari) + motoire + aoiroMae);
+
+  const unplacedCodes = [...new Set([...unplacedKishu.keys(), ...unplacedKimatsu.keys()])].sort();
+  const unplaced = unplacedCodes
+    .map((code) => ({
+      code,
+      kishu: Math.round(unplacedKishu.get(code) ?? 0),
+      kimatsu: Math.round(unplacedKimatsu.get(code) ?? 0),
+    }))
+    .filter((u) => u.kishu || u.kimatsu);
+
+  return {
+    bs,
+    ledgerProfit: Math.round(ledgerProfit),
+    aoiroMae,
+    unplaced,
+    openingJournalIds,
+    capitalMovedInYear: Math.round(capitalMoved),
+    mergedExtra,
+    negatives,
+  };
+}
+
+/** 仕訳全部から貸借対照表を作る (buildBalanceSheet の bs だけを返す) */
+export function aggregateBalanceSheet(
+  year: number,
+  allJournals: JournalLike[],
+  opts: { accounts?: AccountDirectory; aoiroMae?: number } = {},
+): BalanceSheetData {
+  return buildBalanceSheet(year, allJournals, opts).bs;
 }
 
 // ──────────────────────────────────────────────────────────

@@ -119,9 +119,28 @@ export interface DepreciationItem {
  * 貸借対照表データ。勘定科目のうち主要なものを網羅する。
  * 追加科目は未対応 (必要になれば BalanceSheetData を拡張)。
  */
+/**
+ * 貸借対照表の「追加科目」の行 (決算書の空欄に書く科目)。決算書に専用の欄が無い科目
+ * (未収入金・仮払金・ソフトウェア・未払消費税など) を、科目名と期首・期末の金額で書く。
+ * 科目名は 10 文字まで (XSD)。資産・負債それぞれ 7 行まで
+ */
+export interface BalanceSheetExtraRow {
+  name: string;
+  kishu?: number;
+  kimatsu?: number;
+}
+
+/** 貸借対照表の追加科目の行数の上限 (資産の部・負債の部それぞれ。XSD の maxOccurs) */
+export const BS_EXTRA_ROWS_MAX = 7;
+
 export interface BalanceSheetData {
   /** 期末年月日 (ISO) */
   kimatsu_date?: string;
+
+  /** 資産の部の追加科目 (AMG00025。7 行まで) */
+  extra_assets?: BalanceSheetExtraRow[];
+  /** 負債・資本の部の追加科目 (AMG00465「追加科目１」= 預り金の下の空欄。7 行まで) */
+  extra_liabilities?: BalanceSheetExtraRow[];
 
   // 資産の部
   genkin_kishu?: number;
@@ -526,6 +545,8 @@ const LIABILITY_TAGS: Array<[string, string, string]> = [
  *   負債 期首: AMG00500 月日、AMG00510〜AMG00580 (科目)、AMG00600 元入金、AMG00610 合計
  *   負債 期末: AMG00630 月日、AMG00640〜AMG00710 (科目)、AMG00730 事業主借、AMG00740 元入金、
  *              AMG00750 青色申告特別控除前の所得金額、AMG00760 合計
+ *   追加科目 (専用の欄が無い科目): 資産 AMG00025 (科目名 AMG00030・期首 AMG00220・期末 AMG00420)、
+ *              負債 AMG00460 > AMG00465 (科目名 AMG00470・期首 AMG00570・期末 AMG00700)
  */
 function buildPage4(d: BlueReturnData): XmlNode {
   if (!d.bs) return elc("KOA210-4", [], { page: 1 });
@@ -540,7 +561,18 @@ function buildPage4(d: BlueReturnData): XmlNode {
   const kishuDay = (tag: string) => mmddOf(tag, d.jigyo_kikan_jiko_from);
   const kimatsuDay = (tag: string) => mmddOf(tag, kimatsuIso);
 
+  // 追加科目 (専用の欄が無い科目) の行。科目名は 10 文字まで
+  const extraRow = (tag: string, nameTag: string, kishuTag: string, kimatsuTag: string, r: BalanceSheetExtraRow) =>
+    group(tag, [text(nameTag, r.name, 10), yen(kishuTag, r.kishu), yen(kimatsuTag, r.kimatsu)]);
+  const extraAssets = (bs.extra_assets ?? [])
+    .slice(0, BS_EXTRA_ROWS_MAX)
+    .map((r) => extraRow("AMG00025", "AMG00030", "AMG00220", "AMG00420", r));
+  const extraLiabilities = (bs.extra_liabilities ?? [])
+    .slice(0, BS_EXTRA_ROWS_MAX)
+    .map((r) => extraRow("AMG00465", "AMG00470", "AMG00570", "AMG00700", r));
+
   const shisan = group("AMG00020", [
+    ...extraAssets,
     group("AMG00040", [
       kishuDay("AMG00050"),
       ...ASSET_TAGS.map(([kishuTag, , key]) => yen(kishuTag, amount(`${key}_kishu`))),
@@ -555,6 +587,7 @@ function buildPage4(d: BlueReturnData): XmlNode {
   ]);
 
   const fusai = group("AMG00450", [
+    group("AMG00460", extraLiabilities),
     group("AMG00490", [
       kishuDay("AMG00500"),
       ...LIABILITY_TAGS.map(([kishuTag, , key]) => yen(kishuTag, amount(`${key}_kishu`))),

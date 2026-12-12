@@ -287,11 +287,23 @@ export interface BankTransaction {
 }
 
 // Phase 4: 源泉徴収票
+/**
+ * どの所得の源泉徴収か (migration v17)。
+ *   salary   = 給与所得の源泉徴収票。支払金額を給与の収入として申告書に足す
+ *   business = 報酬・料金などの支払調書。売上は帳簿にあるので、源泉徴収税額だけを足す
+ */
+export type WithholdingIncomeKind = "salary" | "business";
+
 export interface WithholdingSlip {
   id: string;
   user_id: string;
   year: number;
+  /** 古い DB から読んだ時は無いことがある (無ければ salary) */
+  income_kind?: WithholdingIncomeKind | null;
+  /** e-Tax「所得の内訳」の種目 (給料・賞与 / 原稿料 など)。空なら種類ごとの既定 */
+  shumoku?: string | null;
   payer_name: string | null;
+  /** 支払者の所在地 (または法人番号)。e-Tax の「所得の内訳」に要る */
   payer_address: string | null;
   payment_amount: number;
   withholding_tax: number;
@@ -314,7 +326,16 @@ export interface TaxReturn {
   status: "draft" | "calculated" | "submitted";
   revenue_total: number;
   expense_total: number;
+  /** 事業の「売上 − 経費」(青色申告特別控除の前) */
   income_total: number;
+  /** 給与の収入金額 (源泉徴収票の支払金額の合計)。migration v17 より前の行は無い */
+  salary_revenue?: number | null;
+  /** 給与所得 (給与所得控除の後) */
+  salary_income?: number | null;
+  /** 源泉徴収票に載っていない社会保険料 (国民年金・国民健康保険など)。social_insurance_deduction は合計 */
+  extra_social_insurance?: number | null;
+  /** 源泉徴収票を登録していない源泉徴収税額。withholding_total は合計 */
+  extra_withholding?: number | null;
   basic_deduction: number;
   social_insurance_deduction: number;
   life_insurance_deduction: number;

@@ -13,6 +13,7 @@ import { db } from "@/lib/localDb";
 import { findAccountCodeByName, getAccountByCode } from "@/lib/accounts";
 import { findMatchingRule, recordRuleApplication } from "@/lib/auto-rules";
 import { createJournal } from "@/lib/journal-save";
+import { CARD_PAYABLE } from "@/lib/card-settlement";
 import { defaultTaxCodeForAccountCode, extractTaxFromIncluded } from "@/lib/tax-classes";
 import type { ParsedTransaction } from "@/lib/csv-import";
 import type { BankAccount, BankTransaction } from "@/types";
@@ -123,11 +124,23 @@ export class BankTxAlreadyHandledError extends Error {
   }
 }
 
-/** 明細 1 件を仕訳にする。作った仕訳の id を返す。 */
+/**
+ * 明細 1 件を仕訳にする。作った仕訳の id を返す。
+ *
+ * asCardSettlement: 銀行口座から出ていったカードの引き落としを「未払金の支払い」(借方 未払金 / 貸方 普通預金) にする
+ * (card-settlement.ts)。カードの利用分は領収書・カードの明細で経費になっているので、経費の科目には入れない。
+ */
 export async function journalizeBankTransaction(
   tx: BankTransaction,
   account: Pick<BankAccount, "account_type"> | undefined,
+  opts: { asCardSettlement?: boolean } = {},
 ): Promise<string> {
+  if (opts.asCardSettlement) {
+    if (Boolean(tx.is_income)) throw new Error("入金の明細は、カードの引き落としにできません");
+    if (account?.account_type === "credit_card") {
+      throw new Error("カードの明細は、カードの引き落としにできません (銀行口座の明細で選んでください)");
+    }
+  }
   if (inFlight.has(tx.id)) throw new BankTxAlreadyHandledError();
   inFlight.add(tx.id);
   try {
@@ -144,13 +157,17 @@ export async function journalizeBankTransaction(
 
     const amount = Math.abs(Math.round(tx.amount));
     if (amount === 0) throw new Error("金額が 0 円の明細は仕訳にできません");
-    const matched = await findMatchingRule(tx);
+    // カードの引き落としは、自動登録ルールの科目を使わない (ルールが経費の科目を指していても未払金にする)
+    const matched = opts.asCardSettlement ? null : await findMatchingRule(tx);
     const isIncome = Boolean(tx.is_income);
     const counter = counterAccountOf(account);
 
     let code: string;
     let name: string;
-    if (matched && matched.action_type !== "ignore" && matched.account_code) {
+    if (opts.asCardSettlement) {
+      code = CARD_PAYABLE.code;
+      name = getAccountByCode(code)?.name ?? CARD_PAYABLE.name;
+    } else if (matched && matched.action_type !== "ignore" && matched.account_code) {
       code = matched.account_code;
       name = matched.account_name || getAccountByCode(code)?.name || code;
     } else if (isIncome) {
@@ -161,8 +178,9 @@ export async function journalizeBankTransaction(
       code = byCategory ?? "699";
       name = getAccountByCode(code)?.name ?? "雑費";
     }
-    // 税区分: ルールの指定 > 科目の既定 (租税公課は対象外、保険料は非課税 など)
-    const taxCode = matched?.tax_code || defaultTaxCodeForAccountCode(code);
+    // 税区分: ルールの指定 > 科目の既定 (租税公課は対象外、保険料は非課税 など)。
+    // カードの引き落としは買い物ではない (課税仕入はカードで使った時の仕訳の側) ので対象外
+    const taxCode = opts.asCardSettlement ? "OUT" : matched?.tax_code || defaultTaxCodeForAccountCode(code);
     const taxAmount = extractTaxFromIncluded(amount, taxCode);
 
     const main = {

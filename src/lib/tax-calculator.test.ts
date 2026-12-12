@@ -8,6 +8,8 @@ import {
   calculateMedicalDeduction,
   getBlueReturnDeduction,
   capBlueDeduction,
+  calculateSalaryIncome,
+  salaryDeductionOf,
 } from "@/lib/tax-calculator";
 
 describe("calculateIncomeTax — 速算表", () => {
@@ -144,5 +146,73 @@ describe("基礎控除は『青色申告特別控除後』の合計所得金額�
     // 控除前の 380万で判定すると 68万になり、税額が 20,400 円多く出ていた
     expect(calculateBasicDeduction(profit, 2025)).toBe(680000);
     expect(calculateBasicDeduction(profit - blue, 2025)).toBe(880000);
+  });
+});
+
+describe("calculateSalaryIncome — 給与所得控除 (国税庁 No.1410 / 所得税法別表第五)", () => {
+  it("令和8・9年分: 最低 74 万円。境目の行は表のとおり", () => {
+    for (const y of [2026, 2027]) {
+      expect(calculateSalaryIncome(740_000, y)).toBe(0);
+      expect(calculateSalaryIncome(741_000, y)).toBe(1_000);
+      expect(calculateSalaryIncome(1_240_000, y)).toBe(500_000);
+      expect(calculateSalaryIncome(1_360_000, y)).toBe(620_000);
+      expect(calculateSalaryIncome(2_190_999, y)).toBe(1_450_999);
+      expect(calculateSalaryIncome(2_191_000, y)).toBe(1_451_000);
+      expect(calculateSalaryIncome(2_192_999, y)).toBe(1_451_000);
+      expect(calculateSalaryIncome(2_193_000, y)).toBe(1_453_000);
+      expect(calculateSalaryIncome(2_195_999, y)).toBe(1_453_000);
+      expect(calculateSalaryIncome(2_196_000, y)).toBe(1_456_000);
+      expect(calculateSalaryIncome(2_199_999, y)).toBe(1_456_000);
+      expect(calculateSalaryIncome(2_200_000, y)).toBe(1_460_000);
+    }
+    expect(salaryDeductionOf(1_240_000, 2026)).toBe(740_000);
+  });
+
+  it("令和7年分: 最低 65 万円 (190 万円まで)", () => {
+    expect(calculateSalaryIncome(650_000, 2025)).toBe(0);
+    expect(calculateSalaryIncome(651_000, 2025)).toBe(1_000);
+    expect(calculateSalaryIncome(1_899_999, 2025)).toBe(1_249_999);
+    expect(calculateSalaryIncome(1_900_000, 2025)).toBe(1_250_000);
+    expect(calculateSalaryIncome(2_000_000, 2025)).toBe(1_320_000);
+  });
+
+  it("令和2〜6年分: 最低 55 万円。162 万円台の行は表のとおり", () => {
+    expect(calculateSalaryIncome(550_000, 2024)).toBe(0);
+    expect(calculateSalaryIncome(1_618_999, 2024)).toBe(1_068_999);
+    expect(calculateSalaryIncome(1_619_000, 2024)).toBe(1_069_000);
+    expect(calculateSalaryIncome(1_620_000, 2024)).toBe(1_070_000);
+    expect(calculateSalaryIncome(1_623_999, 2024)).toBe(1_072_000);
+    expect(calculateSalaryIncome(1_627_999, 2024)).toBe(1_074_000);
+    expect(calculateSalaryIncome(1_628_000, 2024)).toBe(1_076_800);
+    expect(calculateSalaryIncome(1_799_999, 2024)).toBe(1_177_600);
+    expect(calculateSalaryIncome(1_800_000, 2024)).toBe(1_180_000);
+  });
+
+  it("360 万円以上は各年共通", () => {
+    for (const y of [2024, 2025, 2026, 2028]) {
+      expect(calculateSalaryIncome(3_599_999, y)).toBe(2_437_200);
+      expect(calculateSalaryIncome(3_600_000, y)).toBe(2_440_000);
+      expect(calculateSalaryIncome(5_000_000, y)).toBe(3_560_000);
+      expect(calculateSalaryIncome(6_599_999, y)).toBe(4_836_800);
+      expect(calculateSalaryIncome(6_600_000, y)).toBe(4_840_000);
+      expect(calculateSalaryIncome(6_600_001, y)).toBe(4_840_000);
+      expect(calculateSalaryIncome(8_499_999, y)).toBe(6_549_999);
+      expect(calculateSalaryIncome(8_500_000, y)).toBe(6_550_000);
+      expect(calculateSalaryIncome(10_000_000, y)).toBe(8_050_000);
+    }
+  });
+
+  it("令和10年分以後: 最低 69 万円 (式との小さい方)", () => {
+    expect(calculateSalaryIncome(690_000, 2028)).toBe(0);
+    expect(calculateSalaryIncome(691_000, 2028)).toBe(1_000);
+    expect(calculateSalaryIncome(1_799_999, 2028)).toBe(1_109_999);
+    expect(calculateSalaryIncome(2_000_000, 2028)).toBe(1_310_000);
+    expect(calculateSalaryIncome(2_100_000, 2028)).toBe(1_390_000);
+  });
+
+  it("0・マイナス・小数", () => {
+    expect(calculateSalaryIncome(0, 2026)).toBe(0);
+    expect(calculateSalaryIncome(-5, 2026)).toBe(0);
+    expect(calculateSalaryIncome(1_240_000.7, 2026)).toBe(500_000);
   });
 });
