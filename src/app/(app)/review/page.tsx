@@ -6,9 +6,10 @@
  * 自動で付いた科目と日付を、あとからまとめて直すための画面:
  *   - 取引先ごと: 同じ店の領収書の科目を、まとめて付け替える / 事業用でないものを外す
  *   - 未分類: 他社ソフトから取り込んで科目が決まらなかった明細を、元の科目名ごとに付け替える
+ *   - 支払元: 領収書から作った仕訳の貸方 (現金・事業主借・未払金・普通預金) を、支払方法ごとに付け替える
  *   - 日付: 年を読み違えた領収書の日付を直す
  *
- * タブは ?tab=accounts|unclassified|dates で指定できる (確定申告・ダッシュボードの警告からのリンク用)。
+ * タブは ?tab=accounts|unclassified|payment|dates で指定できる (確定申告・ダッシュボードの警告からのリンク用)。
  * static export なので useSearchParams ではなく window.location.search を読む。
  */
 
@@ -18,10 +19,11 @@ import { countDateReviewRows } from "@/lib/date-review";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { DateReviewTab } from "@/components/review/DateReviewTab";
+import { PaymentSourceTab } from "@/components/review/PaymentSourceTab";
 import { ReassignTab } from "@/components/review/ReassignTab";
 
-type TabKey = "accounts" | "unclassified" | "dates";
-const TAB_KEYS: readonly TabKey[] = ["accounts", "unclassified", "dates"];
+type TabKey = "accounts" | "unclassified" | "payment" | "dates";
+const TAB_KEYS: readonly TabKey[] = ["accounts", "unclassified", "payment", "dates"];
 
 export default function ReviewPage() {
   const [tab, setTab] = useState<TabKey>("accounts");
@@ -53,7 +55,7 @@ export default function ReviewPage() {
       <div>
         <h1 className="text-2xl font-bold">帳簿の見直し</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          自動で付いた科目と日付を、まとめて確かめて直します。どれを経費にするかは、ここであなたが決めます。
+          自動で付いた科目・支払元・日付を、まとめて確かめて直します。どれを経費にするか、どこから払ったかは、ここであなたが決めます。
         </p>
       </div>
 
@@ -64,6 +66,7 @@ export default function ReviewPage() {
             未分類
             {countBadge(counts?.unclassified)}
           </TabsTrigger>
+          <TabsTrigger value="payment">支払元</TabsTrigger>
           <TabsTrigger value="dates">
             日付
             {countBadge(counts?.dates)}
@@ -75,6 +78,9 @@ export default function ReviewPage() {
         </TabsContent>
         <TabsContent value="unclassified">
           <ReassignTab mode="unclassified" onChanged={refreshCounts} />
+        </TabsContent>
+        <TabsContent value="payment">
+          <PaymentSourceTab onChanged={refreshCounts} />
         </TabsContent>
         <TabsContent value="dates">
           <DateReviewTab onChanged={refreshCounts} />

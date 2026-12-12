@@ -1,37 +1,29 @@
 "use client";
 
 /**
- * e-Tax 提出ページ（新版）。
+ * e-Tax 提出ページ。
  *
- * 機能:
- *   1. 納税者情報 (/settings/etax) と tax_returns から RKO0010 XTX を生成
- *   2. 仕訳帳を集計して青色申告決算書 (KOA210) データを組み込み
- *   3. 消費税申告 XTX (RSH0010/0030) も別ファイルで生成可能
- *   4. ダウンロード → e-Tax Web版 で外部署名・送信を案内
- *   5. 送信履歴を tax_returns.etax_submission_id で管理
+ * できること:
+ *   1. 納税者情報 (/settings/etax) と確定申告の計算結果 (tax_returns) から、所得税の申告の XTX (RKO0010) を作る。
+ *      青色申告の時は、仕訳から青色申告決算書 (KOA210) も入れる
+ *   2. 消費税の計算結果 (消費税ページと同じ集計) から、消費税の申告の XTX (RSH0010 / RSH0030) を作る
+ *   3. 作ったファイルをダウンロードする。e-Tax の「内容確認」で読み込めるかは、利用者が確かめる
+ *   4. 送信したことを tax_returns.etax_submission_id に記録する
+ *
+ * 年分ごとの値 (確定申告の計算・予定納税額・消費税の計算・作ったファイル) は、年分を切り替えたら持ち越さない。
+ * 読み込んだ結果・作ったファイルには年分を付けて持ち、表示中の年分と違うものは使わない
+ * (切り替えの途中で古い読み込みが終わっても、別の年分の値が画面に出ない)。
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { supabase } from "@/lib/supabase";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   FileCheck,
   Download,
@@ -44,284 +36,376 @@ import {
   Eye,
   EyeOff,
 } from "lucide-react";
-import type {
-  TaxReturn,
-  JournalLine,
-  WithholdingSlip,
-  FixedAsset,
-  FixedAssetDepreciation,
-} from "@/types";
+import type { TaxReturn, JournalLine, WithholdingSlip, FixedAsset, FixedAssetDepreciation } from "@/types";
 import {
-  buildShotokuShinkokuXtx,
-  buildEtaxConfirmationPdf,
-  buildConsumptionTaxStandardXtx,
-  buildConsumptionTaxSimplifiedFromAggregate,
-  buildConsumptionTaxStandardFromAggregate,
-  taxReturnToIncomeReturnData,
-  aggregateBlueReturnData,
+  EMPTY_YOTEI_NOUZEI,
   aggregateBalanceSheet,
-  withholdingSlipsToIncomeDetails,
+  aggregateBlueReturnData,
+  buildConsumptionTaxSimplifiedXtx,
+  buildConsumptionTaxStandardXtx,
+  buildEtaxConfirmationPdf,
+  buildShotokuShinkokuXtx,
+  consumptionResultToSimplifiedData,
+  consumptionResultToStandardData,
+  crossCheckShotoku,
   fixedAssetsToDepreciationItems,
   loadTaxpayerInfo,
-  validateTaxpayer,
+  loadYoteiNouzei,
+  saveYoteiNouzei,
   splitErrors,
+  taxReturnToIncomeReturnData,
+  validateTaxpayer,
+  withholdingSlipsToIncomeDetails,
   type EtaxContext,
-  type TaxpayerInfo,
   type JournalLike,
+  type TaxpayerInfo,
+  type YoteiNouzei,
 } from "@/lib/etax";
-
+import {
+  aggregateConsumption,
+  aggregateNotes,
+  businessTypeOf,
+  computeConsumptionTax,
+  inputFromAggregate,
+  loadConsumptionChoice,
+  methodOfChoice,
+  type ConsumptionAggregate,
+  type ConsumptionChoice,
+  type ConsumptionTaxResult,
+} from "@/lib/consumption-tax";
 import { todayLocal } from "@/lib/date-utils";
-type ConsumptionTaxType = "exempt" | "simplified" | "standard" | "invoice";
+
+/** 消費税: その年分の課税方式と、集計から計算した税額 */
+interface ShohiState {
+  choice: ConsumptionChoice;
+  /** 免税・未選択の時は null (集計しない) */
+  agg: ConsumptionAggregate | null;
+  result: ConsumptionTaxResult | null;
+  warnings: string[];
+}
+
+/** 年分ごとに読み込むもの。year が表示中の年分と同じ時だけ使う */
+interface YearData {
+  year: number;
+  taxReturn: TaxReturn | null;
+  yotei: YoteiNouzei;
+  /** 予定納税額を読めなかった (0 円として申告書を作らないよう、所得税の生成を止める) */
+  yoteiFailed: boolean;
+  shohi: ShohiState | null;
+  /** 読み込めなかったもの (利用者に見せる) */
+  errors: string[];
+}
+
+interface GeneratedFile {
+  name: string;
+  bytes: Blob;
+  xml: string;
+}
+
+/** 作ったファイル。year が表示中の年分と同じ時だけ見せる */
+interface Generated {
+  year: number;
+  shotoku?: GeneratedFile;
+  /** 申告書と決算書の辻褄が合わない点 (crossCheckShotoku) */
+  shotokuWarnings?: string[];
+  shohi?: GeneratedFile;
+  pdf?: { name: string; bytes: Blob; url: string };
+}
+
+const yenText = (n: number): string => `¥${Math.round(n).toLocaleString("ja-JP")}`;
+
+const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** 消費税ページと同じ集計・同じ計算で、その年分の税額を求める */
+async function loadShohiState(year: number): Promise<ShohiState> {
+  const choice = await loadConsumptionChoice(year);
+  const method = methodOfChoice(choice.type);
+  if (!method) return { choice, agg: null, result: null, warnings: [] };
+  const agg = await aggregateConsumption(year);
+  const result = computeConsumptionTax(method, inputFromAggregate(agg, choice.businessType));
+  const warnings = [...result.notes, ...aggregateNotes(agg, method)].filter((n) => n.level === "warn").map((n) => n.text);
+  return { choice, agg, result, warnings: Array.from(new Set(warnings)) };
+}
+
+async function loadYearData(year: number): Promise<YearData> {
+  const errors: string[] = [];
+  const [tr, yotei, shohi] = await Promise.allSettled([
+    supabase.from("tax_returns").select("*").eq("year", year).limit(1),
+    loadYoteiNouzei(year),
+    loadShohiState(year),
+  ]);
+
+  let taxReturn: TaxReturn | null = null;
+  if (tr.status === "fulfilled" && !tr.value.error) {
+    taxReturn = ((tr.value.data as TaxReturn[] | null) ?? [])[0] ?? null;
+  } else {
+    errors.push("確定申告の計算結果を読み込めませんでした。");
+  }
+  if (yotei.status === "rejected") {
+    errors.push("予定納税額を読み込めませんでした。読み込めるまで、所得税の申告の XTX は作れません。");
+  }
+  if (shohi.status === "rejected") {
+    errors.push(`消費税の計算を読み込めませんでした: ${errorText(shohi.reason)}`);
+  }
+
+  return {
+    year,
+    taxReturn,
+    yotei: yotei.status === "fulfilled" ? yotei.value : { ...EMPTY_YOTEI_NOUZEI },
+    yoteiFailed: yotei.status === "rejected",
+    shohi: shohi.status === "fulfilled" ? shohi.value : null,
+    errors,
+  };
+}
+
+/** localDb は失敗しても投げないので、error を見てから data を使う */
+function rowsOf<T>(res: { data: unknown; error: unknown }, what: string): T[] {
+  if (res.error) throw new Error(`${what}を読み込めませんでした。`);
+  return (res.data as T[] | null) ?? [];
+}
 
 export default function EtaxPage() {
   const currentYear = new Date().getFullYear();
   const [year, setYear] = useState(currentYear - 1);
-
   const [taxpayer, setTaxpayer] = useState<TaxpayerInfo | null>(null);
-  const [taxReturn, setTaxReturn] = useState<TaxReturn | null>(null);
-  const [consumptionType, setConsumptionType] = useState<ConsumptionTaxType>("exempt");
-  const [kazeiUriage, setKazeiUriage] = useState<number>(0);
-  const [shiireZei, setShiireZei] = useState<number>(0);
-  const [jigyoKubun, setJigyoKubun] = useState<1 | 2 | 3 | 4 | 5 | 6>(5);
-
+  const [loaded, setLoaded] = useState<YearData | null>(null);
+  // 予定納税額の、入力中の値 (保存した値は loaded.yotei)
+  const [yoteiDraft, setYoteiDraft] = useState<{ year: number; value: YoteiNouzei } | null>(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [lastGenerated, setLastGenerated] = useState<{
-    shotoku?: { name: string; bytes: Blob; xml: string };
-    shohi?: { name: string; bytes: Blob; xml: string };
-    pdf?: { name: string; bytes: Blob; url: string };
-  }>({});
+  const [generated, setGenerated] = useState<Generated | null>(null);
   // 「生成済みのXTX/PDFを画面上で見る」プレビュー切替
-  const [preview, setPreview] = useState<"none" | "shotoku" | "shohi" | "pdf">(
-    "none"
-  );
+  const [preview, setPreview] = useState<"none" | "shotoku" | "shohi" | "pdf">("none");
+  // 確認用 PDF の Object URL (作り直す時・年分を切り替える時・ページを離れる時に破棄する)
+  const pdfUrlRef = useRef<string | null>(null);
+
+  // ── 表示中の年分のものだけを使う ──
+  const data = loaded?.year === year ? loaded : null;
+  const taxReturn = data?.taxReturn ?? null;
+  const shohi = data?.shohi ?? null;
+  const yotei = yoteiDraft?.year === year ? yoteiDraft.value : (data?.yotei ?? EMPTY_YOTEI_NOUZEI);
+  const yoteiTotal = yotei.dai1ki + yotei.dai2ki;
+  const gen = generated?.year === year ? generated : null;
 
   // ── 初期読み込み ──
   useEffect(() => {
-    (async () => {
-      const info = await loadTaxpayerInfo();
-      setTaxpayer(info);
-    })();
-  }, []);
-
-  // アンマウント時に PDF Object URL を破棄
-  useEffect(() => {
-    return () => {
-      setLastGenerated((p) => {
-        if (p.pdf?.url) URL.revokeObjectURL(p.pdf.url);
-        return p;
+    let cancelled = false;
+    loadTaxpayerInfo()
+      .then((info) => {
+        if (!cancelled) setTaxpayer(info);
+      })
+      .catch(() => {
+        // 読めない時は「未登録」として案内する
       });
+    return () => {
+      cancelled = true;
     };
   }, []);
 
+  // ページを離れる時に PDF の Object URL を破棄
   useEffect(() => {
-    (async () => {
-      const { data } = await supabase
-        .from("tax_returns")
-        .select("*")
-        .eq("year", year)
-        .single();
-      setTaxReturn(data || null);
-      if (data) {
-        setConsumptionType(data.consumption_tax_type || "exempt");
-      }
-    })();
+    return () => {
+      if (pdfUrlRef.current) URL.revokeObjectURL(pdfUrlRef.current);
+    };
+  }, []);
+
+  // ── 年分ごとの読み込み ──
+  useEffect(() => {
+    let cancelled = false;
+    loadYearData(year).then((d) => {
+      if (!cancelled) setLoaded(d);
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [year]);
 
-  // ── バリデーション ──
-  const taxpayerValidation = taxpayer
-    ? splitErrors(validateTaxpayer(taxpayer))
-    : null;
-  const canGenerate =
-    taxpayer && taxpayerValidation?.errors.length === 0 && !!taxReturn;
+  /** 年分を切り替える。前の年分の入力・作ったファイル・メッセージを持ち越さない */
+  const changeYear = (next: number) => {
+    if (next === year) return;
+    if (pdfUrlRef.current) {
+      URL.revokeObjectURL(pdfUrlRef.current);
+      pdfUrlRef.current = null;
+    }
+    setGenerated(null);
+    setYoteiDraft(null);
+    setPreview("none");
+    setMessage(null);
+    setYear(next);
+  };
 
-  // ── 生成: 所得税申告XTX (RKO0010) ──
+  // ── バリデーション ──
+  const taxpayerValidation = taxpayer ? splitErrors(validateTaxpayer(taxpayer)) : null;
+  const taxpayerOk = !!taxpayer && taxpayerValidation?.errors.length === 0;
+  const canGenerateShotoku = taxpayerOk && !!taxReturn && !!data && !data.yoteiFailed;
+  const shohiMethod = shohi?.result && !shohi.result.unavailable ? shohi.result.method : null;
+  const canGenerateShohi = taxpayerOk && (shohiMethod === "standard" || shohiMethod === "simplified");
+
+  // 第 3 期分の税額 (納める税金 / 還付される税金) の見込み。XTX に入るのと同じ計算
+  const incomePreview = taxReturn ? taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: yoteiTotal }) : null;
+
+  // ── 予定納税額 ──
+  const editYotei = (key: keyof YoteiNouzei, raw: string) => {
+    // 全角の数字も受け付ける。数字以外は捨てる
+    const digits = raw.normalize("NFKC").replace(/[^0-9]/g, "").slice(0, 12);
+    setYoteiDraft({ year, value: { ...yotei, [key]: digits ? Number(digits) : 0 } });
+  };
+
+  /** 入力中の予定納税額を、その年分の値として保存する。保存できなかったら false */
+  const persistYotei = async (): Promise<boolean> => {
+    if (yoteiDraft?.year !== year) return true; // 変えていない
+    try {
+      await saveYoteiNouzei(yoteiDraft.year, yoteiDraft.value);
+      return true;
+    } catch (e) {
+      setMessage(`予定納税額を保存できませんでした: ${errorText(e)}`);
+      return false;
+    }
+  };
+
+  const buildContext = (targetYear: number, info: TaxpayerInfo): EtaxContext => ({
+    fiscalYear: targetYear,
+    sakuseiDay: todayLocal(),
+    softName: "kaikei",
+    vendorName: "Personal",
+    taxpayer: info,
+  });
+
+  // ── 生成: 所得税の申告の XTX (RKO0010) ──
   const handleGenerateShotoku = async () => {
-    if (!taxpayer || !taxReturn) return;
+    if (!taxpayer || !taxReturn || !canGenerateShotoku) return;
+    const targetYear = year;
     setBusy(true);
     setMessage(null);
     try {
-      const ctx: EtaxContext = {
-        fiscalYear: year,
-        sakuseiDay: todayLocal(),
-        softName: "kaikei",
-        vendorName: "Personal",
-        taxpayer,
-      };
+      // 予定納税額は、保存できてから使う (保存できていない値で申告書を作らない)
+      if (!(await persistYotei())) return;
 
-      // 仕訳・源泉徴収票・固定資産を全て読み込み、XTX に必要な集計を行う
-      const startDate = `${year}-01-01`;
-      const endDate = `${year}-12-31`;
+      const ctx = buildContext(targetYear, taxpayer);
 
-      // 期末残高用に、当年+過去全仕訳を取得 (年末BS計算)
-      const [{ data: journalsAll }, { data: slips }, { data: assets }, { data: deps }] =
-        await Promise.all([
-          supabase
-            .from("journals")
-            .select("id, date")
-            .lte("date", endDate),
-          supabase.from("withholding_slips").select("*").eq("year", year),
-          supabase.from("fixed_assets").select("*"),
-          supabase
-            .from("fixed_asset_depreciations")
-            .select("*")
-            .eq("fiscal_year", year),
-        ]);
+      // 仕訳・源泉徴収票・固定資産を読み込み、XTX に必要な集計を行う
+      const startDate = `${targetYear}-01-01`;
+      const endDate = `${targetYear}-12-31`;
 
-      const journalIdsAll: string[] = (journalsAll || []).map(
-        (j: { id: string }) => j.id
-      );
+      // 期末の貸借対照表を作るので、その年の末日までの仕訳を全部読む
+      const [journalsRes, slipsRes, assetsRes, depsRes] = await Promise.all([
+        supabase.from("journals").select("id, date").lte("date", endDate),
+        supabase.from("withholding_slips").select("*").eq("year", targetYear),
+        supabase.from("fixed_assets").select("*"),
+        supabase.from("fixed_asset_depreciations").select("*").eq("fiscal_year", targetYear),
+      ]);
+      const journalRows = rowsOf<{ id: string; date: string }>(journalsRes, "仕訳");
+      const slips = rowsOf<WithholdingSlip>(slipsRes, "源泉徴収票");
+      const assets = rowsOf<FixedAsset>(assetsRes, "固定資産");
+      const deps = rowsOf<FixedAssetDepreciation>(depsRes, "減価償却の記録");
 
       const lineMap: Record<string, JournalLine[]> = {};
-      if (journalIdsAll.length > 0) {
-        // チャンクに分けて取得 (in() が長過ぎないように)
-        const chunkSize = 500;
-        for (let i = 0; i < journalIdsAll.length; i += chunkSize) {
-          const chunk = journalIdsAll.slice(i, i + chunkSize);
-          const { data: lines } = await supabase
-            .from("journal_lines")
-            .select("journal_id, account_code, debit_amount, credit_amount")
-            .in("journal_id", chunk);
-          for (const l of (lines as JournalLine[]) || []) {
-            if (!lineMap[l.journal_id]) lineMap[l.journal_id] = [];
-            lineMap[l.journal_id].push(l);
-          }
+      // in() が長くなり過ぎないよう、分けて読む
+      const chunkSize = 500;
+      for (let i = 0; i < journalRows.length; i += chunkSize) {
+        const ids = journalRows.slice(i, i + chunkSize).map((j) => j.id);
+        const linesRes = await supabase
+          .from("journal_lines")
+          .select("journal_id, account_code, debit_amount, credit_amount")
+          .in("journal_id", ids);
+        for (const l of rowsOf<JournalLine>(linesRes, "仕訳の明細")) {
+          if (!lineMap[l.journal_id]) lineMap[l.journal_id] = [];
+          lineMap[l.journal_id].push(l);
         }
       }
 
-      const journalsAllWithLines: JournalLike[] = (journalsAll || []).map(
-        (j: { id: string; date: string }) => ({
-          id: j.id,
-          date: j.date,
-          lines: (lineMap[j.id] || []).map((l) => ({
-            account_code: l.account_code,
-            debit_amount: l.debit_amount,
-            credit_amount: l.credit_amount,
-          })),
-        })
-      );
+      const journalsAll: JournalLike[] = journalRows.map((j) => ({
+        id: j.id,
+        date: j.date,
+        lines: (lineMap[j.id] || []).map((l) => ({
+          account_code: l.account_code,
+          debit_amount: l.debit_amount,
+          credit_amount: l.credit_amount,
+        })),
+      }));
+      const journalsYear = journalsAll.filter((j) => j.date >= startDate && j.date <= endDate);
 
-      // 当年分のみの journals は date フィルタで抽出
-      const journalsYear = journalsAllWithLines.filter(
-        (j) => j.date >= startDate && j.date <= endDate
-      );
+      const income = taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: yoteiTotal });
 
-      const income = taxReturnToIncomeReturnData(taxReturn);
-
-      // ABD (所得の内訳) を源泉徴収票から
-      if (slips && slips.length > 0) {
-        income.income_details = withholdingSlipsToIncomeDetails(
-          slips as WithholdingSlip[]
-        );
+      // 所得の内訳 (第二表) を源泉徴収票から
+      if (slips.length > 0) {
+        income.income_details = withholdingSlipsToIncomeDetails(slips);
       }
 
       let blue: ReturnType<typeof aggregateBlueReturnData> | undefined;
       if (taxReturn.return_type === "blue") {
         blue = aggregateBlueReturnData(taxReturn, journalsYear);
         // 貸借対照表を全仕訳から集計
-        blue.bs = aggregateBalanceSheet(year, journalsAllWithLines);
-        // 減価償却明細を固定資産から
-        if (assets && deps) {
-          blue.depreciation = fixedAssetsToDepreciationItems(
-            assets as FixedAsset[],
-            deps as FixedAssetDepreciation[],
-            year
-          );
-        }
+        blue.bs = aggregateBalanceSheet(targetYear, journalsAll);
+        // 減価償却の明細を固定資産から
+        blue.depreciation = fixedAssetsToDepreciationItems(assets, deps, targetYear);
       }
 
+      const warnings = crossCheckShotoku(income, blue);
       const xtx = buildShotokuShinkokuXtx(ctx, { income, blue });
       const blob = new Blob([xtx.xml], { type: "application/xml" });
 
-      // 内容確認用 PDF も一緒に生成 (視認用)
-      const pdfBytes = await buildEtaxConfirmationPdf({
-        taxpayer,
-        year,
-        income,
-        blue,
-      });
+      // 内容確認用 PDF も一緒に作る
+      const pdfBytes = await buildEtaxConfirmationPdf({ taxpayer, year: targetYear, income, blue });
       const pdfBlob = new Blob([new Uint8Array(pdfBytes)], { type: "application/pdf" });
-      const pdfName = `kakutei_shinkoku_${year}_confirm.pdf`;
+      const pdfName = `kakutei_shinkoku_${targetYear}_confirm.pdf`;
 
-      // 既存の PDF Object URL があれば破棄
-      setLastGenerated((p) => {
-        if (p.pdf?.url) URL.revokeObjectURL(p.pdf.url);
-        return {
-          ...p,
-          shotoku: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
-          pdf: {
-            name: pdfName,
-            bytes: pdfBlob,
-            url: URL.createObjectURL(pdfBlob),
-          },
-        };
-      });
+      if (pdfUrlRef.current) URL.revokeObjectURL(pdfUrlRef.current);
+      const pdfUrl = URL.createObjectURL(pdfBlob);
+      pdfUrlRef.current = pdfUrl;
+
+      setGenerated((p) => ({
+        ...(p?.year === targetYear ? p : { year: targetYear }),
+        shotoku: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
+        shotokuWarnings: warnings,
+        pdf: { name: pdfName, bytes: pdfBlob, url: pdfUrl },
+      }));
       setMessage(
-        `所得税申告 XTX 生成完了: ${xtx.suggestedFileName} (${xtx.xml.length.toLocaleString()} bytes)\n内容確認用PDF: ${pdfName}`
+        `所得税の申告の XTX を作りました: ${xtx.suggestedFileName} (${xtx.xml.length.toLocaleString()} 文字)\n内容確認用 PDF: ${pdfName}`
       );
     } catch (e) {
-      setMessage(`生成失敗: ${(e as Error).message}`);
+      setMessage(`生成失敗: ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
   };
 
-  // ── 生成: 消費税XTX (RSH0010 or RSH0030) ──
+  // ── 生成: 消費税の申告の XTX (RSH0010 / RSH0030) ──
   const handleGenerateShohi = async () => {
-    if (!taxpayer || !taxReturn) return;
-    if (consumptionType !== "standard" && consumptionType !== "simplified") {
-      setMessage("免税事業者・インボイス制度のみの方は消費税申告は不要です。");
-      return;
-    }
+    if (!taxpayer || !canGenerateShohi) return;
+    const targetYear = year;
     setBusy(true);
     setMessage(null);
     try {
-      const ctx: EtaxContext = {
-        fiscalYear: year,
-        sakuseiDay: todayLocal(),
-        softName: "kaikei",
-        vendorName: "Personal",
-        taxpayer,
-      };
-
-      if (consumptionType === "standard") {
-        const d = buildConsumptionTaxStandardFromAggregate({
-          year,
-          kazeiUri: kazeiUriage,
-          shiireZei,
-        });
-        const xtx = buildConsumptionTaxStandardXtx(ctx, d);
-        const blob = new Blob([xtx.xml], { type: "application/xml" });
-        setLastGenerated((p) => ({
-          ...p,
-          shohi: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
-        }));
-        setMessage(
-          `消費税申告 (原則) XTX 生成完了: ${xtx.suggestedFileName}`
-        );
-      } else {
-        // 簡易課税
-        const d = buildConsumptionTaxSimplifiedFromAggregate({
-          year,
-          kazeiUri: kazeiUriage,
-          jigyoKubun,
-        });
-        // 簡易課税XTX は別ビルダー (rsh0030) に渡す
-        const { buildConsumptionTaxSimplifiedXtx } = await import(
-          "@/lib/etax"
-        );
-        const xtx = buildConsumptionTaxSimplifiedXtx(ctx, d);
-        const blob = new Blob([xtx.xml], { type: "application/xml" });
-        setLastGenerated((p) => ({
-          ...p,
-          shohi: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
-        }));
-        setMessage(
-          `消費税申告 (簡易) XTX 生成完了: ${xtx.suggestedFileName}`
-        );
+      // 作る直前に集計し直す (画面の金額も、作ったファイルと同じものにする)
+      const fresh = await loadShohiState(targetYear);
+      setLoaded((p) => (p?.year === targetYear ? { ...p, shohi: fresh } : p));
+      const { choice, agg, result } = fresh;
+      if (!agg || !result || result.unavailable || (result.method !== "standard" && result.method !== "simplified")) {
+        setMessage("この年分の課税方式では、消費税の申告の XTX を作れません。消費税ページで課税方式を確かめてください。");
+        return;
       }
+
+      const ctx = buildContext(targetYear, taxpayer);
+      const extras = { year: targetYear, exportSales: agg.exportSales, exemptSales: agg.exemptSales };
+      const xtx =
+        result.method === "standard"
+          ? buildConsumptionTaxStandardXtx(ctx, consumptionResultToStandardData(result, extras))
+          : buildConsumptionTaxSimplifiedXtx(
+              ctx,
+              consumptionResultToSimplifiedData(result, {
+                ...extras,
+                jigyoKubun: businessTypeOf(choice.businessType).kubun,
+              })
+            );
+      const blob = new Blob([xtx.xml], { type: "application/xml" });
+      setGenerated((p) => ({
+        ...(p?.year === targetYear ? p : { year: targetYear }),
+        shohi: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
+      }));
+      setMessage(`消費税の申告 (${result.methodName}) の XTX を作りました: ${xtx.suggestedFileName}`);
     } catch (e) {
-      setMessage(`生成失敗: ${(e as Error).message}`);
+      setMessage(`生成失敗: ${errorText(e)}`);
     } finally {
       setBusy(false);
     }
@@ -353,8 +437,9 @@ export default function EtaxPage() {
   // ── 送信履歴登録 ──
   const markSubmitted = async () => {
     if (!taxReturn) return;
-    const submissionId = `ETAX-${year}-${Date.now().toString(36).toUpperCase()}`;
-    await supabase
+    const targetYear = year;
+    const submissionId = `ETAX-${targetYear}-${Date.now().toString(36).toUpperCase()}`;
+    const { error } = await supabase
       .from("tax_returns")
       .update({
         status: "submitted",
@@ -362,20 +447,20 @@ export default function EtaxPage() {
         etax_submitted_at: new Date().toISOString(),
       })
       .eq("id", taxReturn.id);
+    if (error) {
+      setMessage("送信履歴を記録できませんでした。もう一度お試しください。");
+      return;
+    }
     setMessage(`送信履歴を記録しました (ID: ${submissionId})`);
-    const { data } = await supabase
-      .from("tax_returns")
-      .select("*")
-      .eq("year", year)
-      .single();
-    setTaxReturn(data || null);
+    const refreshed = await loadYearData(targetYear);
+    setLoaded((p) => (p?.year === targetYear ? refreshed : p));
   };
 
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold">e-Tax 提出</h1>
-        <Select value={year.toString()} onValueChange={(v) => v && setYear(parseInt(v))}>
+        <Select value={year.toString()} onValueChange={(v) => v && changeYear(parseInt(v, 10))} disabled={busy}>
           <SelectTrigger className="w-32">
             <SelectValue>{year}年分</SelectValue>
           </SelectTrigger>
@@ -395,6 +480,14 @@ export default function EtaxPage() {
         </div>
       )}
 
+      {data && data.errors.length > 0 && (
+        <div className="rounded-md border px-4 py-2 text-sm bg-yellow-50 border-yellow-200 text-yellow-800 space-y-1">
+          {data.errors.map((text) => (
+            <p key={text}>{text}</p>
+          ))}
+        </div>
+      )}
+
       {/* ステップ1: 前提確認 */}
       <Card>
         <CardHeader>
@@ -406,22 +499,26 @@ export default function EtaxPage() {
         <CardContent className="space-y-3">
           {/* 納税者情報 */}
           <div className="flex items-start gap-3">
-            {taxpayer && taxpayerValidation?.errors.length === 0 ? (
+            {taxpayerOk ? (
               <CheckCircle2 className="h-5 w-5 text-green-600 flex-shrink-0 mt-0.5" />
             ) : (
               <AlertCircle className="h-5 w-5 text-yellow-600 flex-shrink-0 mt-0.5" />
             )}
             <div className="flex-1">
               <p className="font-medium">納税者情報</p>
-              {taxpayer && taxpayerValidation?.errors.length === 0 ? (
+              {taxpayer && taxpayerOk ? (
                 <p className="text-sm text-muted-foreground">
-                  {taxpayer.name} / 税務署: {taxpayer.zeimusho_nm} / 利用者識別番号: **{taxpayer.riyosha_shikibetsu_bango.slice(-4)}
+                  {taxpayer.name} / 税務署: {taxpayer.zeimusho_nm} / 利用者識別番号: **
+                  {taxpayer.riyosha_shikibetsu_bango.slice(-4)}
                 </p>
               ) : (
-                <p className="text-sm text-yellow-700">
-                  未登録または未入力項目があります。設定してください。
-                </p>
+                <p className="text-sm text-yellow-700">未登録または未入力項目があります。設定してください。</p>
               )}
+              {taxpayerValidation?.warnings.map((w) => (
+                <p key={`${w.field}:${w.message}`} className="text-xs text-yellow-700">
+                  {w.message}
+                </p>
+              ))}
               <Link href="/settings/etax/">
                 <Button variant="outline" size="sm" className="mt-1">
                   <Settings className="h-3.5 w-3.5 mr-1" />
@@ -440,12 +537,13 @@ export default function EtaxPage() {
             )}
             <div className="flex-1">
               <p className="font-medium">確定申告 計算</p>
-              {taxReturn ? (
+              {!data ? (
+                <p className="text-sm text-muted-foreground">{year}年分を読み込んでいます…</p>
+              ) : taxReturn ? (
                 <p className="text-sm text-muted-foreground">
-                  {taxReturn.return_type === "blue" ? "青色申告" : "白色申告"} /
-                  収入 ¥{taxReturn.revenue_total.toLocaleString()} / 所得 ¥
-                  {taxReturn.income_total.toLocaleString()} / 納税額 ¥
-                  {taxReturn.tax_due.toLocaleString()}
+                  {taxReturn.return_type === "blue" ? "青色申告" : "白色申告"} / 収入 ¥
+                  {taxReturn.revenue_total.toLocaleString()} / 所得 ¥{taxReturn.income_total.toLocaleString()} /
+                  納税額 ¥{taxReturn.tax_due.toLocaleString()}
                 </p>
               ) : (
                 <p className="text-sm text-yellow-700">
@@ -470,78 +568,103 @@ export default function EtaxPage() {
         </CardHeader>
         <CardContent className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            確定申告書 (KOA020) と{" "}
-            {taxReturn?.return_type === "blue" && "青色申告決算書 (KOA210) を"}
-            含む 1つの XTX ファイル (RKO0010) を生成します。e-Tax Web版の
-            「作成した申告・申請データを表示」メニューから取り込めます。
+            確定申告書 (KOA020) {taxReturn?.return_type === "blue" ? "と青色申告決算書 (KOA210) " : ""}
+            を入れた 1 つの XTX ファイル (RKO0010) を作ります。作ったファイルは、下の ③
+            の手順で e-Tax に読み込んで、内容を確かめてください。
           </p>
+
+          {/* 予定納税額 (年分ごとに保存) */}
+          <div className="rounded-md border p-3 space-y-2">
+            <p className="text-sm font-medium">
+              予定納税額 <span className="font-normal text-muted-foreground">(税務署から「予定納税額の通知書」が届いた方だけ)</span>
+            </p>
+            <div className="grid grid-cols-2 gap-3 max-w-md">
+              <div>
+                <Label htmlFor="yotei-dai1ki">第 1 期分 (7 月)</Label>
+                <Input
+                  id="yotei-dai1ki"
+                  inputMode="numeric"
+                  placeholder="0"
+                  value={yotei.dai1ki ? String(yotei.dai1ki) : ""}
+                  disabled={!data || data.yoteiFailed || busy}
+                  onChange={(e) => editYotei("dai1ki", e.target.value)}
+                  onBlur={() => void persistYotei()}
+                />
+              </div>
+              <div>
+                <Label htmlFor="yotei-dai2ki">第 2 期分 (11 月)</Label>
+                <Input
+                  id="yotei-dai2ki"
+                  inputMode="numeric"
+                  placeholder="0"
+                  value={yotei.dai2ki ? String(yotei.dai2ki) : ""}
+                  disabled={!data || data.yoteiFailed || busy}
+                  onChange={(e) => editYotei("dai2ki", e.target.value)}
+                  onBlur={() => void persistYotei()}
+                />
+              </div>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              通知された額 (減額の承認を受けた時は、承認後の額) を円で入力します。まだ納めていない分も含めます。
+              {year}年分の値として保存し、申告書の「予定納税額」と「第 3 期分の税額」に入れます。
+            </p>
+            {incomePreview && (
+              <p className="text-sm tabular-nums">
+                申告納税額 {yenText(incomePreview.shinkoku_nouzei ?? 0)} − 予定納税額 {yenText(yoteiTotal)} →{" "}
+                {incomePreview.kanpu_zeikin ? (
+                  <b>還付される税金 {yenText(incomePreview.kanpu_zeikin)}</b>
+                ) : (
+                  <b>納める税金 {yenText(incomePreview.osameru_zeikin ?? 0)}</b>
+                )}
+              </p>
+            )}
+          </div>
+
           <div className="flex gap-2 flex-wrap">
-            <Button onClick={handleGenerateShotoku} disabled={!canGenerate || busy}>
+            <Button onClick={handleGenerateShotoku} disabled={!canGenerateShotoku || busy}>
               <FileText className="h-4 w-4 mr-1" />
               所得税申告 XTX を生成
             </Button>
-            {lastGenerated.shotoku && (
+            {gen?.shotoku && (
               <>
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    downloadBlob(
-                      lastGenerated.shotoku!.name,
-                      lastGenerated.shotoku!.bytes
-                    )
-                  }
-                >
+                <Button variant="outline" onClick={() => downloadBlob(gen.shotoku!.name, gen.shotoku!.bytes)}>
                   <Download className="h-4 w-4 mr-1" />
                   XTX をダウンロード
                 </Button>
-                <Button
-                  variant="ghost"
-                  onClick={() =>
-                    setPreview(preview === "shotoku" ? "none" : "shotoku")
-                  }
-                >
-                  {preview === "shotoku" ? (
-                    <EyeOff className="h-4 w-4 mr-1" />
-                  ) : (
-                    <Eye className="h-4 w-4 mr-1" />
-                  )}
+                <Button variant="ghost" onClick={() => setPreview(preview === "shotoku" ? "none" : "shotoku")}>
+                  {preview === "shotoku" ? <EyeOff className="h-4 w-4 mr-1" /> : <Eye className="h-4 w-4 mr-1" />}
                   XTXの中身
                 </Button>
               </>
             )}
-            {lastGenerated.pdf && (
+            {gen?.pdf && (
               <>
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    downloadBlob(
-                      lastGenerated.pdf!.name,
-                      lastGenerated.pdf!.bytes
-                    )
-                  }
-                >
+                <Button variant="outline" onClick={() => downloadBlob(gen.pdf!.name, gen.pdf!.bytes)}>
                   <Download className="h-4 w-4 mr-1" />
                   確認用PDF
                 </Button>
-                <Button
-                  variant="ghost"
-                  onClick={() => setPreview(preview === "pdf" ? "none" : "pdf")}
-                >
-                  {preview === "pdf" ? (
-                    <EyeOff className="h-4 w-4 mr-1" />
-                  ) : (
-                    <Eye className="h-4 w-4 mr-1" />
-                  )}
+                <Button variant="ghost" onClick={() => setPreview(preview === "pdf" ? "none" : "pdf")}>
+                  {preview === "pdf" ? <EyeOff className="h-4 w-4 mr-1" /> : <Eye className="h-4 w-4 mr-1" />}
                   PDFを画面で見る
                 </Button>
               </>
             )}
           </div>
-          {lastGenerated.shotoku && (
+          {gen?.shotoku && (
             <p className="text-xs text-muted-foreground font-mono">
-              {lastGenerated.shotoku.name}
-              {lastGenerated.pdf && ` / ${lastGenerated.pdf.name}`}
+              {gen.shotoku.name}
+              {gen.pdf && ` / ${gen.pdf.name}`}
             </p>
+          )}
+          {gen?.shotokuWarnings && gen.shotokuWarnings.length > 0 && (
+            <div className="rounded-md border border-yellow-200 bg-yellow-50 p-3 text-sm text-yellow-800 space-y-1">
+              <p className="font-medium">このまま e-Tax に読み込むと、指摘されそうな点</p>
+              <ul className="list-disc pl-5 space-y-1 text-xs">
+                {gen.shotokuWarnings.map((text) => (
+                  <li key={text}>{text}</li>
+                ))}
+              </ul>
+            </div>
           )}
         </CardContent>
       </Card>
@@ -552,127 +675,48 @@ export default function EtaxPage() {
           <CardTitle className="text-base">② 消費税申告 XTX 生成 (該当者のみ)</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div>
-            <Label>消費税の申告区分</Label>
-            <Select
-              value={consumptionType}
-              onValueChange={(v) => v && setConsumptionType(v as ConsumptionTaxType)}
-            >
-              <SelectTrigger className="w-64">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="exempt">免税事業者 (申告不要)</SelectItem>
-                <SelectItem value="standard">原則課税</SelectItem>
-                <SelectItem value="simplified">簡易課税</SelectItem>
-                <SelectItem value="invoice">インボイス 2割特例</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-
-          {(consumptionType === "standard" || consumptionType === "simplified") && (
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label>課税売上 (税抜・年間合計)</Label>
-                <Input
-                  type="number"
-                  value={kazeiUriage || ""}
-                  onChange={(e) => setKazeiUriage(parseInt(e.target.value || "0", 10))}
-                />
-              </div>
-              {consumptionType === "standard" && (
-                <div>
-                  <Label>仕入税額控除の合計</Label>
-                  <Input
-                    type="number"
-                    value={shiireZei || ""}
-                    onChange={(e) => setShiireZei(parseInt(e.target.value || "0", 10))}
-                  />
-                </div>
-              )}
-              {consumptionType === "simplified" && (
-                <div>
-                  <Label>事業区分</Label>
-                  <Select
-                    value={String(jigyoKubun)}
-                    onValueChange={(v) => v && setJigyoKubun(parseInt(v) as 1|2|3|4|5|6)}
-                  >
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="1">第1種 卸売業 (90%)</SelectItem>
-                      <SelectItem value="2">第2種 小売業 (80%)</SelectItem>
-                      <SelectItem value="3">第3種 製造業等 (70%)</SelectItem>
-                      <SelectItem value="4">第4種 その他 (60%)</SelectItem>
-                      <SelectItem value="5">第5種 サービス業等 (50%)</SelectItem>
-                      <SelectItem value="6">第6種 不動産業 (40%)</SelectItem>
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
-            </div>
+          {!data ? (
+            <p className="text-sm text-muted-foreground">{year}年分を読み込んでいます…</p>
+          ) : !shohi ? (
+            <p className="text-sm text-yellow-700">消費税の計算を読み込めませんでした。</p>
+          ) : (
+            <ShohiSummary year={year} shohi={shohi} />
           )}
 
-          {consumptionType === "invoice" && (
-            <p className="text-sm text-yellow-700">
-              ⚠️ インボイス2割特例は現在の実装でカバーしていません。国税庁「確定申告書等作成コーナー」を利用してください。
-            </p>
-          )}
-
-          <div className="flex gap-2">
+          <div className="flex gap-2 flex-wrap">
             <Button
               onClick={handleGenerateShohi}
-              disabled={
-                !canGenerate ||
-                busy ||
-                (consumptionType !== "standard" && consumptionType !== "simplified")
-              }
-              variant={consumptionType === "exempt" ? "ghost" : "default"}
+              disabled={!canGenerateShohi || busy}
+              variant={canGenerateShohi ? "default" : "ghost"}
             >
               <FileText className="h-4 w-4 mr-1" />
               消費税申告 XTX を生成
             </Button>
-            {lastGenerated.shohi && (
+            <Link href="/consumption-tax/">
+              <Button variant="outline">
+                <ArrowRight className="h-4 w-4 mr-1" />
+                消費税ページ
+              </Button>
+            </Link>
+            {gen?.shohi && (
               <>
-                <Button
-                  variant="outline"
-                  onClick={() =>
-                    downloadBlob(
-                      lastGenerated.shohi!.name,
-                      lastGenerated.shohi!.bytes
-                    )
-                  }
-                >
+                <Button variant="outline" onClick={() => downloadBlob(gen.shohi!.name, gen.shohi!.bytes)}>
                   <Download className="h-4 w-4 mr-1" />
                   ダウンロード
                 </Button>
-                <Button
-                  variant="ghost"
-                  onClick={() =>
-                    setPreview(preview === "shohi" ? "none" : "shohi")
-                  }
-                >
-                  {preview === "shohi" ? (
-                    <EyeOff className="h-4 w-4 mr-1" />
-                  ) : (
-                    <Eye className="h-4 w-4 mr-1" />
-                  )}
+                <Button variant="ghost" onClick={() => setPreview(preview === "shohi" ? "none" : "shohi")}>
+                  {preview === "shohi" ? <EyeOff className="h-4 w-4 mr-1" /> : <Eye className="h-4 w-4 mr-1" />}
                   XTXの中身
                 </Button>
               </>
             )}
           </div>
-          {lastGenerated.shohi && (
-            <p className="text-xs text-muted-foreground font-mono">
-              {lastGenerated.shohi.name}
-            </p>
-          )}
+          {gen?.shohi && <p className="text-xs text-muted-foreground font-mono">{gen.shohi.name}</p>}
         </CardContent>
       </Card>
 
       {/* プレビューパネル (XTX/PDFの中身を画面で確認) */}
-      {preview !== "none" && (
+      {preview !== "none" && gen && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base flex items-center justify-between">
@@ -681,33 +725,25 @@ export default function EtaxPage() {
                 {preview === "shohi" && "消費税申告 XTX の中身"}
                 {preview === "pdf" && "確認用 PDF プレビュー"}
               </span>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setPreview("none")}
-              >
+              <Button variant="ghost" size="sm" onClick={() => setPreview("none")}>
                 <EyeOff className="h-4 w-4 mr-1" />
                 閉じる
               </Button>
             </CardTitle>
           </CardHeader>
           <CardContent>
-            {preview === "shotoku" && lastGenerated.shotoku && (
+            {preview === "shotoku" && gen.shotoku && (
               <pre className="text-xs font-mono bg-muted/50 border rounded-md p-3 max-h-[60vh] overflow-auto whitespace-pre-wrap break-all">
-                {lastGenerated.shotoku.xml}
+                {gen.shotoku.xml}
               </pre>
             )}
-            {preview === "shohi" && lastGenerated.shohi && (
+            {preview === "shohi" && gen.shohi && (
               <pre className="text-xs font-mono bg-muted/50 border rounded-md p-3 max-h-[60vh] overflow-auto whitespace-pre-wrap break-all">
-                {lastGenerated.shohi.xml}
+                {gen.shohi.xml}
               </pre>
             )}
-            {preview === "pdf" && lastGenerated.pdf && (
-              <iframe
-                src={lastGenerated.pdf.url}
-                className="w-full h-[70vh] border rounded-md bg-white"
-                title="確認用PDF"
-              />
+            {preview === "pdf" && gen.pdf && (
+              <iframe src={gen.pdf.url} className="w-full h-[70vh] border rounded-md bg-white" title="確認用PDF" />
             )}
             <p className="text-xs text-muted-foreground mt-2">
               ※ アップロード前に中身を目視確認できます。誤りがあれば設定や計算値を直して再生成してください。
@@ -723,9 +759,7 @@ export default function EtaxPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="rounded-md border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900 space-y-2">
-            <p className="font-medium">
-              📋 先に「内容確認」でスキーマ検証を通す (推奨)
-            </p>
+            <p className="font-medium">📋 先に「内容確認」で、e-Tax が読み込めるかを確かめる</p>
             <ol className="list-decimal pl-5 space-y-1 text-xs">
               <li>
                 <a
@@ -741,12 +775,8 @@ export default function EtaxPage() {
               <li>
                 マイページ下部「その他機能」→「<b>作成した申告・申請データ(拡張子「.xtx」)の表示</b>」
               </li>
-              <li>
-                上で生成した XTX をアップロード →「次へ」→「全選択」→「帳票表示」
-              </li>
-              <li>
-                PDF をダウンロードし、各帳票の数値・氏名が正しいか確認
-              </li>
+              <li>上で生成した XTX をアップロード →「次へ」→「全選択」→「帳票表示」</li>
+              <li>PDF をダウンロードし、各帳票の数値・氏名が正しいか確認</li>
             </ol>
           </div>
 
@@ -781,8 +811,7 @@ export default function EtaxPage() {
             <Button
               variant="outline"
               onClick={async () => {
-                const url =
-                  "https://www.keisan.nta.go.jp/kyoutu/ky/sm/top#bsctrl";
+                const url = "https://www.keisan.nta.go.jp/kyoutu/ky/sm/top#bsctrl";
                 try {
                   const { open } = await import("@tauri-apps/plugin-shell");
                   await open(url);
@@ -809,10 +838,7 @@ export default function EtaxPage() {
                 <p className="font-medium">提出済み</p>
                 <p className="text-xs mt-0.5">
                   送信ID: {taxReturn.etax_submission_id}
-                  {taxReturn.etax_submitted_at &&
-                    ` / ${new Date(taxReturn.etax_submitted_at).toLocaleString(
-                      "ja-JP"
-                    )}`}
+                  {taxReturn.etax_submitted_at && ` / ${new Date(taxReturn.etax_submitted_at).toLocaleString("ja-JP")}`}
                 </p>
               </div>
             </div>
@@ -823,19 +849,96 @@ export default function EtaxPage() {
       <Separator />
 
       <div className="rounded-md bg-muted/50 border p-4 text-xs space-y-1 text-muted-foreground">
-        <p className="font-medium text-foreground">
-          ⚠️ 令和7年分について
+        <p className="font-medium text-foreground">⚠️ このファイルについて、確かめてあること・いないこと</p>
+        <p>
+          XTX は、国税庁が公開している e-Tax 仕様書の XML スキーマ (確定申告書 KOA020 v23.0 = 令和7年分 / 青色申告決算書
+          KOA210 v11.0 / 消費税の申告書 SHA010 v10.0・SHA020 v9.0) に合う形で作っています。
+          アプリの側で確かめているのは「スキーマに合っていること」までです。
         </p>
         <p>
-          KOA020 (確定申告書) は令和7年分スキーマ (v23.0) に対応済みです。
-          KOA210 (青色申告決算書) と RSH0010/0030 (消費税) は令和5〜6年分安定版を流用しています。
-          令和7年分専用スキーマが公開され次第、差分を取り込みます。
+          e-Tax が実際に読み込めるか・帳票どうしの金額の照合に通るかは、上の「内容確認」で読み込んで確かめてください。
+          令和7年分以外の年分でも同じ様式で作るので、年分に合った様式かどうかも「内容確認」の表示で確かめてください。
         </p>
         <p>
-          生成した XTX は e-Tax Web版で読み込める形式です。ただし未署名なので、
-          署名と送信は e-Tax Web版 + マイナポータルアプリで行います。
+          還付を受ける口座・マイナンバー・消費税の付表は、ファイルに入っていません。未署名なので、署名と送信は e-Tax
+          の側で行います。
         </p>
       </div>
+    </div>
+  );
+}
+
+/** 消費税の申告の、課税方式と税額の見込み */
+function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
+  const { choice, result } = shohi;
+
+  if (choice.type === null) {
+    return (
+      <p className="text-sm text-yellow-700">
+        {year}年分の課税方式を、まだ選んでいません。消費税ページで選ぶと、ここに税額が出ます。
+      </p>
+    );
+  }
+  if (choice.type === "exempt" || !result) {
+    return <p className="text-sm text-muted-foreground">免税事業者として設定されています (消費税の申告は不要)。</p>;
+  }
+  if (result.unavailable) {
+    return (
+      <p className="text-sm text-yellow-700">
+        {year}年分は「{result.methodName}」を使えません。消費税ページで課税方式を選び直してください。
+      </p>
+    );
+  }
+  if (result.method === "special") {
+    return (
+      <p className="text-sm text-yellow-700">
+        ⚠️ {result.methodName}の申告書 (XTX) には、まだ対応していません。税額は消費税ページで確かめ、申告は国税庁「確定申告書等作成コーナー」を利用してください。
+      </p>
+    );
+  }
+
+  const rows: Array<[string, string, string?]> = [
+    ["課税標準額", yenText(result.taxBase.total)],
+    ["消費税額 (国税)", yenText(result.salesTax.total)],
+    ["控除対象仕入税額", yenText(result.credit.total), result.creditBasis ?? undefined],
+    result.nationalRefund > 0
+      ? ["控除不足還付税額 (国税)", yenText(result.nationalRefund)]
+      : ["差引税額 (国税)", yenText(result.nationalDue)],
+    result.localRefund > 0
+      ? ["地方消費税の還付額", yenText(result.localRefund)]
+      : ["地方消費税の納税額", yenText(result.localDue)],
+    result.total < 0 ? ["合計 (還付)", yenText(-result.total)] : ["合計 (納付)", yenText(result.total)],
+  ];
+
+  return (
+    <div className="space-y-2">
+      <p className="text-sm">
+        課税方式: <b>{result.methodName}</b>
+        {choice.source === "carried" && choice.carriedFrom !== undefined && (
+          <span className="text-xs text-muted-foreground"> ({choice.carriedFrom}年分の選択を引き継いでいます)</span>
+        )}
+      </p>
+      <dl className="grid grid-cols-[auto_auto_1fr] gap-x-4 gap-y-1 text-sm max-w-xl">
+        {rows.map(([label, amount, note], i) => (
+          <div key={label} className="contents">
+            <dt className={i === rows.length - 1 ? "font-medium" : "text-muted-foreground"}>{label}</dt>
+            <dd className={`text-right tabular-nums ${i === rows.length - 1 ? "font-medium" : ""}`}>{amount}</dd>
+            <dd className="text-xs text-muted-foreground self-center">{note ?? ""}</dd>
+          </div>
+        ))}
+      </dl>
+      {shohi.warnings.length > 0 && (
+        <ul className="list-disc pl-5 space-y-1 text-xs text-yellow-700">
+          {shohi.warnings.map((text) => (
+            <li key={text}>{text}</li>
+          ))}
+        </ul>
+      )}
+      <p className="text-xs text-muted-foreground">
+        金額は、消費税ページと同じ集計・同じ計算です (課税方式・事業区分は消費税ページで変えます)。
+        中間納付をした年分には使えません (中間納付税額の欄に対応していません)。付表は入っていないので、e-Tax
+        で付表を求められた時は、作成コーナーで申告書を作ってください。
+      </p>
     </div>
   );
 }

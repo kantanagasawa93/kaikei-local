@@ -7,6 +7,8 @@
 --   - 取引先に登録していない店 / 未分類 (科目表に無い科目) の明細
 --   - 日付の読み違い (年が 2 桁の日付・和暦・撮影日より後・ファイルで取り込んだ古い書類)
 --   - 仕入先だけの取引先 (is_customer = 0。真偽値が 0 / 1 で返るのをそのまま描画していないか)
+--   - 支払方法の印字 (クレジット・お預り・交通系 IC・カードの売上票・案内の定型文)
+--   - 口座・カードの明細 (長い摘要 / 同じ支払いの領収書がある明細 / 明細と領収書の両方から作った仕訳)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -102,5 +104,59 @@ INSERT INTO photo_inbox (id, source_asset_id, taken_at, state, imported_receipt_
  ('p-d2', 'asset-d2', '2026-05-01T03:00:00Z', 'imported', 'r-d2'),
  ('p-d4', 'asset-d4', '2026-06-18T03:00:00Z', 'imported', 'r-d4'),
  ('p-d5', 'asset-d5', '2026-05-05T03:00:00Z', 'imported', 'r-d5');
+
+-- 支払方法の印字 (帳簿の見直し → 支払元)。支払いの行・カードの売上票・案内の定型文・何も無いもの を混ぜる。
+-- 案内の定型文 (r-j7) は、支払方法の根拠にならない (「読み取れない」に入る) のが正しい
+UPDATE receipts SET ocr_text = 'フードマート千代田店' || char(10) || '合計 ¥3,300' || char(10) || 'クレジット ¥3,300' WHERE id = 'r-j1';
+UPDATE receipts SET ocr_text = 'フードマート千代田店' || char(10) || '合計 ¥1,100' || char(10) || 'お預り ¥2,000' || char(10) || 'お釣り ¥900' WHERE id = 'r-j2';
+UPDATE receipts SET ocr_text = 'テスト商店' || char(10) || '合計 ¥550' || char(10) || '交通系IC支払 ¥550' || char(10) || '交通系残高 ¥1,234' WHERE id = 'r-j3';
+UPDATE receipts SET ocr_text = '架空交通 千代田営業所' || char(10) || '運賃 ¥1,200' || char(10) || 'ｸﾚｼﾞｯﾄ ¥1,200' WHERE id = 'r-j4';
+UPDATE receipts SET ocr_text = '架空交通 千代田営業所' || char(10) || '合計 ¥880' || char(10) || 'PayPay支払 ¥880' WHERE id = 'r-j5';
+UPDATE receipts SET ocr_text = '架空交通 千代田営業所' || char(10) || 'ご利用金額 ¥12,340' || char(10) || 'カード会社 架空カード' || char(10) || '承認番号 123456' || char(10) || '取扱区分 一括' WHERE id = 'r-j6';
+UPDATE receipts SET ocr_text = '架空食料品売場' || char(10) || '合計 ¥5,500' || char(10) || '各種クレジットカード・電子マネーがご利用いただけます' || char(10) || 'バーコード決済はじめました' WHERE id = 'r-j7';
+UPDATE receipts SET ocr_text = '架空食料品売場' || char(10) || '合計 ¥1,980' || char(10) || '現金 ¥2,000' || char(10) || 'お釣り ¥20' WHERE id = 'r-j8';
+UPDATE receipts SET ocr_text = '架空ベーカリー' || char(10) || '合計 ¥8,800' || char(10) || 'VISA ************1234' WHERE id = 'r-j10';
+
+-- 口座・カードの明細 (明細取込 / 帳簿の見直し → 支払元 の「二重になっているかもしれない支払い」)。
+--   bt1・bt3・bt7: 同じ金額・近い日付の領収書の仕訳がある → 「領収書に結び付ける」が出る
+--   bt2: 明細からも仕訳を作ってしまった (sj1) → 領収書の仕訳 j6 と二重
+--   bt4: 同じ金額の領収書 (r-j2) はあるが、印字が現金 (お釣り) なので候補にしない
+--   bt5: 長い摘要 (右端の操作ボタンが隠れないか) / bt6: 除外済み / bt8: 入金
+INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES
+ ('ba-card', '架空カード', '架空カード株式会社', 'credit_card'),
+ ('ba-bank', '架空銀行 普通預金', '架空銀行 千代田支店', 'bank');
+
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('sj1', '2026-07-22', 'カクウコウツウ チヨダエイギヨウシヨ', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('sl1', 'sj1', '604', '旅費交通費', 12340, 0, 'P10', 1121), ('sl1c', 'sj1', '210', '未払金', 0, 12340, 'OUT', 0);
+
+INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, journal_id, status) VALUES
+ ('bt1', 'ba-card', '2026-04-11', 'フードマート チヨダテン', 3300, 0, NULL, 'unmatched'),
+ ('bt2', 'ba-card', '2026-07-22', 'カクウコウツウ チヨダエイギヨウシヨ', 12340, 0, 'sj1', 'matched'),
+ ('bt3', 'ba-card', '2026-09-10', 'カクウベ-カリ-', 8800, 0, NULL, 'unmatched'),
+ ('bt4', 'ba-card', '2026-06-03', 'フードマート チヨダテン', 1100, 0, NULL, 'unmatched'),
+ ('bt5', 'ba-card', '2026-05-25', 'カクウホ-ルデイングス チヨダオオテマチセンタ-ビルデイング チカイツカイ カクウシヨクリヨウヒンウリバ ダイニレジ ゴリヨウブン', 4400, 0, NULL, 'unmatched'),
+ ('bt6', 'ba-card', '2026-03-20', 'ネンカイヒ', 1375, 0, NULL, 'ignored'),
+ ('bt7', 'ba-bank', '2026-10-02', 'デビツト カクウスイサン チヨダテン', 2200, 0, NULL, 'unmatched'),
+ ('bt8', 'ba-bank', '2026-10-10', 'フリコミ カ)カクウシヨウジ', 110000, 1, NULL, 'unmatched');
+
+-- 消費税 (/consumption-tax)。税率・税区分を混ぜ、端数処理が見えるように金額を半端にしてある:
+--   売上 10% / 売上 軽減 8% / 輸出免税 / 非課税の受取利息 (課税売上割合にだけ効く) /
+--   軽減 8% の仕入 / 旧税率 8% の税区分が付いた仕入 (「軽減 8% として計算しました」の注意が出る)
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('cs1', '2026-02-28', '架空商事 2 月分 売上', NULL),
+ ('cs2', '2026-06-30', '架空商事 6 月分 売上 (飲食料品の販売)', NULL),
+ ('cs3', '2026-08-15', '海外の取引先への売上 (輸出)', NULL),
+ ('cs4', '2026-02-15', '普通預金の利息', NULL),
+ ('cs5', '2026-05-20', '架空食料品売場 - 会議の茶菓子', NULL),
+ ('cs6', '2026-05-21', '架空書店 - 旧税率の税区分が付いた仕入', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('cs1a', 'cs1', '110', '普通預金', 4567890, 0, 'OUT', 0), ('cs1b', 'cs1', '400', '売上高',   0, 4567890, 'S10',  415262),
+ ('cs2a', 'cs2', '110', '普通預金',  543210, 0, 'OUT', 0), ('cs2b', 'cs2', '400', '売上高',   0,  543210, 'S08R',  40237),
+ ('cs3a', 'cs3', '110', '普通預金',  300000, 0, 'OUT', 0), ('cs3b', 'cs3', '400', '売上高',   0,  300000, 'EXP',       0),
+ ('cs4a', 'cs4', '110', '普通預金',      12, 0, 'OUT', 0), ('cs4b', 'cs4', '420', '受取利息', 0,      12, 'EXM',       0),
+ ('cs5a', 'cs5', '607', '接待交際費',  3240, 0, 'P08R', 240), ('cs5b', 'cs5', '100', '現金',  0,    3240, 'OUT',       0),
+ ('cs6a', 'cs6', '620', '新聞図書費',  1080, 0, 'P08',   80), ('cs6b', 'cs6', '100', '現金',  0,    1080, 'OUT',       0);
 
 COMMIT;

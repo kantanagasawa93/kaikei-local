@@ -556,9 +556,10 @@ export default function JournalsPage() {
           onClose={() => setBulkTagModalOpen(false)}
         />
       )}
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold">仕訳帳</h1>
-        <div className="flex gap-2">
+      {/* 操作ボタンは、取り消しボタンが出ると最小の窓幅に収まらないので折り返す (見出しは縮めない) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="shrink-0 text-2xl font-bold">仕訳帳</h1>
+        <div className="flex flex-wrap justify-end gap-2">
           {/* ㊍ 直近の差し戻しを取り消すボタン (stack に 1 件以上ある時のみ) */}
           {undoCount > 0 && (
             <Button variant="outline" onClick={handleUndoReverse} title="直近の差し戻しを取り消して仕訳を復元">

@@ -6,6 +6,7 @@
  */
 
 import type { TaxpayerInfo, ValidationError } from "./types";
+import { findUnsupportedChars, splitPhone } from "./parts";
 
 /**
  * 文字列が空かどうか (trim 後)
@@ -154,6 +155,42 @@ export function validateTaxpayer(t: TaxpayerInfo | null | undefined): Validation
       field: "taxpayer.yago",
       message:
         "屋号・事業所名が未登録です。事業をされている場合は登録を推奨します。",
+      severity: "warning",
+    });
+  }
+
+  // e-Tax の XML に書けない文字 (絵文字・一部の記号など)。XTX では「〓」に置き換えるので、先に知らせる。
+  // 半角カタカナは全角に直して書くので、ここでは知らせない
+  const textFields: Array<[keyof TaxpayerInfo, string]> = [
+    ["name", "氏名"],
+    ["name_kana", "氏名フリガナ"],
+    ["address", "住所"],
+    ["address_kana", "住所フリガナ"],
+    ["yago", "屋号"],
+    ["shokugyo", "職業"],
+    ["jigyo_naiyo", "事業内容"],
+    ["zeimusho_nm", "税務署名"],
+    ["jigyosho_nm", "事業所の名称"],
+    ["jigyosho_address", "事業所の所在地"],
+  ];
+  for (const [key, label] of textFields) {
+    const value = t[key];
+    if (typeof value !== "string") continue;
+    const bad = findUnsupportedChars(value);
+    if (bad.length > 0) {
+      errors.push({
+        field: `taxpayer.${key}`,
+        message: `${label}に、e-Tax で使えない文字があります: ${bad.join(" ")} (このままだと「〓」に置き換えて出力します)`,
+        severity: "warning",
+      });
+    }
+  }
+
+  // 電話番号は「市外局番 - 市内局番 - 番号」に分けて書く。分けられない番号は XTX に入れられない
+  if (!isEmpty(t.phone) && !splitPhone(t.phone)) {
+    errors.push({
+      field: "taxpayer.phone",
+      message: "電話番号を市外局番・市内局番・番号に分けられません。03-1234-5678 のようにハイフンを入れてください (このままだと電話番号を出力しません)。",
       severity: "warning",
     });
   }

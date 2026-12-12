@@ -13,6 +13,8 @@ import Link from "next/link";
 import { Check, ChevronDown, ChevronRight, Image as ImageIcon, Search, Undo2 } from "lucide-react";
 import {
   NON_BUSINESS_ACCOUNT_CODE,
+  describeUndo,
+  describeUndone,
   getLastReassign,
   listGroupLines,
   listPartnerGroups,
@@ -254,15 +256,10 @@ export function ReassignTab({
     setBusy(true);
     try {
       const restored = await undoLastReassign();
-      if (!restored) {
-        toast.info("取り消せる操作はありません");
-      } else if (restored.lines > 0) {
-        toast.success(`直前の付け替えを取り消しました (${restored.lines} 行)`);
-      } else if (restored.partners > 0) {
-        toast.success(`直前の操作を取り消しました (取引先の既定科目 ${restored.partners} 件)`);
-      } else {
-        toast.info("元に戻すものはありませんでした (その後に、仕訳や取引先が変更されています)");
-      }
+      const message = restored ? describeUndone(restored) : null;
+      if (!restored) toast.info("取り消せる操作はありません");
+      else if (message) toast.success(message);
+      else toast.info("元に戻すものはありませんでした (その後に、仕訳や取引先が変更されています)");
       await afterChange();
     } catch (e) {
       toast.error(`取り消せませんでした: ${errorMessage(e)}`);
@@ -286,10 +283,7 @@ export function ReassignTab({
       {undo && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-sm">
           <span>
-            {undo.lines > 0
-              ? `直前の付け替え: 「${undo.toName}」へ ${undo.lines} 行` +
-                (undo.partners > 0 ? `・取引先の既定科目 ${undo.partners} 件` : "")
-              : `直前の操作: 取引先 ${undo.partners} 件を、今後も「${undo.toName}」にすると決めました`}
+            {describeUndo(undo)}
             {undo.older > 0 && (
               <span className="ml-2 text-xs text-muted-foreground">
                 (その前の {undo.older} 回分も、続けて取り消せます)

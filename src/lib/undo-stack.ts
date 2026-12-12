@@ -72,6 +72,16 @@ export async function peekUndo<T extends object>(
 }
 
 /**
+ * 履歴に残っている操作を、新しい方から順に返す。
+ * ふつうは新しい方から 1 回ずつ取り消す (peekUndo)。途中の 1 回分を名指しで戻すのは、戻す側が
+ * 「いまも自分が書いた値のままの行」だけを戻すと分かっている時に限る (明細の結び付けを外す時)。
+ */
+export async function listUndo<T extends object>(key: string): Promise<{ entry: T; undoId: string | null }[]> {
+  const stack = await readStack<T>(key);
+  return stack.map((e) => ({ entry: e as T, undoId: e.undoId ?? null })).reverse();
+}
+
+/**
  * 操作を履歴から外す (取り消し終わった時・失敗して巻き戻し終わった時)。
  * undoId が null の時 (印の無い古い形) は、いちばん新しい 1 回分を外す。
  */

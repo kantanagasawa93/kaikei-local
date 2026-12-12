@@ -5,7 +5,7 @@ import { useRouter } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { supabase } from "@/lib/supabase";
-import { Receipt, BookOpen, TrendingUp, TrendingDown, Download, AlertTriangle, FileSpreadsheet } from "lucide-react";
+import { Receipt, BookOpen, TrendingUp, TrendingDown, Download, AlertTriangle, FileSpreadsheet, Wallet } from "lucide-react";
 import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import type { Journal, JournalLine } from "@/types";
@@ -26,8 +26,10 @@ import { toast } from "@/lib/toast";
 import { CheckCircle2, AlertCircle, Repeat } from "lucide-react";
 
 import { todayLocal } from "@/lib/date-utils";
+import { incomeExpenseDelta, loadAccountCategoryMap } from "@/lib/accounts";
 import { countUnclassifiedLines } from "@/lib/account-reassign";
 import { countDateReviewRows } from "@/lib/date-review";
+import { countReceiptJournalsWithoutPaymentChoice } from "@/lib/payment-source";
 interface Stats {
   receiptCount: number;
   journalCount: number;
@@ -63,6 +65,8 @@ export default function DashboardPage() {
   const [incompleteCount, setIncompleteCount] = useState(0);
   // Round 35: 帳簿の見直しが要るもの (日付が怪しい仕訳・未分類の明細)
   const [reviewHints, setReviewHints] = useState({ dates: 0, unclassified: 0 });
+  // Round 36: 支払元をまだ選んでいない時の、領収書から作った仕訳の件数 (選んであれば 0)
+  const [paymentUnset, setPaymentUnset] = useState(0);
   // Round 25 ㊠: 確定申告期の準備状況
   const [readiness, setReadiness] = useState<ReadinessReport | null>(null);
   // Round 27 ㊤: 定期取引候補
@@ -83,6 +87,8 @@ export default function DashboardPage() {
     void Promise.all([countDateReviewRows(), countUnclassifiedLines()]).then(([dates, unclassified]) =>
       setReviewHints({ dates, unclassified }),
     );
+    // Round 36: 支払元の案内
+    void countReceiptJournalsWithoutPaymentChoice().then(setPaymentUnset);
     // Round 27 ㊤: 定期取引候補
     void detectRecurringCandidates().then(setRecurring);
     // Round 28 ㊦: ルール済み判定
@@ -181,6 +187,8 @@ export default function DashboardPage() {
       return;
     }
     const ids = Array.from(dateMap.keys());
+    // 売上・経費の区分は科目表から引く (コードの先頭の数字では分けない)
+    const categories = await loadAccountCategoryMap();
     const { data: lines } = await supabase
       .from("journal_lines")
       .select("journal_id, account_code, debit_amount, credit_amount")
@@ -198,11 +206,9 @@ export default function DashboardPage() {
     }> | null) ?? []) {
       const m = dateMap.get(ln.journal_id);
       if (!m) continue;
-      if (ln.account_code.startsWith("4")) {
-        buckets[m].income += ln.credit_amount - ln.debit_amount;
-      } else if (ln.account_code.startsWith("5") || ln.account_code.startsWith("6")) {
-        buckets[m].expense += ln.debit_amount - ln.credit_amount;
-      }
+      const delta = incomeExpenseDelta(ln, categories);
+      buckets[m].income += delta.income;
+      buckets[m].expense += delta.expense;
     }
 
     // Round 27 ⓒ: 前年データを取得して各 bucket に prevIncome / prevExpense を埋める
@@ -233,13 +239,9 @@ export default function DashboardPage() {
         }> | null) ?? []) {
           const m = prevDateMap.get(ln.journal_id);
           if (!m) continue;
-          buckets[m].prevIncome = buckets[m].prevIncome ?? 0;
-          buckets[m].prevExpense = buckets[m].prevExpense ?? 0;
-          if (ln.account_code.startsWith("4")) {
-            buckets[m].prevIncome! += ln.credit_amount - ln.debit_amount;
-          } else if (ln.account_code.startsWith("5") || ln.account_code.startsWith("6")) {
-            buckets[m].prevExpense! += ln.debit_amount - ln.credit_amount;
-          }
+          const delta = incomeExpenseDelta(ln, categories);
+          buckets[m].prevIncome = (buckets[m].prevIncome ?? 0) + delta.income;
+          buckets[m].prevExpense = (buckets[m].prevExpense ?? 0) + delta.expense;
         }
       }
     } catch {
@@ -275,12 +277,11 @@ export default function DashboardPage() {
         .in("journal_id", journalIds);
 
       if (lines) {
+        const categories = await loadAccountCategoryMap();
         for (const line of lines as JournalLine[]) {
-          if (line.account_code.startsWith("4")) {
-            totalIncome += line.credit_amount - line.debit_amount;
-          } else if (line.account_code.startsWith("5") || line.account_code.startsWith("6")) {
-            totalExpense += line.debit_amount - line.credit_amount;
-          }
+          const delta = incomeExpenseDelta(line, categories);
+          totalIncome += delta.income;
+          totalExpense += delta.expense;
         }
       }
     }
@@ -588,6 +589,25 @@ export default function DashboardPage() {
                 </p>
               </div>
               <span className="text-amber-700 text-sm">→</span>
+            </CardContent>
+          </Card>
+        </Link>
+      )}
+
+      {/* Round 36: 支払元をまだ選んでいない時の案内 (警告ではなく、選ぶまで出す案内) */}
+      {paymentUnset > 0 && (
+        <Link href="/review?tab=payment" className="block">
+          <Card className="hover:bg-muted/60 transition-colors cursor-pointer">
+            <CardContent className="flex items-center gap-3 py-4">
+              <Wallet className="h-5 w-5 text-muted-foreground flex-shrink-0" />
+              <div className="flex-1">
+                <p className="font-medium">領収書の支払元を、まだ選んでいません</p>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  いまは、領収書から作った仕訳 {paymentUnset.toLocaleString("ja-JP")}{" "}
+                  件が、すべて「現金」で払ったことになっています。カードや個人の財布で払っている時は、支払元を選んでください。
+                </p>
+              </div>
+              <span className="text-muted-foreground text-sm">→</span>
             </CardContent>
           </Card>
         </Link>

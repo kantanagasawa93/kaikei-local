@@ -106,6 +106,16 @@ export async function importBankTransactions(
 
 const inFlight = new Set<string>();
 
+/** 明細の相手科目: カード明細は未払金、それ以外 (銀行) は普通預金。 */
+export function counterAccountOf(account: Pick<BankAccount, "account_type"> | undefined): {
+  code: string;
+  name: string;
+} {
+  return account?.account_type === "bank" || !account
+    ? { code: "110", name: "普通預金" }
+    : { code: "210", name: "未払金" };
+}
+
 export class BankTxAlreadyHandledError extends Error {
   constructor() {
     super("この明細は既に仕訳済み（または処理中）です");
@@ -136,11 +146,7 @@ export async function journalizeBankTransaction(
     if (amount === 0) throw new Error("金額が 0 円の明細は仕訳にできません");
     const matched = await findMatchingRule(tx);
     const isIncome = Boolean(tx.is_income);
-    // カード明細の相手科目は未払金、それ以外 (銀行) は普通預金
-    const counter =
-      account?.account_type === "bank" || !account
-        ? { code: "110", name: "普通預金" }
-        : { code: "210", name: "未払金" };
+    const counter = counterAccountOf(account);
 
     let code: string;
     let name: string;

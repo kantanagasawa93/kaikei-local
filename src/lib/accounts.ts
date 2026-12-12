@@ -567,6 +567,24 @@ export function classifyAccountCode(
 }
 
 /**
+ * 明細 1 行が、売上・経費にいくら効くか (資産・負債・資本の科目と、科目表に無い科目は 0)。
+ *
+ * ダッシュボード・月別の集計・年度サマリは、以前はコードの先頭の数字 (4 = 売上・5/6 = 経費) で分けていた。
+ * マスタ取込で採番した科目 (A9xx) の売上・経費が集計に入らないので、区分は科目表から引く。
+ */
+export function incomeExpenseDelta(
+  line: { account_code: string | null | undefined; debit_amount: number | null; credit_amount: number | null },
+  categories: AccountCategoryMap = DEFAULT_CATEGORY_MAP,
+): { income: number; expense: number } {
+  const kind = classifyAccountCode(line.account_code, categories);
+  const debit = Number(line.debit_amount) || 0;
+  const credit = Number(line.credit_amount) || 0;
+  if (kind === "revenue") return { income: credit - debit, expense: 0 };
+  if (kind === "cogs" || kind === "expense") return { income: 0, expense: debit - credit };
+  return { income: 0, expense: 0 };
+}
+
+/**
  * 他の会計ソフト (freee / マネーフォワード / 弥生) でよく使われる科目名の別名。
  * 意味が同じと言い切れるものだけを載せる (迷うものは未分類のまま利用者に選ばせる)。
  */

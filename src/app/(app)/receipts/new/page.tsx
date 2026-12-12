@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ReceiptUpload } from "@/components/receipt-upload";
 import { AccountSelect } from "@/components/account-select";
@@ -33,6 +33,14 @@ import { ArrowLeft, Sparkles, Save, Zap, Inbox as InboxIcon } from "lucide-react
 import Link from "next/link";
 
 import { todayLocal } from "@/lib/date-utils";
+import {
+  DEFAULT_PAYMENT_ACCOUNT_CODE,
+  PAYMENT_METHOD_LABEL,
+  PAYMENT_SOURCE_CHOICES,
+  paymentAccountName,
+  resolvePaymentForText,
+  type ResolvedPayment,
+} from "@/lib/payment-source";
 /**
  * 受信箱 (photo_inbox) の写真を「この領収書として取り込み済み」にする。
  * 受信箱から開いていない場合 (inboxId が null) は何もしない。
@@ -94,6 +102,28 @@ function NewReceiptPageInner() {
   const [accountName, setAccountName] = useState("");
   // 科目の候補とその出所 (取引先の既定 / AI / 店名・品目名)。利用者に「なぜこの科目か」を見せる
   const [accountSuggestion, setAccountSuggestion] = useState<AccountSuggestion | null>(null);
+  // 支払元 (仕訳の貸方)。領収書の印字から読んだ支払方法と設定で候補を入れ、利用者が選び直せる
+  const [payment, setPayment] = useState<ResolvedPayment | null>(null);
+  const [paymentCode, setPaymentCode] = useState("");
+  const paymentTouched = useRef(false);
+
+  // 読み取り結果 (本文) が決まったら、支払元の候補を入れる。利用者が選び直した後は上書きしない
+  useEffect(() => {
+    if (!ocrResult) return;
+    let cancelled = false;
+    void resolvePaymentForText(ocrResult.raw_text)
+      .then((p) => {
+        if (cancelled) return;
+        setPayment(p);
+        if (!paymentTouched.current) setPaymentCode(p.account.code);
+      })
+      .catch(() => {
+        /* 設定が読めない時は、既定 (現金) のまま */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [ocrResult]);
 
   // 初期化: API キーの有無を確認
   useState(() => {
@@ -410,6 +440,7 @@ function NewReceiptPageInner() {
       date: date || null,
       accountCode: accountCode || null,
       accountName: accountName || null,
+      paymentCode: paymentCode || DEFAULT_PAYMENT_ACCOUNT_CODE,
       inboxId,
     };
 
@@ -484,8 +515,8 @@ function NewReceiptPageInner() {
           },
           {
             journal_id: journal.id,
-            account_code: "100",
-            account_name: "現金",
+            account_code: snapshot.paymentCode,
+            account_name: paymentAccountName(snapshot.paymentCode),
             debit_amount: 0,
             credit_amount: amountNum,
             tax_code: "OUT",
@@ -664,6 +695,33 @@ function NewReceiptPageInner() {
                     setAccountName(name);
                   }}
                 />
+              </div>
+
+              <div className="space-y-1">
+                <Label htmlFor="payment-source">支払元（どこから払ったか）</Label>
+                <select
+                  id="payment-source"
+                  className="h-9 w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring dark:bg-input/30"
+                  value={paymentCode || DEFAULT_PAYMENT_ACCOUNT_CODE}
+                  onChange={(e) => {
+                    paymentTouched.current = true;
+                    setPaymentCode(e.target.value);
+                  }}
+                >
+                  {PAYMENT_SOURCE_CHOICES.map((c) => (
+                    <option key={c.code} value={c.code}>
+                      {c.name}（{c.hint}）
+                    </option>
+                  ))}
+                </select>
+                <p className="text-xs text-muted-foreground">
+                  {payment && payment.method !== "unknown"
+                    ? `領収書の「${payment.evidence}」から、${PAYMENT_METHOD_LABEL[payment.method]}で払ったと読みました` +
+                      // 支払元を選ぶ前は、読み取れた支払方法に関係なく「現金」になる (読めたのに現金、の理由を書く)
+                      (payment.configured ? "。" : " (支払元をまだ選んでいないので、「現金」にしています)。")
+                    : "支払方法は、領収書から読み取れませんでした。"}
+                  いつも使う支払元は「帳簿の見直し → 支払元」で決められます。
+                </p>
               </div>
             </div>
 

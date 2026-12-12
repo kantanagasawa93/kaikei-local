@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { FileDown, FileText, Upload } from "lucide-react";
+import { FileDown, FileText, Upload, Wallet } from "lucide-react";
 import Link from "next/link";
 import { DataOverviewCard } from "@/components/settings/DataOverviewCard";
 import { BackupRestoreCard } from "@/components/settings/BackupRestoreCard";
@@ -13,6 +13,7 @@ import { UpdaterCheckCard } from "@/components/settings/UpdaterCheckCard";
 import { ReadinessCard } from "@/components/settings/ReadinessCard";
 import { GuideCard } from "@/components/settings/GuideCard";
 import { DangerZoneCard } from "@/components/settings/DangerZoneCard";
+import { PaymentSourceSettings } from "@/components/payment-source-settings";
 
 /**
  * 設定・データ管理ページ。
@@ -81,6 +82,26 @@ export default function SettingsPage() {
             <Button variant="outline" size="sm">
               <FileText className="h-4 w-4 mr-1" />
               納税者情報を設定
+            </Button>
+          </Link>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <Wallet className="h-4 w-4" />
+            領収書の支払元
+          </CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          <p className="text-sm text-muted-foreground">
+            領収書から作る仕訳の貸方 (どこから払ったか) を決めます。
+          </p>
+          <PaymentSourceSettings />
+          <Link href="/review/?tab=payment">
+            <Button variant="outline" size="sm">
+              登録済みの領収書の支払元を見直す
             </Button>
           </Link>
         </CardContent>

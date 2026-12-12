@@ -57,7 +57,7 @@ export function buildShotokuShinkokuXtx(
   const procedureCode = PROCEDURE_CODES.SHOTOKU_SHINKOKU;
   const version = FORM_VERSIONS[procedureCode];
 
-  const itSection = buildItSection(ctx);
+  const itSection = buildItSection(ctx, { procedureCode });
 
   const formParts = [buildKOA020Part(ctx, data.income)];
   if (data.blue) {

@@ -3,12 +3,11 @@
  * (IncomeReturnData / BlueReturnData / ConsumptionTax*Data) を組み立てる。
  *
  * マッピング方針:
- *   - 売上/経費の分類は勘定科目コードの先頭桁で判定
- *     (既存コード /reports や /tax-return と同じロジック)
- *     4* = 収益, 5* = 売上原価, 6* = 販売管理費, 7* = 営業外
+ *   - 売上・仕入・経費の区分は、科目表から引く (classifyAccountCode)。コードの先頭の数字では決めない
  *   - 青色決算書の「科目別経費」は勘定科目コード別の代表マッピングで寄せる
  *   - 月別売上は journals.date から集計
- *   - 源泉徴収税額は withholding_slips から合算
+ *   - 所得の内訳 (第二表) は withholding_slips から作る
+ *   - 消費税は、計算結果 (src/lib/consumption-tax.ts の ConsumptionTaxResult) をそのまま申告書の欄に移す
  */
 
 import type {
@@ -17,10 +16,14 @@ import type {
   MonthlyAmount,
   ConsumptionTaxStandardData,
   ConsumptionTaxSimplifiedData,
+  MinashiJigyoKubun,
   IncomeBreakdownItem,
   DepreciationItem,
   BalanceSheetData,
 } from "./index";
+import type { ShohiCommonData } from "./shohi-common";
+import { settleThirdPeriod } from "./koa020";
+import type { ConsumptionTaxResult } from "@/lib/consumption-tax";
 import type {
   TaxReturn,
   WithholdingSlip,
@@ -110,11 +113,17 @@ export interface JournalLike {
 
 /**
  * TaxReturn から IncomeReturnData (第一表の金額部分) を生成。
+ *
+ * @param opts.yoteiNouzei 予定納税額 (第 1 期分 + 第 2 期分)。税務署から通知された額
  */
 export function taxReturnToIncomeReturnData(
-  tr: TaxReturn
+  tr: TaxReturn,
+  opts?: { yoteiNouzei?: number }
 ): IncomeReturnData {
-  const blueSpecial = tr.blue_special_deduction;
+  // 青色申告特別控除は、控除前の所得金額が上限 (赤字・少額の黒字の年に満額は引けない)。
+  // 第一表「その他」の青色申告特別控除額 (ABB00800) にも、実際に引いた額を書く
+  // (決算書の AMF00510 と同じ額になる。koa210.ts computeBlueProfitLoss)
+  const blueSpecial = Math.min(Math.max(0, tr.blue_special_deduction), Math.max(0, tr.income_total));
   // 所得控除合計 (basic + その他)
   const kojoGoukei =
     tr.basic_deduction +
@@ -128,12 +137,18 @@ export function taxReturnToIncomeReturnData(
 
   // 所得税等の額 (= incomeTax + reconstructionTax)
   const shotokuzeiNoGaku = tr.income_tax + tr.reconstruction_tax;
-  // 事業所得 = 売上 − 経費 − 青色申告特別控除 (控除は所得を上限とする)
-  const businessIncome = tr.income_total - Math.min(blueSpecial, Math.max(0, tr.income_total));
+  // 事業所得 = 売上 − 経費 − 青色申告特別控除
+  const businessIncome = tr.income_total - blueSpecial;
+
+  // 申告納税額 (ABB00720) = 所得税等の額 − 源泉徴収税額。黒字の時は百円未満切捨て・赤字 (還付) はそのまま
+  // (KOA020 項目の仕様書の計算式。外国税額控除等は扱っていない)
+  const net = shotokuzeiNoGaku - tr.withholding_total;
+  const shinkokuNouzei = net > 0 ? Math.floor(net / 100) * 100 : net;
+  // 予定納税額 (ABB00730) と、第 3 期分の税額 (ABB00750 納める税金 / ABB00760 還付される税金)
+  const yotei = Math.max(0, Math.round(opts?.yoteiNouzei ?? 0));
 
   return {
     shinkoku_shurui: tr.return_type === "blue" ? "青色" : "白色",
-    shinkoku_kbn_cd: "1",
 
     // 収入金額等
     eigyo_income: tr.revenue_total,
@@ -161,9 +176,9 @@ export function taxReturnToIncomeReturnData(
     fukkou_tokubetsu: tr.reconstruction_tax,
     shotokuzei_no_gaku: shotokuzeiNoGaku,
     gensen_choshu: tr.withholding_total,
-    shinkoku_nouzei: shotokuzeiNoGaku - tr.withholding_total,
-    osameru_zeikin: tr.tax_due > 0 ? tr.tax_due : undefined,
-    kanpu_zeikin: tr.tax_due < 0 ? -tr.tax_due : undefined,
+    shinkoku_nouzei: shinkokuNouzei,
+    yotei_nouzei: yotei > 0 ? yotei : undefined,
+    ...settleThirdPeriod(shinkokuNouzei, yotei),
 
     // その他
     aoiro_tokubetsu_kojo: blueSpecial || undefined,
@@ -178,12 +193,11 @@ export function taxReturnToIncomeReturnData(
  * 仕訳行から売上・仕入・経費科目別合計を集計し、
  * BlueReturnData の主要フィールドを組み立てる。
  *
- * 勘定科目コードのルール:
- *   - 先頭 4  = 収益 (売上・営業外収益)
- *   - 先頭 5  = 売上原価 (仕入)
- *   - 先頭 6  = 販売費・一般管理費 (経費)
- *   - 先頭 7  = 営業外費用
- *   - 他は無視
+ * 科目の区分 (売上 / 売上原価 / 経費) は科目表から引く (classifyAccountCode)。
+ * 科目表に無い科目 (未分類) は、どの欄にも入らない。
+ *
+ * 青色申告特別控除額は、ここでは満額のまま持つ。控除前の所得金額を上限にするのは、
+ * 決算書を組み立てる時 (koa210.ts computeBlueProfitLoss)。
  */
 export function aggregateBlueReturnData(
   tr: TaxReturn,
@@ -268,15 +282,15 @@ export function aggregateBlueReturnData(
 }
 
 // ──────────────────────────────────────────────────────────
-// 消費税 (RSH0010 / RSH0030) マッピング
-// ──────────────────────────────────────────────────────────
-
-// ──────────────────────────────────────────────────────────
 // withholding_slips → ABD (所得の内訳) マッピング
 // ──────────────────────────────────────────────────────────
 
 /**
  * 源泉徴収票テーブルから ABD (所得の内訳) 項目を作る。
+ *
+ * 支払者の名前が入っていない源泉徴収票は、名前を空のまま渡す (「(不明)」のような作った値を申告書に書かない)。
+ * e-Tax は、源泉徴収税額のある行に支払者の名前・所在地を求めるので、画面の側で利用者に知らせる
+ * (slipsMissingPayer)。
  */
 export function withholdingSlipsToIncomeDetails(
   slips: WithholdingSlip[]
@@ -284,11 +298,16 @@ export function withholdingSlipsToIncomeDetails(
   return slips.map((s) => ({
     kind: "給与",
     shumoku: "給料・賞与",
-    payer_name: s.payer_name || "(不明)",
-    payer_identifier: s.payer_address || undefined,
+    payer_name: (s.payer_name ?? "").trim(),
+    payer_identifier: (s.payer_address ?? "").trim() || undefined,
     income: s.payment_amount,
     withholding: s.withholding_tax,
   }));
+}
+
+/** 支払者の名前か所在地が入っていない源泉徴収票の枚数 (e-Tax の「所得の内訳」では、どちらも要る) */
+export function slipsMissingPayer(slips: WithholdingSlip[]): number {
+  return slips.filter((s) => !(s.payer_name ?? "").trim() || !(s.payer_address ?? "").trim()).length;
 }
 
 // ──────────────────────────────────────────────────────────
@@ -535,88 +554,100 @@ export function aggregateBalanceSheet(
   return bs;
 }
 
-/**
- * 原則課税の消費税申告データを TaxReturn + 集計結果から組み立て。
- *
- * @param kazei 課税売上 (税抜)
- * @param koujyo 仕入税額控除 (仮払消費税等の合計)
- */
-export function buildConsumptionTaxStandardFromAggregate(args: {
+// ──────────────────────────────────────────────────────────
+// 消費税 (RSH0010 / RSH0030) マッピング
+// ──────────────────────────────────────────────────────────
+
+/** 消費税の計算結果に足して渡すもの (集計 ConsumptionAggregate から取る) */
+export interface ShohiMappingContext {
+  /** 年分。課税期間は 1/1〜12/31 */
   year: number;
-  kazeiUri: number; // 課税売上 (税抜)
-  shiireZei: number; // 仕入税額控除
-}): ConsumptionTaxStandardData {
-  const { year, kazeiUri, shiireZei } = args;
+  /** 輸出などの免税売上 (ConsumptionAggregate.exportSales) */
+  exportSales?: number;
+  /** 非課税の売上 (ConsumptionAggregate.exemptSales) */
+  exemptSales?: number;
+}
 
-  // 課税標準額 (千円未満切り捨て)
-  const kazeiHyojun = Math.floor(kazeiUri / 1000) * 1000;
+const nonNegative = (n: number | undefined): number => Math.max(0, Math.round(n ?? 0));
 
-  // 消費税額 (7.8% 国税分)
-  const shohizei = Math.floor((kazeiHyojun * 78) / 1000);
-
-  // 差引税額 (100円未満切り捨て)
-  const sashihiki = Math.max(0, shohizei - Math.floor(shiireZei));
-  const sashihikiFlat = Math.floor(sashihiki / 100) * 100;
-
-  // 地方消費税 = 国税 × 22/78
-  const jouto = Math.floor((sashihikiFlat * 22) / 78);
-  const joutoFlat = Math.floor(jouto / 100) * 100;
-
+/**
+ * 消費税の計算結果 (computeConsumptionTax) → 申告書 第一表・第二表の、一般用・簡易課税用に共通の欄。
+ *
+ * 税率ごとの金額 (軽減 6.24% / 標準 7.8%) をそのまま移す。以前は標準税率 (7.8%) だけで計算し直していて、
+ * 軽減税率の売上がある年は、消費税ページの金額と申告書の金額が合わなかった。
+ *
+ * 中間納付は扱っていない (納付税額 = 差引税額)。中間納付をした年は、この XTX は使えない。
+ */
+function shohiCommonFromResult(result: ConsumptionTaxResult, year: number): ShohiCommonData {
+  if (result.unavailable) {
+    throw new Error(`${year} 年分は「${result.methodName}」を使えないので、申告書を作れません。`);
+  }
   return {
     kazei_from: `${year}-01-01`,
     kazei_to: `${year}-12-31`,
-    kazei_hyojun: kazeiHyojun,
-    shohizei,
-    kojo_zeigaku: Math.floor(shiireZei),
-    sashihiki_zeigaku: sashihikiFlat,
-    nofu_zeigaku: sashihikiFlat,
-    chihou_kazei_hyojun: sashihikiFlat,
-    jouto_wari_gaku: joutoFlat,
-    nofu_jouto_wari: joutoFlat,
-    total_nofu: sashihikiFlat + joutoFlat,
+    // 課税標準額 (税率ごとに千円未満を切り捨てた合計) → 第一表 ①
+    kazei_hyojun: result.taxBase.total,
+    // 課税資産の譲渡等の対価の額 (税抜・切捨て前) → 第二表 ⑤⑥⑦
+    taika_by_rate: { reduced: result.salesExcluded.reduced, standard: result.salesExcluded.standard },
+    // 消費税額 → 第一表 ②・第二表 ⑪⑮⑯
+    shohizei: result.salesTax.total,
+    shohizei_by_rate: { reduced: result.salesTax.reduced, standard: result.salesTax.standard },
+    // 控除対象仕入税額 → 第一表 ④⑦
+    kojo_zeigaku: result.credit.total,
+    // 控除不足還付税額 (控除の方が多い時) → 第一表 ⑧⑰
+    kojo_fusoku_kanpu: result.nationalRefund > 0 ? result.nationalRefund : undefined,
+    // 差引税額 → 第一表 ⑨⑱。中間納付が無いので、納付税額 ⑪ も同じ
+    sashihiki_zeigaku: result.nationalDue,
+    nofu_zeigaku: result.nationalDue,
+    chihou_kazei_hyojun: result.nationalDue,
+    // 地方消費税 (譲渡割額) → 第一表 ⑲⑳㉒
+    jouto_wari_gaku: result.localDue,
+    jouto_wari_kanpu: result.localRefund > 0 ? result.localRefund : undefined,
+    nofu_jouto_wari: result.localDue,
+    // 消費税及び地方消費税の合計 (納付は正・還付は負) → 第一表 ㉖
+    total_nofu: result.total,
   };
 }
 
 /**
- * 簡易課税の消費税申告データを組み立て。
+ * 本則課税の計算結果 → 消費税の申告書 (一般用)。
  */
-export function buildConsumptionTaxSimplifiedFromAggregate(args: {
-  year: number;
-  kazeiUri: number;
-  jigyoKubun: 1 | 2 | 3 | 4 | 5 | 6;
-}): ConsumptionTaxSimplifiedData {
-  const { year, kazeiUri, jigyoKubun } = args;
-  const kazeiHyojun = Math.floor(kazeiUri / 1000) * 1000;
-  const shohizei = Math.floor((kazeiHyojun * 78) / 1000);
-
-  // みなし仕入率
-  const minashi: Record<1 | 2 | 3 | 4 | 5 | 6, number> = {
-    1: 0.9, // 卸
-    2: 0.8, // 小売
-    3: 0.7, // 製造
-    4: 0.6, // その他
-    5: 0.5, // サービス
-    6: 0.4, // 不動産
-  };
-  const rate = minashi[jigyoKubun];
-  const kojo = Math.floor(shohizei * rate);
-  const sashihiki = Math.max(0, shohizei - kojo);
-  const sashihikiFlat = Math.floor(sashihiki / 100) * 100;
-  const jouto = Math.floor((sashihikiFlat * 22) / 78);
-  const joutoFlat = Math.floor(jouto / 100) * 100;
-
+export function consumptionResultToStandardData(
+  result: ConsumptionTaxResult,
+  c: ShohiMappingContext
+): ConsumptionTaxStandardData {
+  if (result.method !== "standard") {
+    throw new Error("本則課税の計算結果ではありません (一般用の申告書は、本則課税の時だけ作れます)。");
+  }
+  // 課税売上割合の分子 (第一表 ⑮) = 課税売上 (税抜) + 免税売上 / 分母 (⑯) = 分子 + 非課税売上
+  const kazeiShisan = result.salesExcluded.total + nonNegative(c.exportSales);
   return {
-    kazei_from: `${year}-01-01`,
-    kazei_to: `${year}-12-31`,
-    jigyo_kubun: jigyoKubun,
-    kazei_hyojun: kazeiHyojun,
-    shohizei,
-    kojo_zeigaku: kojo,
-    sashihiki_zeigaku: sashihikiFlat,
-    nofu_zeigaku: sashihikiFlat,
-    chihou_kazei_hyojun: sashihikiFlat,
-    jouto_wari_gaku: joutoFlat,
-    nofu_jouto_wari: joutoFlat,
-    total_nofu: sashihikiFlat + joutoFlat,
+    ...shohiCommonFromResult(result, c.year),
+    // 控除税額の計算方法 (参考事項)。計算結果は、全額を控除した時だけ creditBasis が null
+    // (それ以外は一括比例配分方式。個別対応方式は、このアプリでは計算していない)
+    kojo_keisan_hoho: result.creditBasis === null ? "zengaku" : "ikkatsu",
+    kazei_shisan_taika: kazeiShisan,
+    shisan_taika: kazeiShisan + nonNegative(c.exemptSales),
+  };
+}
+
+/**
+ * 簡易課税の計算結果 → 消費税の申告書 (簡易課税用)。
+ *
+ * @param c.jigyoKubun 事業区分 (第 1 種〜第 6 種)。計算に使ったものと同じ区分を渡す
+ *   (SIMPLIFIED_BUSINESS_TYPES の kubun)
+ */
+export function consumptionResultToSimplifiedData(
+  result: ConsumptionTaxResult,
+  c: ShohiMappingContext & { jigyoKubun: MinashiJigyoKubun }
+): ConsumptionTaxSimplifiedData {
+  if (result.method !== "simplified") {
+    throw new Error("簡易課税の計算結果ではありません (簡易課税用の申告書は、簡易課税の時だけ作れます)。");
+  }
+  return {
+    ...shohiCommonFromResult(result, c.year),
+    jigyo_kubun: c.jigyoKubun,
+    // この課税期間の課税売上高 (第一表 ⑮) = 課税売上 (税抜) + 免税売上
+    kazei_uriage: result.salesExcluded.total + nonNegative(c.exportSales),
   };
 }

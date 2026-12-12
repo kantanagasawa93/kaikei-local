@@ -793,7 +793,7 @@ describe("reassignLines — まとめて付け替える", () => {
     expect(t.scalar("SELECT COUNT(*) FROM journal_lines WHERE account_code = '607'")).toBe(950);
     expect(t.scalar("SELECT COUNT(*) FROM journal_lines WHERE account_code = '607' AND tax_code = 'P08'")).toBe(475);
 
-    expect(await undoLastReassign()).toEqual({ lines: 950, partners: 0 });
+    expect(await undoLastReassign()).toEqual({ lines: 950, partners: 0, links: 0, restoredJournals: 0 });
     expect(t.scalar("SELECT COUNT(*) FROM journal_lines WHERE account_code = '999' AND account_name = '交際費'")).toBe(950);
   });
 
@@ -846,7 +846,7 @@ describe("reassignLines — まとめて付け替える", () => {
 
     expect(lineOf("l1")).toMatchObject({ account_code: "620" });
     expect(await getLastReassign()).toMatchObject({ toName: "消耗品費", lines: 1, older: 0 });
-    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0 });
+    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0, links: 0, restoredJournals: 0 });
     expect(lineOf("l3")).toMatchObject({ account_code: "699", account_name: "雑費" });
     expect(descriptionOf("j3")).toBe("テスト商店 - 雑費");
   });
@@ -862,7 +862,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
     });
     expect(await getLastReassign()).toMatchObject({ toName: "事業主貸", lines: 2, partners: 1 });
 
-    expect(await undoLastReassign()).toEqual({ lines: 2, partners: 1 });
+    expect(await undoLastReassign()).toEqual({ lines: 2, partners: 1, links: 0, restoredJournals: 0 });
     expect(lineOf("l1")).toEqual({ account_code: "620", account_name: "新聞図書費", tax_code: "P10", tax_amount: 300 });
     expect(descriptionOf("j1")).toBe("フードマート千代田店 - 新聞図書費");
     expect(receiptAccountOf("j1")).toBe("620");
@@ -881,7 +881,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
     t.raw.prepare("UPDATE receipts SET account_code = '621', account_name = '会議費' WHERE id = 'r-j2'").run();
     await setPartnerDefaultAccount("pa", "604");
 
-    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0 });
+    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0, links: 0, restoredJournals: 0 });
     expect(lineOf("l1")).toMatchObject({ account_code: "620" });
     expect(lineOf("l2")).toMatchObject({ account_code: "621" });
     expect(descriptionOf("j2")).toBe("打ち合わせ");
@@ -893,7 +893,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
     seedBooks();
     await reassignLines({ lineIds: ["l1", "l2"], toCode: "610" });
     t.raw.prepare("DELETE FROM journals WHERE id = 'j2'").run();
-    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0 });
+    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0, links: 0, restoredJournals: 0 });
     expect(lineOf("l1")).toMatchObject({ account_code: "620" });
   });
 
@@ -904,13 +904,13 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
     await reassignLines({ lineIds: ["l3"], toCode: "699", remember: { partnerIds: ["pb"] } });
     expect(await getLastReassign()).toMatchObject({ toName: "雑費", lines: 0, partners: 1, older: 1 });
 
-    expect(await undoLastReassign()).toEqual({ lines: 0, partners: 1 });
+    expect(await undoLastReassign()).toEqual({ lines: 0, partners: 1, links: 0, restoredJournals: 0 });
     expect(partnerOf("pb")).toEqual({ default_account_code: null, default_account_source: null });
     // 1 つ前の付け替えが「直前」になる
     expect(await getLastReassign()).toMatchObject({ toName: "消耗品費", lines: 2, partners: 1, older: 0 });
     expect(lineOf("l1")).toMatchObject({ account_code: "610" });
 
-    expect(await undoLastReassign()).toEqual({ lines: 2, partners: 1 });
+    expect(await undoLastReassign()).toEqual({ lines: 2, partners: 1, links: 0, restoredJournals: 0 });
     expect(lineOf("l1")).toEqual({ account_code: "620", account_name: "新聞図書費", tax_code: "P10", tax_amount: 300 });
     expect(descriptionOf("j2")).toBe("フードマート千代田店 - 新聞図書費");
     expect(partnerOf("pa")).toEqual({ default_account_code: "620", default_account_source: "auto" });
@@ -934,7 +934,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
       await reassignLines({ lineIds: ["l1"], toCode: "621", remember: { vendorNames: ["架空ベーカリー"] } });
       expect(t.scalar("SELECT notes FROM partners")).toBe(REVIEW_PARTNER_NOTE);
 
-      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 1 });
+      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 1, links: 0, restoredJournals: 0 });
       expect(partnerCount()).toBe(0);
       expect(lineOf("l1")).toMatchObject({ account_code: "699", account_name: "雑費" });
       // 取り消した後は、また店名だけのまとまりに戻る
@@ -946,7 +946,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
       seedBakery();
       await reassignLines({ lineIds: ["l1"], toCode: "699", remember: { vendorNames: ["架空ベーカリー"] } });
       expect(partnerCount()).toBe(1);
-      expect(await undoLastReassign()).toEqual({ lines: 0, partners: 1 });
+      expect(await undoLastReassign()).toEqual({ lines: 0, partners: 1, links: 0, restoredJournals: 0 });
       expect(partnerCount()).toBe(0);
     });
 
@@ -957,7 +957,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
       // その後に読んだ領収書が、この取引先を指している
       t.raw.prepare("UPDATE receipts SET partner_id = ? WHERE id = 'r-j1'").run(id);
 
-      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 1 });
+      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 1, links: 0, restoredJournals: 0 });
       expect(partnerOf(id)).toEqual({ default_account_code: null, default_account_source: null });
     });
 
@@ -997,7 +997,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
       const id = t.scalar<string>("SELECT id FROM partners");
       await setPartnerDefaultAccount(id, "607");
 
-      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0 });
+      expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0, links: 0, restoredJournals: 0 });
       expect(partnerOf(id)).toEqual({ default_account_code: "607", default_account_source: "user" });
     });
 
@@ -1060,7 +1060,7 @@ describe("undoLastReassign — 直前の付け替えを取り消す", () => {
       )
       .run();
 
-    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0 });
+    expect(await undoLastReassign()).toEqual({ lines: 1, partners: 0, links: 0, restoredJournals: 0 });
     // 編集した仕訳は、明細と食い違わないように摘要・領収書の科目も付け替えた後のまま
     expect(lineOf("l1-new")).toMatchObject({ account_code: "610" });
     expect(descriptionOf("j1")).toBe("フードマート千代田店 - 消耗品費");

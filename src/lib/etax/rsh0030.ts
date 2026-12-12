@@ -1,140 +1,106 @@
 /**
- * 消費税及び地方消費税申告書 (簡易課税・個人) RSH0030 - 令和7年分 (最新 v23.2.0)
+ * 消費税及び地方消費税の申告 (簡易課税・個人) RSH0030 (v23.2.0) の XTX を作る。
  *
  * スキーマ: specs/etax/e-tax19/19XMLスキーマ/shohi/RSH0030-232.xsd
  *
- * 構造は RSH0010 と類似。簡易課税は仕入税額を「みなし仕入率」で計算する。
- * 帳票 SHB015 を使う。
+ * 入れる帳票は SHA020 (簡易課税用の申告書 第一表・第二表・v9.0) だけ。
+ * (一般用の SHA010 は、この手続きには入れられない。以前は SHA010 を入れていて不適合だった)
+ *
+ * 出していないもの:
+ *   - 付表 4-3・付表 5-3 (SHB043 / SHB047)。みなし仕入率の計算は付表 5-3 に書くもの。e-Tax で読み込んだ後に、
+ *     付表が無いことを指摘されないかは利用者が確かめる
+ *   - 事業区分ごとの課税売上高 (参考事項・千円単位)。端数の扱いが手元の仕様書に無いので、売上割合だけを出す
+ *   - 貸倒回収に係る消費税額 (第一表 ③)・返還等対価・貸倒れ (⑤⑥)・基準期間の課税売上高 (⑯)・付記事項・還付口座
  */
 
 import type { EtaxContext, XtxDocument } from "./types";
-import {
-  PROCEDURE_CODES,
-  FORM_VERSIONS,
-  NAMESPACES,
-  buildSoftNM,
-  buildXtxFileName,
-  yearToWareki,
-} from "./codes";
-import { type XmlNode, el, elc, ref } from "./xml-builder";
+import { EMBEDDED_FORM_VERSIONS, FORM_VERSIONS, NAMESPACES, PROCEDURE_CODES, buildXtxFileName } from "./codes";
+import { type XmlNode, el, elc } from "./xml-builder";
 import { wrapInEnvelope } from "./envelope";
 import { buildItSection } from "./it-section";
+import { formAttrs, yen } from "./parts";
+import {
+  type ShohiCommonData,
+  type ShohiTags,
+  buildShohiHeader1,
+  buildShohiLocal,
+  buildShohiPage2,
+  buildShohiTax,
+} from "./shohi-common";
 
 /**
- * みなし仕入率の業種区分。
- *   1=卸売業(90%) / 2=小売業(80%) / 3=製造業(70%) /
- *   4=その他(60%) / 5=サービス業(50%) / 6=不動産業(40%)
+ * みなし仕入率の事業区分 (第 1 種〜第 6 種)
+ *   1: 卸売業 90% / 2: 小売業 80% / 3: 製造業等 70% / 4: その他 60% / 5: サービス業等 50% / 6: 不動産業 40%
  */
 export type MinashiJigyoKubun = 1 | 2 | 3 | 4 | 5 | 6;
 
 /**
- * 消費税申告書 (簡易課税) の入力データ。
+ * 消費税の申告書 (簡易課税用) に入れる金額。
  */
-export interface ConsumptionTaxSimplifiedData {
-  kazei_from: string; // ISO
-  kazei_to: string; // ISO
-
+export interface ConsumptionTaxSimplifiedData extends ShohiCommonData {
+  /** 事業区分 (1 種類の事業だけを営んでいる前提) → 参考事項の「売上割合」を 100% にする */
   jigyo_kubun: MinashiJigyoKubun;
-  kazei_hyojun: number;
-  shohizei: number;
-  kojo_zeigaku: number; // 控除対象仕入税額 (みなし)
-  sashihiki_zeigaku: number;
-  chukan_nofu?: number;
-  nofu_zeigaku: number;
-
-  chihou_kazei_hyojun: number;
-  jouto_wari_gaku: number;
-  chukan_jouto_wari?: number;
-  nofu_jouto_wari: number;
-  total_nofu: number;
+  /** この課税期間の課税売上高 (税抜) → 第一表 ⑮ (ABI00170) */
+  kazei_uriage?: number;
 }
 
-function formAttrs(
-  ctx: EtaxContext,
-  version: string,
-  id: string,
-  page: number
-): Record<string, string | number> {
-  return {
-    VR: version,
-    id: `${id}-${page}`,
-    page,
-    sakuseiDay: ctx.sakuseiDay,
-    sakuseiNM: buildSoftNM(ctx.softName, ctx.vendorName),
-    softNM: buildSoftNM(ctx.softName, ctx.vendorName),
-  };
-}
+const TAGS: ShohiTags = {
+  header1: "ABH",
+  tax: "ABI",
+  local: "ABJ",
+  header2: "ABM",
+  base2: "ABO00000",
+  taika: "ABP",
+  tax2: "ABR00000",
+  taxByRate: "ABS",
+  localBase: "ABV",
+};
 
-function isoToWarekiChildren(iso: string): XmlNode[] {
-  const [y, m, d] = iso.split("-").map((s) => parseInt(s, 10));
-  const wy = yearToWareki(y);
-  return [el("era", wy.era), el("yy", wy.yy), el("mm", m), el("dd", d)];
-}
+/** 参考事項「事業区分」の、区分ごとの入れ物と売上割合のタグ (ABL00030〜ABL00200) */
+const JIGYO_KUBUN_TAGS: Record<MinashiJigyoKubun, { group: string; ratio: string }> = {
+  1: { group: "ABL00030", ratio: "ABL00050" },
+  2: { group: "ABL00060", ratio: "ABL00080" },
+  3: { group: "ABL00090", ratio: "ABL00110" },
+  4: { group: "ABL00120", ratio: "ABL00140" },
+  5: { group: "ABL00150", ratio: "ABL00170" },
+  6: { group: "ABL00180", ratio: "ABL00200" },
+};
 
-function buildSHA010(
-  ctx: EtaxContext,
-  d: ConsumptionTaxSimplifiedData
-): XmlNode {
-  const header: XmlNode = elc("AAI00000", [
-    ref("AAI00010", "TEISYUTSU_DAY"),
-    ref("AAI00020", "ZEIMUSHO"),
-    ref("AAI00030", "NOZEISHA_ADR"),
-    ref("AAI00040", "NOZEISHA_TEL"),
-    ref("AAI00070", "NOZEISHA_NM"),
-    elc("AAI00120", [
-      elc("AAI00130", isoToWarekiChildren(d.kazei_from)),
-      elc("AAI00140", isoToWarekiChildren(d.kazei_to)),
-    ]),
-  ]);
+/** SHA020 (簡易課税用の申告書 第一表・第二表) */
+export function buildSHA020Part(ctx: EtaxContext, d: ConsumptionTaxSimplifiedData): XmlNode {
+  const kubunTags = JIGYO_KUBUN_TAGS[d.jigyo_kubun];
+  const page1: XmlNode[] = [
+    buildShohiHeader1(ctx, TAGS),
+    buildShohiTax(d, TAGS, { tail: [yen("ABI00170", d.kazei_uriage)] }),
+    buildShohiLocal(d, TAGS),
+    // 参考事項: 事業が 1 種類なので、その区分の売上割合が 100.0% (書式は ZZZ.Z)
+    elc("ABL00000", [elc("ABL00020", [elc(kubunTags.group, [el(kubunTags.ratio, "100.0")])])]),
+  ];
+
   return elc(
-    "SHA010",
-    [elc("SHA010-1", [header], { page: 1 })],
-    formAttrs(ctx, "10.0", "SHA010", 1)
+    "SHA020",
+    [elc("SHA020-1", page1, { page: 1 }), elc("SHA020-2", buildShohiPage2(ctx, d, TAGS), { page: 1 })],
+    formAttrs(ctx, EMBEDDED_FORM_VERSIONS.SHA020, "SHA020")
   );
 }
 
 /**
- * SHB015 (簡易課税・税額計算)
+ * 消費税の申告 (簡易課税用) の XTX を組み立てる。
  */
-function buildSHB015(
-  ctx: EtaxContext,
-  d: ConsumptionTaxSimplifiedData
-): XmlNode {
-  const header: XmlNode = elc("BAA00000", [
-    ref("BAA00010", "NOZEISHA_NM"),
-  ]);
-
-  const children: XmlNode[] = [header];
-  children.push(elc("BAB00000", [el("BAB00010", Math.round(d.kazei_hyojun))]));
-  children.push(elc("BAC00000", [el("BAC00010", Math.round(d.shohizei))]));
-  children.push(elc("BAE00000", [el("BAE00010", Math.round(d.kojo_zeigaku))]));
-  children.push(elc("BAG00000", [el("BAG00010", Math.round(d.sashihiki_zeigaku))]));
-  children.push(
-    elc("BAI00000", [el("BAI00010", Math.round(d.chihou_kazei_hyojun))])
-  );
-
-  return elc("SHB015", children, formAttrs(ctx, "5.0", "SHB015", 1));
-}
-
-export function buildConsumptionTaxSimplifiedXtx(
-  ctx: EtaxContext,
-  data: ConsumptionTaxSimplifiedData
-): XtxDocument {
+export function buildConsumptionTaxSimplifiedXtx(ctx: EtaxContext, data: ConsumptionTaxSimplifiedData): XtxDocument {
   const procedureCode = PROCEDURE_CODES.SHOHI_KOJIN_KANI;
   const version = FORM_VERSIONS[procedureCode];
-
-  const sha010 = buildSHA010(ctx, data);
-  const shb015 = buildSHB015(ctx, data);
-
-  const itSection = buildItSection(ctx);
 
   const xml = wrapInEnvelope({
     procedureCode,
     version,
     namespace: NAMESPACES.shohi,
     ctx,
-    itSection,
-    formParts: [sha010, shb015],
+    itSection: buildItSection(ctx, {
+      procedureCode,
+      kazeiKikan: { from: data.kazei_from, to: data.kazei_to },
+    }),
+    formParts: [buildSHA020Part(ctx, data)],
   });
 
   return {

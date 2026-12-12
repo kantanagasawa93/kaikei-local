@@ -33,8 +33,9 @@ import {
   type AccountCategoryMap,
 } from "@/lib/accounts";
 import { extractTaxFromIncluded, getTaxClass, suggestTaxCodeForAccount } from "@/lib/tax-classes";
+import { prepareJournalDelete, restoreDeletedJournals, type BulkDeleteSnapshot } from "@/lib/auto-journal";
 import { findOrCreatePartner } from "@/lib/partner-cleanup";
-import { UNDO_STACK_DEPTH, dropUndo, peekUndo, pushUndo } from "@/lib/undo-stack";
+import { UNDO_STACK_DEPTH, dropUndo, listUndo, peekUndo, pushUndo } from "@/lib/undo-stack";
 
 /** 事業用でない支払い (家事費) を入れる科目 = 事業主貸 */
 export const NON_BUSINESS_ACCOUNT_CODE = "190";
@@ -509,6 +510,27 @@ interface ReassignSnapshot {
     /** この操作で新しく登録した取引先 (取り消す時は、使われていなければ登録ごと取り消す) */
     created?: boolean;
   }[];
+  /** この操作で、明細取込の行を仕訳に結び付けた (取り消す時は、結び付けも外す) */
+  links?: StatementLink[];
+}
+
+/** 明細取込の行 (bank_transactions) と、その行を結び付ける仕訳 */
+export interface StatementLink {
+  txId: string;
+  journalId: string;
+  /**
+   * この結び付けと一緒に削除した、明細から作った仕訳 (二重計上を 1 つにまとめた時)。
+   * 取り消す時は、結び付けを外したうえで、この仕訳を戻して明細を結び直す。
+   */
+  replaced?: BulkDeleteSnapshot;
+}
+
+/** 結び付けの指定 (reassignLines の入力) */
+export interface StatementLinkInput {
+  txId: string;
+  journalId: string;
+  /** 一緒に削除する、明細から作った仕訳 (二重計上を 1 つにまとめる時)。明細はいまこの仕訳に結び付いていること */
+  replaceJournalId?: string;
 }
 
 export interface ReassignResult {
@@ -520,6 +542,10 @@ export interface ReassignResult {
   journals: number;
   /** 既定科目を保存した取引先の数 */
   partners: number;
+  /** 仕訳に結び付けた明細取込の行の数 */
+  links: number;
+  /** 結び付けと一緒に削除した、明細から作った仕訳の数 */
+  replaced: number;
   toCode: string;
   toName: string;
 }
@@ -548,6 +574,13 @@ export interface ReassignInput {
    * vendorNames は取引先として未登録の店名 (kind = "vendor" のまとまり)。取引先として登録してから保存する。
    */
   remember?: { partnerIds?: string[]; vendorNames?: string[] };
+  /**
+   * 明細取込の行を、この付け替えと一緒に仕訳へ結び付ける (statement-receipt-match.ts)。
+   * 付け替える明細が無くても (支払元が既にその口座の科目でも) 結び付けだけは行い、
+   * 「取り消す」で、付け替えと結び付けの両方を戻す。
+   * replaceJournalId を付けると、明細から作った仕訳の削除もこの操作に含める (取り消すと、その仕訳も戻る)。
+   */
+  link?: StatementLinkInput;
 }
 
 let reassigning = false;
@@ -691,6 +724,22 @@ async function reassignLocked(input: ReassignInput): Promise<ReassignResult> {
     const tax = taxAfterReassign(l, target.code, target.categories);
     if (tax) taxPatchById.set(l.id, tax);
   }
+  const links: StatementLink[] = [];
+  /** 明細から作った仕訳の削除 (控えを取り消しの履歴に保存してから実行する) */
+  let commitReplace: (() => Promise<number>) | null = null;
+  if (input.link) {
+    const link: StatementLink = { txId: input.link.txId, journalId: input.link.journalId };
+    if (input.link.replaceJournalId) {
+      if (input.link.replaceJournalId === input.link.journalId) {
+        throw new Error("削除する仕訳と、結び付ける仕訳が同じです");
+      }
+      const prepared = await prepareJournalDelete([input.link.replaceJournalId]);
+      if (!prepared) throw new Error("明細から作った仕訳が見つかりません（削除された可能性があります）");
+      link.replaced = prepared.snapshot;
+      commitReplace = prepared.commit;
+    }
+    links.push(link);
+  }
 
   const snapshot: ReassignSnapshot = {
     ts: new Date().toISOString(),
@@ -707,16 +756,19 @@ async function reassignLocked(input: ReassignInput): Promise<ReassignResult> {
     journals: journalPatches,
     receipts: receiptPatches,
     partners: partnerPatches,
+    ...(links.length > 0 ? { links } : {}),
   };
   const result: ReassignResult = {
     lines: toChange.length,
     taxChanged: taxPatchById.size,
     journals: journalIds.length,
     partners: partnerPatches.length,
+    links: links.length,
+    replaced: commitReplace ? 1 : 0,
     toCode: target.code,
     toName: target.name,
   };
-  if (toChange.length === 0 && partnerPatches.length === 0) return result;
+  if (toChange.length === 0 && partnerPatches.length === 0 && links.length === 0) return result;
 
   // 変更前の値を先に保存する (途中で落ちても「取り消す」で戻せる)。
   // 履歴に積むので、これより前の操作も引き続き取り消せる
@@ -757,6 +809,18 @@ async function reassignLocked(input: ReassignInput): Promise<ReassignResult> {
         .in("id", partnerPatches.slice(i, i + CHUNK).map((p) => p.id));
       if (error) throw error;
     }
+    // 明細から作った仕訳の削除と、明細取込の行の結び付けは最後 (ここで失敗したら、控えから仕訳を戻す)
+    if (commitReplace) {
+      const deleted = await commitReplace();
+      if (deleted === 0) throw new Error("明細から作った仕訳を削除できませんでした");
+    }
+    for (const link of links) {
+      const { error } = await db
+        .from("bank_transactions")
+        .update({ status: "matched", journal_id: link.journalId })
+        .eq("id", link.txId);
+      if (error) throw error;
+    }
   } catch (e) {
     // 途中まで書き換えた分を戻す。戻せたら、この操作を履歴から外す (取り消しの対象が無いので)。
     // 戻せなかった時は履歴に残す = あとで「取り消す」からもう一度戻せる
@@ -776,6 +840,10 @@ export interface UndoInfo {
   toName: string;
   lines: number;
   partners: number;
+  /** 仕訳に結び付けた明細取込の行の数 */
+  links: number;
+  /** 結び付けと一緒に削除した、明細から作った仕訳の数 (取り消すと戻る) */
+  replaced: number;
   /** この操作を取り消した後に、さらに取り消せる回数 */
   older: number;
 }
@@ -788,7 +856,13 @@ async function latestSnapshot(): Promise<{ snapshot: ReassignSnapshot; undoId: s
     const s = top.entry;
     if (Array.isArray(s.lines) && typeof s.toCode === "string") {
       return {
-        snapshot: { ...s, journals: s.journals ?? [], receipts: s.receipts ?? [], partners: s.partners ?? [] },
+        snapshot: {
+          ...s,
+          journals: s.journals ?? [],
+          receipts: s.receipts ?? [],
+          partners: s.partners ?? [],
+          links: s.links ?? [],
+        },
         undoId: top.undoId,
         older: top.older,
       };
@@ -803,7 +877,55 @@ export async function getLastReassign(): Promise<UndoInfo | null> {
   const top = await latestSnapshot();
   if (!top) return null;
   const s = top.snapshot;
-  return { ts: s.ts, toName: s.toName, lines: s.lines.length, partners: s.partners.length, older: top.older };
+  return {
+    ts: s.ts,
+    toName: s.toName,
+    lines: s.lines.length,
+    partners: s.partners.length,
+    links: s.links?.length ?? 0,
+    replaced: (s.links ?? []).filter((l) => !!l.replaced).length,
+    older: top.older,
+  };
+}
+
+/** 取り消しの帯に出す、直前の操作の説明 (見直しのどのタブでも同じ文にする)。 */
+export function describeUndo(
+  u: Pick<UndoInfo, "toName" | "lines" | "partners" | "links"> & Partial<Pick<UndoInfo, "replaced">>,
+): string {
+  if (u.links > 0) {
+    const what = u.replaced
+      ? `二重になっていた支払い ${u.links} 件を、1 つにまとめました (明細から作った仕訳を削除)`
+      : `明細 ${u.links} 件を、領収書の仕訳に結び付けました`;
+    return `直前の操作: ${what}` + (u.lines > 0 ? ` (支払元を「${u.toName}」へ)` : "");
+  }
+  if (u.lines > 0) {
+    return (
+      `直前の付け替え: 「${u.toName}」へ ${u.lines} 行` +
+      (u.partners > 0 ? `・取引先の既定科目 ${u.partners} 件` : "")
+    );
+  }
+  return `直前の操作: 取引先 ${u.partners} 件を、今後も「${u.toName}」にすると決めました`;
+}
+
+/** 取り消した結果の説明。戻したものが無ければ null。 */
+export function describeUndone(r: UndoResult): string | null {
+  if (r.restoredJournals > 0) {
+    return `1 つにまとめる前に戻しました (明細から作った仕訳 ${r.restoredJournals} 件を戻しました)`;
+  }
+  if (r.links > 0) return `明細の結び付けを取り消しました (${r.links} 件)`;
+  if (r.lines > 0) return `直前の付け替えを取り消しました (${r.lines} 行)`;
+  if (r.partners > 0) return `直前の操作を取り消しました (取引先の既定科目 ${r.partners} 件)`;
+  return null;
+}
+
+/** 取り消しで元に戻した数 */
+export interface UndoResult {
+  lines: number;
+  partners: number;
+  /** 結び付けを外した明細取込の行の数 */
+  links: number;
+  /** 戻した仕訳の数 (1 つにまとめた時に削除した、明細から作った仕訳) */
+  restoredJournals: number;
 }
 
 /** 取引先を参照している表 (取引先を消してよいかの確認に使う) */
@@ -834,15 +956,20 @@ async function isUntouchedReviewPartner(partnerId: string): Promise<boolean> {
  * 元の科目に戻って食い違うため)。
  * この操作で登録した取引先は、登録した時のまま (備考がそのまま・どこからも参照されていない) なら、
  * 登録ごと取り消す。
+ * この操作で結び付けた明細取込の行は、いまもその仕訳に結び付いているものだけ「未処理」に戻す。
+ * 結び付けと一緒に削除した仕訳 (二重計上を 1 つにまとめた時の、明細から作った仕訳) は、控えから戻して
+ * 明細を結び直す。明細がその後に別の仕訳へ結び付いている時は、二重になるので戻さない。
  * どの段も、ほかの段が失敗しても試す (明細は戻せなかったが摘要は戻った、の方が、全部そのままより良い)。
  * 失敗があれば最後に投げる。
  */
 async function restoreSnapshot(
   s: ReassignSnapshot,
   opts: { /** 付け替えの途中で失敗した時の巻き戻し */ rollback?: boolean } = {},
-): Promise<{ lines: number; partners: number }> {
+): Promise<UndoResult> {
   let restoredLines = 0;
   let restoredPartners = 0;
+  let restoredLinks = 0;
+  let restoredJournals = 0;
   let firstError: unknown = null;
   /** 付け替えた明細が、その後に利用者の手で変わっている仕訳 */
   const editedJournals = new Set<string>();
@@ -968,15 +1095,47 @@ async function restoreSnapshot(
     }
   });
 
+  await stage(async () => {
+    for (const link of s.links ?? []) {
+      const { data, error } = await db
+        .from("bank_transactions")
+        .select("id, journal_id")
+        .eq("id", link.txId)
+        .single();
+      if (error) throw error;
+      const tx = data as { journal_id?: string | null } | null;
+      // 明細が消えている時は触らない (結び直す相手が無いので、削除した仕訳も戻さない)
+      if (!tx) continue;
+      const current = tx.journal_id ?? null;
+      if (current === link.journalId) {
+        const { error: updateError } = await db
+          .from("bank_transactions")
+          .update({ status: "unmatched", journal_id: null })
+          .eq("id", link.txId);
+        if (updateError) throw updateError;
+        restoredLinks++;
+      } else if (current !== null) {
+        // その後に別の仕訳へ付け替えられている: 結び付けには触らない。
+        // 削除した仕訳を戻すと、その仕訳と二重になるので、戻さない
+        continue;
+      }
+      // 1 つにまとめた時に削除した、明細から作った仕訳を戻す (明細は、戻した仕訳に結び直される)
+      if (link.replaced) {
+        const r = await restoreDeletedJournals(link.replaced);
+        restoredJournals += r.restored;
+      }
+    }
+  });
+
   if (firstError) throw firstError;
-  return { lines: restoredLines, partners: restoredPartners };
+  return { lines: restoredLines, partners: restoredPartners, links: restoredLinks, restoredJournals };
 }
 
 /**
  * 直前の付け替えを取り消す。取り消すものが無ければ null。
  * 取り消した操作は履歴から外れ、その前の操作が「直前」になる (続けて取り消せる)。
  */
-export async function undoLastReassign(): Promise<{ lines: number; partners: number } | null> {
+export async function undoLastReassign(): Promise<UndoResult | null> {
   if (reassigning) throw new Error("付け替えを実行中です。完了までお待ちください");
   // 最初の await より前に印を立てる (履歴を読んでいる間に、別の付け替えが始まらないように)
   reassigning = true;
@@ -985,6 +1144,43 @@ export async function undoLastReassign(): Promise<{ lines: number; partners: num
     if (!top) return null;
     const restored = await restoreSnapshot(top.snapshot);
     await dropUndo(UNDO_KEY, top.undoId);
+    return restored;
+  } finally {
+    reassigning = false;
+  }
+}
+
+/**
+ * 明細取込の行の結び付けを、名指しで取り消す (明細取込の「外す」)。
+ *
+ * その結び付けをした操作が履歴に残っていれば、付け替えた支払元も一緒に戻して、履歴から外す。
+ * 履歴に無い時 (古くて流れた・履歴を使い切った) は null を返す = 呼び出し側が結び付けだけを外す。
+ * 新しい方から順ではなく途中の 1 回分を戻すことになるが、戻すのは「いまもその操作が書いた値のままの行」
+ * だけなので、後の操作で書き換わった行には触らない。
+ */
+export async function undoStatementLink(link: StatementLink): Promise<UndoResult | null> {
+  if (reassigning) throw new Error("付け替えを実行中です。完了までお待ちください");
+  reassigning = true;
+  try {
+    const entries = await listUndo<ReassignSnapshot>(UNDO_KEY);
+    const hit = entries.find(
+      (e) =>
+        e.undoId !== null &&
+        Array.isArray(e.entry.lines) &&
+        typeof e.entry.toCode === "string" &&
+        Array.isArray(e.entry.links) &&
+        e.entry.links.some((l) => l.txId === link.txId && l.journalId === link.journalId),
+    );
+    if (!hit) return null;
+    const s = hit.entry;
+    const restored = await restoreSnapshot({
+      ...s,
+      journals: s.journals ?? [],
+      receipts: s.receipts ?? [],
+      partners: s.partners ?? [],
+      links: s.links ?? [],
+    });
+    await dropUndo(UNDO_KEY, hit.undoId);
     return restored;
   } finally {
     reassigning = false;

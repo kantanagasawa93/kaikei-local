@@ -5,6 +5,7 @@ import {
   ACCOUNT_READINGS,
   DEFAULT_ACCOUNTS,
   classifyAccountCode,
+  incomeExpenseDelta,
   resolveAccountByName,
   UNCLASSIFIED_ACCOUNT_CODE,
 } from "@/lib/accounts";
@@ -160,5 +161,42 @@ describe("resolveAccountByName — 他ソフトの科目名を既定の科目に
       expect(r, alias).not.toBeNull();
       expect(DEFAULT_ACCOUNTS.some((a) => a.code === r!.code)).toBe(true);
     }
+  });
+});
+
+describe("incomeExpenseDelta — 明細 1 行が売上・経費にいくら効くか", () => {
+  const line = (account_code: string | null, debit: number, credit: number) => ({
+    account_code,
+    debit_amount: debit,
+    credit_amount: credit,
+  });
+
+  it("収益は 貸方 − 借方、経費・売上原価は 借方 − 貸方", () => {
+    expect(incomeExpenseDelta(line("400", 0, 110_000))).toEqual({ income: 110_000, expense: 0 });
+    expect(incomeExpenseDelta(line("400", 11_000, 0))).toEqual({ income: -11_000, expense: 0 });
+    expect(incomeExpenseDelta(line("610", 2_200, 0))).toEqual({ income: 0, expense: 2_200 });
+    expect(incomeExpenseDelta(line("501", 0, 3_300))).toEqual({ income: 0, expense: -3_300 });
+  });
+
+  it("資産・負債・資本と、科目表に無いコードは 0", () => {
+    expect(incomeExpenseDelta(line("110", 5_000, 0))).toEqual({ income: 0, expense: 0 });
+    expect(incomeExpenseDelta(line("999", 5_000, 0))).toEqual({ income: 0, expense: 0 });
+    // 先頭が 4・6 でも、科目表に無ければ入れない
+    expect(incomeExpenseDelta(line("499", 0, 5_000))).toEqual({ income: 0, expense: 0 });
+    expect(incomeExpenseDelta(line("650", 5_000, 0))).toEqual({ income: 0, expense: 0 });
+    expect(incomeExpenseDelta(line(null, 5_000, 0))).toEqual({ income: 0, expense: 0 });
+  });
+
+  it("DB で追加された科目は、渡した対応表で分ける", () => {
+    const map = new Map([
+      ["A900", "expense"],
+      ["A901", "revenue"],
+    ] as const);
+    expect(incomeExpenseDelta(line("A900", 1_000, 0), map)).toEqual({ income: 0, expense: 1_000 });
+    expect(incomeExpenseDelta(line("A901", 0, 1_000), map)).toEqual({ income: 1_000, expense: 0 });
+  });
+
+  it("金額が null でも落ちない", () => {
+    expect(incomeExpenseDelta({ account_code: "400", debit_amount: null, credit_amount: null })).toEqual({ income: 0, expense: 0 });
   });
 });

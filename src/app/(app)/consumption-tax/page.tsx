@@ -1,13 +1,22 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { supabase } from "@/lib/supabase";
+/**
+ * 消費税の試算。
+ *
+ * 金額は、その年の仕訳を税区分ごとに集計して出す (src/lib/consumption-tax.ts)。
+ * 以前は、確定申告データがある年は「売上の合計・経費の合計」をそのまま課税売上・課税仕入として
+ * 計算していて、税率も 10% だけ・2 割特例は本則課税と同じ計算だった。
+ *
+ * 課税方式は年ごとに覚える (選ぶとすぐ保存)。金額を手で変えた時は「試算」として扱い、保存しない。
+ */
+
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import {
   Select,
   SelectContent,
@@ -16,386 +25,499 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
-  calculateSimplifiedConsumptionTax,
-  calculateStandardConsumptionTax,
-} from "@/lib/tax-calculator";
-import { Calculator, Info } from "lucide-react";
-import type { TaxReturn, JournalLine } from "@/types";
-import { TAX_CLASSES } from "@/lib/tax-classes";
+  SIMPLIFIED_BUSINESS_TYPES,
+  aggregateConsumption,
+  aggregateNotes,
+  businessTypeOf,
+  computeConsumptionTax,
+  inputFromAggregate,
+  loadConsumptionChoice,
+  methodOfChoice,
+  saveConsumptionChoice,
+  specialRuleFor,
+  type ConsumptionAggregate,
+  type ConsumptionChoice,
+  type ConsumptionChoiceType,
+  type ConsumptionMethod,
+  type ConsumptionNote,
+  type ConsumptionTaxResult,
+  type RateAmounts,
+} from "@/lib/consumption-tax";
+import { todayLocal } from "@/lib/date-utils";
+import { toast } from "@/lib/toast";
 
-type TaxBreakdown = Record<string, { sales: number; salesTax: number; purchase: number; purchaseTax: number }>;
+interface Loaded {
+  year: number;
+  agg: ConsumptionAggregate;
+  choice: ConsumptionChoice;
+}
 
-type TaxType = "exempt" | "simplified" | "standard" | "invoice";
+/** 手で入れた金額 (税込)。試算用で、保存しない */
+interface ManualAmounts {
+  sales: RateAmounts;
+  purchases: RateAmounts;
+}
+
+const nativeSelect =
+  "h-8 max-w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring dark:bg-input/30";
+
+const yen = (n: number) => `${n < 0 ? "−" : ""}${Math.abs(n).toLocaleString("ja-JP")} 円`;
+
+/** 1〜3 月は前の年分 (申告の時期)、4 月からはその年分を最初に出す */
+function yearChoices(): { initial: number; years: number[] } {
+  const today = todayLocal();
+  const thisYear = Number(today.slice(0, 4));
+  const month = Number(today.slice(5, 7));
+  return {
+    initial: month <= 3 ? thisYear - 1 : thisYear,
+    years: Array.from({ length: 6 }, (_, i) => thisYear - i),
+  };
+}
+
+function totalLabel(r: ConsumptionTaxResult): string {
+  return r.total < 0 ? "還付される消費税" : "納める消費税";
+}
 
 export default function ConsumptionTaxPage() {
-  const currentYear = new Date().getFullYear();
-  const [year, setYear] = useState(currentYear - 1);
-  const [taxReturn, setTaxReturn] = useState<TaxReturn | null>(null);
-  const [taxType, setTaxType] = useState<TaxType>("exempt");
-  const [businessType, setBusinessType] = useState("service");
-  const [taxableRevenue, setTaxableRevenue] = useState(0);
-  const [taxablePurchases, setTaxablePurchases] = useState(0);
-  const [consumptionTax, setConsumptionTax] = useState(0);
+  const [{ initial, years }] = useState(yearChoices);
+  const [year, setYear] = useState(initial);
+  const [loaded, setLoaded] = useState<Loaded | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [manual, setManual] = useState<ManualAmounts | null>(null);
   const [saving, setSaving] = useState(false);
-  const [taxBreakdown, setTaxBreakdown] = useState<TaxBreakdown>({});
 
   useEffect(() => {
-    loadData();
+    let cancelled = false;
+    (async () => {
+      try {
+        const [agg, choice] = await Promise.all([aggregateConsumption(year), loadConsumptionChoice(year)]);
+        if (cancelled) return;
+        setLoaded({ year, agg, choice });
+        setManual(null);
+        setLoadError(null);
+      } catch (e) {
+        if (cancelled) return;
+        setLoadError(e instanceof Error ? e.message : String(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [year]);
 
-  async function loadData() {
-    // 確定申告データ取得
-    const { data: tr } = await supabase
-      .from("tax_returns")
-      .select("*")
-      .eq("year", year)
-      .single();
+  // 年を切り替えた直後は、前の年の数字を出さない
+  const data = loaded && loaded.year === year ? loaded : null;
+  const special = specialRuleFor(year);
 
-    if (tr) {
-      setTaxReturn(tr);
-      setTaxType(tr.consumption_tax_type as TaxType);
-      setTaxableRevenue(tr.revenue_total);
-      setTaxablePurchases(tr.expense_total);
-    } else {
-      // 仕訳から直接集計
-      await loadFromJournals();
-    }
-  }
+  const results = useMemo(() => {
+    if (!data) return null;
+    const base = inputFromAggregate(data.agg, data.choice.businessType);
+    const input = manual ? { ...base, taxableSales: manual.sales, taxablePurchases: manual.purchases } : base;
+    return {
+      standard: computeConsumptionTax("standard", input),
+      simplified: computeConsumptionTax("simplified", input),
+      special: computeConsumptionTax("special", input),
+    } satisfies Record<ConsumptionMethod, ConsumptionTaxResult>;
+  }, [data, manual]);
 
-  async function loadFromJournals() {
-    const startDate = `${year}-01-01`;
-    const endDate = `${year}-12-31`;
-
-    const { data: journals } = await supabase
-      .from("journals")
-      .select("id")
-      .gte("date", startDate)
-      .lte("date", endDate);
-
-    const journalIds: string[] = journals?.map((j: { id: string }) => j.id) || [];
-    if (journalIds.length === 0) {
-      setTaxableRevenue(0);
-      setTaxablePurchases(0);
-      setTaxBreakdown({});
-      return;
-    }
-
-    const { data: lines } = await supabase
-      .from("journal_lines")
-      .select("*")
-      .in("journal_id", journalIds);
-
-    if (!lines) return;
-
-    // 税区分ベースで集計
-    type Bucket = { sales: number; salesTax: number; purchase: number; purchaseTax: number };
-    const breakdown: Record<string, Bucket> = {};
-    let taxableSalesTotal = 0;
-    let taxablePurchaseTotal = 0;
-
-    for (const line of lines as JournalLine[]) {
-      const code = line.tax_code || "OUT";
-      const tc = TAX_CLASSES.find((t) => t.code === code);
-      if (!tc) continue;
-
-      if (!breakdown[code]) {
-        breakdown[code] = { sales: 0, salesTax: 0, purchase: 0, purchaseTax: 0 };
-      }
-
-      // 売上側（貸方に計上されるもの）
-      if (tc.kind === "taxable_sales" || tc.kind === "export") {
-        const net = line.credit_amount - line.debit_amount;
-        breakdown[code].sales += net;
-        breakdown[code].salesTax += line.tax_amount || 0;
-        taxableSalesTotal += net;
-      }
-      // 仕入・経費側（借方に計上されるもの）
-      if (tc.kind === "taxable_purchase") {
-        const net = line.debit_amount - line.credit_amount;
-        breakdown[code].purchase += net;
-        breakdown[code].purchaseTax += line.tax_amount || 0;
-        taxablePurchaseTotal += net;
-      }
-    }
-
-    setTaxBreakdown(breakdown);
-    setTaxableRevenue(taxableSalesTotal);
-    setTaxablePurchases(taxablePurchaseTotal);
-  }
-
-  function calculate() {
-    if (taxType === "exempt") {
-      setConsumptionTax(0);
-      return;
-    }
-
-    if (taxType === "simplified") {
-      setConsumptionTax(calculateSimplifiedConsumptionTax(taxableRevenue, businessType));
-    } else {
-      setConsumptionTax(calculateStandardConsumptionTax(taxableRevenue, taxablePurchases));
-    }
-  }
-
-  async function handleSave() {
-    if (!taxReturn) return;
+  async function choose(type: ConsumptionChoiceType, businessType?: string) {
+    if (!data || saving) return;
+    const previous = data;
+    const next = { type, businessType: businessTypeOf(businessType ?? data.choice.businessType).value };
     setSaving(true);
-
-    await supabase
-      .from("tax_returns")
-      .update({
-        consumption_tax_type: taxType,
-        consumption_tax_amount: consumptionTax,
-      })
-      .eq("id", taxReturn.id);
-
-    setSaving(false);
+    setLoaded({ ...data, choice: { ...next, source: "saved" } });
+    try {
+      await saveConsumptionChoice(year, next);
+    } catch (e) {
+      setLoaded(previous);
+      toast.error(`課税方式を保存できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
   }
 
-  const formatCurrency = (amount: number) =>
-    new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY" }).format(amount);
+  const method = data ? methodOfChoice(data.choice.type) : null;
+  const result = results && method ? results[method] : null;
 
-  const taxTypeLabels: Record<TaxType, { name: string; description: string }> = {
-    exempt: { name: "免税事業者", description: "課税売上高が1,000万円以下の場合、消費税の納税義務なし" },
-    simplified: { name: "簡易課税", description: "課税売上高5,000万円以下で選択可能。みなし仕入率で計算" },
-    standard: { name: "本則課税", description: "実際の課税仕入額をもとに計算" },
-    invoice: { name: "インボイス登録事業者", description: "適格請求書発行事業者。2割特例の適用可能" },
-  };
-
-  const businessTypes = [
-    { value: "wholesale", label: "第一種（卸売業）- みなし仕入率90%" },
-    { value: "retail", label: "第二種（小売業）- みなし仕入率80%" },
-    { value: "manufacturing", label: "第三種（製造業等）- みなし仕入率70%" },
-    { value: "other", label: "第四種（その他）- みなし仕入率60%" },
-    { value: "service", label: "第五種（サービス業等）- みなし仕入率50%" },
-    { value: "real_estate", label: "第六種（不動産業）- みなし仕入率40%" },
+  const options: { value: ConsumptionChoiceType; title: string; detail: string; disabled?: boolean }[] = [
+    {
+      value: "exempt",
+      title: "免税事業者",
+      detail: "消費税の申告・納付はありません。インボイス発行事業者の登録をしている人は、売上が少なくても免税事業者ではありません。",
+    },
+    {
+      value: "special",
+      title: special ? special.name : "2割特例・3割特例",
+      detail: special
+        ? `インボイス登録を機に、免税事業者から課税事業者になった人。売上にかかる消費税の ${special.payPercent / 10} 割を納めます。` +
+          (special.payPercent === 20 ? "事前の届出は要りません (申告書で選びます)。" : "") +
+          "2 年前の課税売上高が 1,000 万円を超える年分などは使えません。"
+        : `${year} 年分は使えません (2割特例は 2026 年分まで・3割特例は 2027〜2028 年分)。`,
+      disabled: !special,
+    },
+    {
+      value: "simplified",
+      title: "簡易課税",
+      detail: "「簡易課税制度選択届出書」を出している人。売上にかかる消費税に、業種ごとの割合 (みなし仕入率) を掛けて計算します。",
+    },
+    {
+      value: "standard",
+      title: "本則課税",
+      detail: "売上にかかる消費税から、仕入・経費にかかった消費税を引いて計算します。",
+    },
   ];
+
+  // 集計についての注意は集計の表の下に、計算についての注意は計算結果の下に出す
+  const aggNotes: ConsumptionNote[] = data && data.choice.type !== "exempt" ? aggregateNotes(data.agg, method) : [];
+  const notCovered = [
+    "中間納付した税額",
+    "貸倒れ",
+    ...(method === "standard" ? ["インボイスの無い仕入 (免税事業者などからの仕入) の控除の制限"] : []),
+    ...(method === "simplified" ? ["事業が 2 種類以上ある時の、事業ごとの計算"] : []),
+  ];
+
+  const bookAmounts: ManualAmounts | null = data
+    ? { sales: data.agg.taxableSales, purchases: data.agg.taxablePurchases }
+    : null;
+  const shown = manual ?? bookAmounts;
+
+  function setAmount(group: keyof ManualAmounts, rate: keyof RateAmounts, value: string) {
+    if (!shown) return;
+    const n = Math.max(0, Math.floor(Number(value) || 0));
+    setManual({ ...shown, [group]: { ...shown[group], [rate]: n } });
+  }
+
+  const amountFields: { group: keyof ManualAmounts; rate: keyof RateAmounts; label: string }[] = [
+    { group: "sales", rate: "standard", label: "課税売上 10% (税込)" },
+    { group: "sales", rate: "reduced", label: "課税売上 軽減 8% (税込)" },
+    { group: "purchases", rate: "standard", label: "課税仕入 10% (税込)" },
+    { group: "purchases", rate: "reduced", label: "課税仕入 軽減 8% (税込)" },
+  ];
+
+  const compared: ConsumptionMethod[] = special ? ["special", "simplified", "standard"] : ["simplified", "standard"];
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3">
         <h1 className="text-2xl font-bold">消費税</h1>
         <Select value={year.toString()} onValueChange={(v) => v && setYear(parseInt(v))}>
-          <SelectTrigger className="w-32">
+          <SelectTrigger className="w-32" aria-label="年分">
             <SelectValue>{year}年分</SelectValue>
           </SelectTrigger>
           <SelectContent>
-            {Array.from({ length: 5 }, (_, i) => currentYear - 1 - i).map((y) => (
-              <SelectItem key={y} value={y.toString()}>{y}年分</SelectItem>
+            {years.map((y) => (
+              <SelectItem key={y} value={y.toString()}>
+                {y}年分
+              </SelectItem>
             ))}
           </SelectContent>
         </Select>
       </div>
 
-      {/* 課税方式の選択 */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-lg">課税方式</CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <Select value={taxType} onValueChange={(v) => v && setTaxType(v as TaxType)}>
-            <SelectTrigger>
-              <SelectValue placeholder="課税方式を選択">
-                {taxTypeLabels[taxType].name}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectContent>
-              {Object.entries(taxTypeLabels).map(([key, { name }]) => (
-                <SelectItem key={key} value={key}>{name}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-
-          <div className="bg-muted p-3 rounded-lg">
-            <div className="flex items-start gap-2">
-              <Info className="h-4 w-4 text-muted-foreground mt-0.5" />
-              <p className="text-sm text-muted-foreground">
-                {taxTypeLabels[taxType].description}
-              </p>
-            </div>
-          </div>
-
-          {taxType === "exempt" && (
-            <div className="bg-green-50 border border-green-200 rounded-lg p-4 text-center">
-              <p className="text-green-800 font-medium">消費税の納税義務はありません</p>
-              <p className="text-sm text-green-600 mt-1">
-                課税売上高が1,000万円以下のため免税事業者に該当します
-              </p>
-            </div>
-          )}
-        </CardContent>
-      </Card>
-
-      {/* 税区分別の集計 */}
-      {Object.keys(taxBreakdown).length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-lg">税区分別の集計（仕訳から自動算出）</CardTitle>
-          </CardHeader>
-          <CardContent className="p-0">
-            <table className="w-full text-sm">
-              <thead className="bg-muted/50">
-                <tr>
-                  <th className="text-left p-3">税区分</th>
-                  <th className="text-right p-3">売上（税込）</th>
-                  <th className="text-right p-3">うち消費税</th>
-                  <th className="text-right p-3">仕入/経費（税込）</th>
-                  <th className="text-right p-3">うち消費税</th>
-                </tr>
-              </thead>
-              <tbody>
-                {Object.entries(taxBreakdown)
-                  .sort((a, b) => {
-                    const ta = TAX_CLASSES.find((t) => t.code === a[0])?.sort_order ?? 999;
-                    const tb = TAX_CLASSES.find((t) => t.code === b[0])?.sort_order ?? 999;
-                    return ta - tb;
-                  })
-                  .map(([code, b]) => {
-                    const tc = TAX_CLASSES.find((t) => t.code === code);
-                    return (
-                      <tr key={code} className="border-t">
-                        <td className="p-3">
-                          <Badge variant="outline" className="text-xs">
-                            {tc?.name || code}
-                          </Badge>
-                        </td>
-                        <td className="text-right p-3">
-                          {b.sales > 0 ? b.sales.toLocaleString() : "-"}
-                        </td>
-                        <td className="text-right p-3 text-muted-foreground">
-                          {b.salesTax > 0 ? b.salesTax.toLocaleString() : "-"}
-                        </td>
-                        <td className="text-right p-3">
-                          {b.purchase > 0 ? b.purchase.toLocaleString() : "-"}
-                        </td>
-                        <td className="text-right p-3 text-muted-foreground">
-                          {b.purchaseTax > 0 ? b.purchaseTax.toLocaleString() : "-"}
-                        </td>
-                      </tr>
-                    );
-                  })}
-              </tbody>
-            </table>
-          </CardContent>
-        </Card>
+      {loadError && (
+        <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-800">
+          集計できませんでした: {loadError}
+        </p>
       )}
 
-      {taxType !== "exempt" && (
+      {!data && !loadError && <p className="text-sm text-muted-foreground">集計中…</p>}
+
+      {data && (
         <>
-          {/* 計算入力 */}
+          {/* 課税方式 */}
           <Card>
             <CardHeader>
-              <CardTitle className="text-lg">消費税計算</CardTitle>
+              <CardTitle className="text-lg">課税方式</CardTitle>
             </CardHeader>
-            <CardContent className="space-y-4">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="space-y-1">
-                  <Label>課税売上高（税込）</Label>
-                  <Input
-                    type="number"
-                    value={taxableRevenue || ""}
-                    onChange={(e) => setTaxableRevenue(parseInt(e.target.value) || 0)}
-                    placeholder="0"
-                  />
-                </div>
-
-                {(taxType === "standard" || taxType === "invoice") && (
-                  <div className="space-y-1">
-                    <Label>課税仕入高（税込）</Label>
-                    <Input
-                      type="number"
-                      value={taxablePurchases || ""}
-                      onChange={(e) => setTaxablePurchases(parseInt(e.target.value) || 0)}
-                      placeholder="0"
+            <CardContent className="space-y-3">
+              {data.choice.type === null && (
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                  {year} 年分の課税方式を、まだ選んでいません。
+                </p>
+              )}
+              <div className="space-y-2" role="radiogroup" aria-label="課税方式">
+                {options.map((o) => (
+                  <label
+                    key={o.value}
+                    className={`flex items-start gap-2 text-sm ${o.disabled ? "opacity-60" : "cursor-pointer"}`}
+                  >
+                    <input
+                      type="radio"
+                      name="consumption-tax-type"
+                      className="mt-1 h-4 w-4"
+                      checked={data.choice.type === o.value}
+                      disabled={saving || o.disabled}
+                      onChange={() => void choose(o.value)}
                     />
-                  </div>
-                )}
-
-                {taxType === "simplified" && (
-                  <div className="space-y-1">
-                    <Label>事業区分</Label>
-                    <Select value={businessType} onValueChange={(v) => v && setBusinessType(v)}>
-                      <SelectTrigger>
-                        <SelectValue>
-                          {businessTypes.find((bt) => bt.value === businessType)?.label || businessType}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {businessTypes.map((bt) => (
-                          <SelectItem key={bt.value} value={bt.value}>{bt.label}</SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                )}
+                    <span>
+                      <span className="font-medium">{o.title}</span>
+                      <span className="block text-xs text-muted-foreground">{o.detail}</span>
+                    </span>
+                  </label>
+                ))}
               </div>
 
-              {taxType === "invoice" && (
-                <div className="bg-blue-50 border border-blue-200 rounded-lg p-3">
-                  <p className="text-sm text-blue-800">
-                    <strong>2割特例</strong>: インボイス制度を機に免税事業者から課税事業者になった場合、
-                    納付税額を売上税額の2割にできる特例措置があります（2026年9月30日まで）。
-                  </p>
+              {data.choice.type === "simplified" && (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                  <label htmlFor="consumption-business-type">事業区分</label>
+                  <select
+                    id="consumption-business-type"
+                    className={nativeSelect}
+                    value={data.choice.businessType}
+                    disabled={saving}
+                    onChange={(e) => void choose("simplified", e.target.value)}
+                  >
+                    {SIMPLIFIED_BUSINESS_TYPES.map((b) => (
+                      <option key={b.value} value={b.value}>
+                        {b.label}・みなし仕入率 {b.deemedRate}%
+                      </option>
+                    ))}
+                  </select>
                 </div>
               )}
 
-              <Button onClick={calculate}>
-                <Calculator className="h-4 w-4 mr-1" />
-                計算する
-              </Button>
+              <p className="text-xs text-muted-foreground">
+                {data.choice.source === "carried"
+                  ? `${data.choice.carriedFrom} 年分の選択を引き継いでいます。`
+                  : data.choice.source === "tax_return"
+                    ? "以前に確定申告データへ保存した方式です。"
+                    : "選んだ方式は、年分ごとに覚えます。"}
+              </p>
             </CardContent>
           </Card>
 
+          {data.choice.type === "exempt" && (
+            <p className="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">
+              免税事業者は、消費税の申告・納付がありません。
+            </p>
+          )}
+
           {/* 計算結果 */}
-          {consumptionTax > 0 && (
+          {result && (
             <Card>
               <CardHeader>
-                <CardTitle className="text-lg">計算結果</CardTitle>
+                <CardTitle className="flex flex-wrap items-center gap-2 text-lg">
+                  {year} 年分の消費税 ({result.methodName})
+                  {manual && <Badge variant="outline">入力した金額で試算中</Badge>}
+                </CardTitle>
               </CardHeader>
               <CardContent className="space-y-3">
-                <div className="space-y-2">
-                  <div className="flex justify-between">
-                    <span>課税売上高（税込）</span>
-                    <span>{formatCurrency(taxableRevenue)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>課税売上高（税抜）</span>
-                    <span>{formatCurrency(Math.floor(taxableRevenue / 1.1))}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span>売上に対する消費税額</span>
-                    <span>{formatCurrency(Math.floor(taxableRevenue / 1.1 * 0.1))}</span>
-                  </div>
-                  {(taxType === "standard" || taxType === "invoice") && (
-                    <div className="flex justify-between">
-                      <span>仕入税額控除</span>
-                      <span className="text-green-600">-{formatCurrency(Math.floor(taxablePurchases / 1.1 * 0.1))}</span>
+                {result.unavailable ? (
+                  <p className="text-sm text-amber-800">
+                    {year} 年分は、この方式を使えません。上で、ほかの方式を選んでください。
+                  </p>
+                ) : (
+                  <dl className="space-y-2 text-sm">
+                    <ResultRow
+                      label="課税売上 (税込)"
+                      detail={rateDetail(shown?.sales)}
+                      value={yen(Math.max(0, shown?.sales.standard ?? 0) + Math.max(0, shown?.sales.reduced ?? 0))}
+                    />
+                    <ResultRow label="課税標準額 (税抜・千円未満切捨て)" value={yen(result.taxBase.total)} />
+                    <ResultRow
+                      label="売上にかかる消費税 (国税)"
+                      detail="10% のうち 7.8%・軽減 8% のうち 6.24%"
+                      value={yen(result.salesTax.total)}
+                    />
+                    <ResultRow
+                      label="控除する税額"
+                      detail={
+                        result.method === "standard"
+                          ? `課税仕入 (税込) ${yen(
+                              Math.max(0, shown?.purchases.standard ?? 0) + Math.max(0, shown?.purchases.reduced ?? 0),
+                            )} に含まれる消費税 (国税分)${result.creditBasis ? ` × ${result.creditBasis}` : ""}`
+                          : (result.creditBasis ?? undefined)
+                      }
+                      value={yen(-result.credit.total)}
+                    />
+                    {result.nationalRefund > 0 ? (
+                      <ResultRow label="還付される税額 (国税)" value={yen(-result.nationalRefund)} />
+                    ) : (
+                      <ResultRow label="差引税額 (国税・百円未満切捨て)" value={yen(result.nationalDue)} />
+                    )}
+                    <ResultRow
+                      label="地方消費税"
+                      detail="国税の 22/78"
+                      value={yen(result.nationalRefund > 0 ? -result.localRefund : result.localDue)}
+                    />
+                    <div className="flex items-baseline justify-between gap-3 border-t pt-3 text-base font-bold">
+                      <dt>{totalLabel(result)} (国税 + 地方消費税)</dt>
+                      <dd className={`tabular-nums ${result.total < 0 ? "text-emerald-700" : "text-red-600"}`}>
+                        {yen(Math.abs(result.total))}
+                      </dd>
                     </div>
-                  )}
-                  {taxType === "simplified" && (
-                    <div className="flex justify-between">
-                      <span>みなし仕入税額控除</span>
-                      <span className="text-muted-foreground">
-                        {businessTypes.find((bt) => bt.value === businessType)?.label.split("-")[1]}
-                      </span>
-                    </div>
-                  )}
-                  <Separator />
-                  <div className="flex justify-between text-lg font-bold">
-                    <span>納付すべき消費税額</span>
-                    <span className="text-red-600">{formatCurrency(consumptionTax)}</span>
-                  </div>
-                </div>
+                  </dl>
+                )}
 
-                {taxReturn && (
-                  <Button onClick={handleSave} disabled={saving} variant="outline" className="w-full">
-                    {saving ? "保存中..." : "確定申告データに反映"}
-                  </Button>
+                <Notes notes={result.notes} />
+                {!result.unavailable && (
+                  <p className="text-xs text-muted-foreground">
+                    この計算に入っていないもの: {notCovered.join("・")}。申告の前に、申告書の金額と見比べてください。
+                  </p>
                 )}
               </CardContent>
             </Card>
           )}
+
+          {/* 方式ごとの比較 */}
+          {results && data.choice.type !== "exempt" && compared.some((m) => results[m].total !== 0) && (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-lg">方式ごとの金額</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-2">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-xs text-muted-foreground">
+                      <th className="py-2 pr-3 font-normal">方式</th>
+                      <th className="py-2 pr-3 font-normal">控除の計算</th>
+                      <th className="py-2 text-right font-normal">納める消費税</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {compared.map((m) => {
+                      const r = results[m];
+                      return (
+                        <tr key={m} className="border-b last:border-0">
+                          <td className="py-2 pr-3 align-top">
+                            <span className="font-medium">{r.methodName}</span>
+                            {method === m && (
+                              <Badge variant="secondary" className="ml-2">
+                                選択中
+                              </Badge>
+                            )}
+                          </td>
+                          <td className="py-2 pr-3 align-top text-xs text-muted-foreground">
+                            {r.method === "standard"
+                              ? (r.creditBasis ?? "仕入・経費にかかった消費税を引く")
+                              : r.creditBasis}
+                          </td>
+                          <td className="py-2 text-right align-top tabular-nums whitespace-nowrap">
+                            {r.total < 0 ? `還付 ${yen(-r.total)}` : yen(r.total)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+                <p className="text-xs text-muted-foreground">
+                  同じ売上・仕入で、方式ごとに計算した金額です。簡易課税は届出を出している人だけ、
+                  {special ? `${special.name}は対象になる人だけが使えます。` : "特例は 2028 年分までです。"}
+                </p>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* 税区分ごとの集計 */}
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-lg">税区分ごとの集計 ({year} 年の仕訳から)</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {data.agg.journalCount === 0 ? (
+                <p className="text-sm text-muted-foreground">{year} 年の仕訳が、まだありません。</p>
+              ) : data.agg.byCode.length === 0 ? (
+                <p className="text-sm text-muted-foreground">
+                  課税・非課税・輸出免税の税区分が付いた仕訳がありません (仕訳 {data.agg.journalCount.toLocaleString("ja-JP")} 件)。
+                </p>
+              ) : (
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b text-left text-xs text-muted-foreground">
+                      <th className="py-2 pr-3 font-normal">税区分</th>
+                      <th className="py-2 pr-3 text-right font-normal">売上 (税込)</th>
+                      <th className="py-2 text-right font-normal">仕入・経費 (税込)</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.agg.byCode.map((t) => (
+                      <tr key={t.code} className="border-b last:border-0">
+                        <td className="py-2 pr-3">{t.name}</td>
+                        <td className="py-2 pr-3 text-right tabular-nums">{t.sales !== 0 ? yen(t.sales) : "—"}</td>
+                        <td className="py-2 text-right tabular-nums">{t.purchases !== 0 ? yen(t.purchases) : "—"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <Notes notes={aggNotes} />
+              <p className="text-xs text-muted-foreground">
+                対象外・不課税の仕訳は出していません。税区分は、仕訳ごとに直せます (
+                <Link href={`/journals?from=${year}-01-01&to=${year}-12-31`} className="underline">
+                  {year} 年の仕訳帳を開く
+                </Link>
+                )。
+              </p>
+
+              {shown && data.choice.type !== "exempt" && (
+                <details className="rounded-lg border border-border p-3 text-sm">
+                  <summary className="cursor-pointer">金額を変えて試算する</summary>
+                  <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    {amountFields.map((f) => (
+                      <div key={`${f.group}-${f.rate}`} className="space-y-1">
+                        <Label htmlFor={`consumption-${f.group}-${f.rate}`}>{f.label}</Label>
+                        <Input
+                          id={`consumption-${f.group}-${f.rate}`}
+                          type="number"
+                          min={0}
+                          inputMode="numeric"
+                          value={shown[f.group][f.rate] || ""}
+                          placeholder="0"
+                          onChange={(e) => setAmount(f.group, f.rate, e.target.value)}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2">
+                    <Button size="sm" variant="outline" disabled={!manual} onClick={() => setManual(null)}>
+                      帳簿の金額に戻す
+                    </Button>
+                    <span className="text-xs text-muted-foreground">
+                      ここで変えた金額は保存しません (帳簿は変わりません)。
+                    </span>
+                  </div>
+                </details>
+              )}
+            </CardContent>
+          </Card>
         </>
       )}
+    </div>
+  );
+}
+
+function Notes({ notes }: { notes: ConsumptionNote[] }) {
+  return (
+    <>
+      {notes.map((n) => (
+        <p
+          key={n.text}
+          className={
+            n.level === "warn"
+              ? "rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+              : "text-xs text-muted-foreground"
+          }
+        >
+          {n.text}
+        </p>
+      ))}
+    </>
+  );
+}
+
+function rateDetail(a: RateAmounts | undefined): string | undefined {
+  if (!a || a.reduced <= 0) return undefined;
+  return `10%: ${yen(Math.max(0, a.standard))}・軽減 8%: ${yen(a.reduced)}`;
+}
+
+function ResultRow({ label, detail, value }: { label: string; detail?: string; value: string }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3">
+      <dt>
+        {label}
+        {detail && <span className="block text-xs text-muted-foreground">{detail}</span>}
+      </dt>
+      <dd className="whitespace-nowrap tabular-nums">{value}</dd>
     </div>
   );
 }

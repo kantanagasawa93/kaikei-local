@@ -69,6 +69,16 @@ export const PROCEDURE_CODES = {
 export type ProcedureCode = (typeof PROCEDURE_CODES)[keyof typeof PROCEDURE_CODES];
 
 /**
+ * 手続きの名称。IT 部の TETSUZUKI (procedure_NM) に書く。
+ * 手続きの XSD (RKO0010-250.xsd など) の冒頭に書かれている名称そのまま。
+ */
+export const PROCEDURE_NAMES: Record<ProcedureCode, string> = {
+  RKO0010: "所得税及び復興特別所得税申告",
+  RSH0010: "消費税及び地方消費税申告(一般・個人)",
+  RSH0030: "消費税及び地方消費税申告(簡易課税・個人)",
+};
+
+/**
  * 令和7年分 (2025年分) で使う帳票バージョン。
  *
  * 手続:
@@ -92,6 +102,10 @@ export const FORM_VERSIONS = {
 export const EMBEDDED_FORM_VERSIONS = {
   KOA020: "23.0",
   KOA210: "11.0",
+  /** 消費税の申告書 (一般用) 第一表・第二表 — RSH0010 の中 */
+  SHA010: "10.0",
+  /** 消費税の申告書 (簡易課税用) 第一表・第二表 — RSH0030 の中 */
+  SHA020: "9.0",
 } as const;
 
 /**

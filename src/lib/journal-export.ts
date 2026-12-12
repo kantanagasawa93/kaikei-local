@@ -20,6 +20,7 @@
  * 別ファイルに分離する。
  */
 
+import { incomeExpenseDelta, loadAccountCategoryMap } from "@/lib/accounts";
 import { db } from "@/lib/localDb";
 
 export interface ExportableJournalLine {
@@ -201,6 +202,7 @@ export async function summarizeByMonth(year: number): Promise<MonthlySummaryRow[
   if (dateMap.size === 0) return Object.values(buckets);
 
   const ids = Array.from(dateMap.keys());
+  const categories = await loadAccountCategoryMap();
   const { data: lines } = await db
     .from("journal_lines")
     .select("journal_id, account_code, debit_amount, credit_amount")
@@ -214,11 +216,9 @@ export async function summarizeByMonth(year: number): Promise<MonthlySummaryRow[
   }> | null) ?? []) {
     const m = dateMap.get(ln.journal_id);
     if (!m) continue;
-    if (ln.account_code.startsWith("4")) {
-      buckets[m].income += ln.credit_amount - ln.debit_amount;
-    } else if (ln.account_code.startsWith("5") || ln.account_code.startsWith("6")) {
-      buckets[m].expense += ln.debit_amount - ln.credit_amount;
-    }
+    const delta = incomeExpenseDelta(ln, categories);
+    buckets[m].income += delta.income;
+    buckets[m].expense += delta.expense;
   }
 
   for (const m of Object.keys(buckets)) {
@@ -243,6 +243,7 @@ export async function summarizeByDateRange(
     .lte("date", to);
   const ids = ((journalRows as { id: string }[] | null) ?? []).map((j) => j.id);
   if (ids.length === 0) return { income: 0, expense: 0 };
+  const categories = await loadAccountCategoryMap();
   const { data: lines } = await db
     .from("journal_lines")
     .select("journal_id, account_code, debit_amount, credit_amount")
@@ -254,11 +255,9 @@ export async function summarizeByDateRange(
     debit_amount: number;
     credit_amount: number;
   }> | null) ?? []) {
-    if (ln.account_code.startsWith("4")) {
-      income += ln.credit_amount - ln.debit_amount;
-    } else if (ln.account_code.startsWith("5") || ln.account_code.startsWith("6")) {
-      expense += ln.debit_amount - ln.credit_amount;
-    }
+    const delta = incomeExpenseDelta(ln, categories);
+    income += delta.income;
+    expense += delta.expense;
   }
   return { income, expense };
 }
@@ -352,6 +351,7 @@ export async function buildFiscalYearSummary(year: number): Promise<{
     amount: number;
   }[] = [];
   if (journalIds.length > 0) {
+    const categories = await loadAccountCategoryMap();
     const { data: lines } = await db
       .from("journal_lines")
       .select("account_code, account_name, debit_amount, credit_amount")
@@ -366,15 +366,10 @@ export async function buildFiscalYearSummary(year: number): Promise<{
       debit_amount: number;
       credit_amount: number;
     }> | null) ?? []) {
-      // 経費 (5xx, 6xx) のみ集計
-      if (
-        !ln.account_code.startsWith("5") &&
-        !ln.account_code.startsWith("6")
-      ) {
-        continue;
-      }
-      const amount = ln.debit_amount - ln.credit_amount;
-      if (amount <= 0) continue;
+      // 経費 (売上原価を含む) だけを集計。区分は科目表から引く。
+      // 貸方 (返品・家事按分の振替) は差し引く: 行ごとに捨てると、月別の合計と内訳が合わなくなる
+      const amount = incomeExpenseDelta(ln, categories).expense;
+      if (amount === 0) continue;
       const key = ln.account_code;
       const cur = tally.get(key);
       if (cur) {
@@ -387,7 +382,9 @@ export async function buildFiscalYearSummary(year: number): Promise<{
         });
       }
     }
-    topExpenses = Array.from(tally.values()).sort((a, b) => b.amount - a.amount);
+    topExpenses = Array.from(tally.values())
+      .filter((t) => t.amount > 0)
+      .sort((a, b) => b.amount - a.amount);
   }
 
   // Round 23 ⓔ: 発行者情報 (PDF ヘッダ用)

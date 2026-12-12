@@ -73,3 +73,53 @@ export function emptyTaxpayerInfo(): TaxpayerInfo {
     riyosha_shikibetsu_bango: "",
   };
 }
+
+// ──────────────────────────────────────────────────────────
+// 予定納税額 (年分ごと)
+// ──────────────────────────────────────────────────────────
+
+/**
+ * 予定納税額 (第 1 期分・第 2 期分)。税務署から通知された額を、年分ごとに持つ。
+ * 申告書 第一表の「予定納税額 (第 1 期分・第 2 期分)」(ABB00730) には、2 つの合計を書く。
+ */
+export interface YoteiNouzei {
+  /** 第 1 期分 (7 月) */
+  dai1ki: number;
+  /** 第 2 期分 (11 月) */
+  dai2ki: number;
+}
+
+export const EMPTY_YOTEI_NOUZEI: YoteiNouzei = { dai1ki: 0, dai2ki: 0 };
+
+/** app_settings の id。年分を含めるので、年分ごとに別の行になる (ほかの年分の値と混ざらない) */
+export function yoteiNouzeiSettingId(year: number): string {
+  return `etax_yotei_nouzei_${year}`;
+}
+
+/** 保存値・入力値を、0 以上の整数 2 つにそろえる (読めない値は 0) */
+export function normalizeYoteiNouzei(raw: unknown): YoteiNouzei {
+  const amount = (v: unknown): number => {
+    const n = Math.floor(Number(v));
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const o = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return { dai1ki: amount(o.dai1ki), dai2ki: amount(o.dai2ki) };
+}
+
+/** その年分の予定納税額。保存していない年分は 0。DB を読めなかった時は投げる (0 として申告書を作らない) */
+export async function loadYoteiNouzei(year: number): Promise<YoteiNouzei> {
+  const { getSettingStrict } = await import("@/lib/app-settings");
+  const raw = await getSettingStrict(yoteiNouzeiSettingId(year));
+  if (!raw) return { ...EMPTY_YOTEI_NOUZEI };
+  try {
+    return normalizeYoteiNouzei(JSON.parse(raw));
+  } catch {
+    return { ...EMPTY_YOTEI_NOUZEI };
+  }
+}
+
+/** その年分の予定納税額を保存する。保存できなかった時は投げる */
+export async function saveYoteiNouzei(year: number, value: YoteiNouzei): Promise<void> {
+  const { setSetting } = await import("@/lib/app-settings");
+  await setSetting(yoteiNouzeiSettingId(year), JSON.stringify(normalizeYoteiNouzei(value)));
+}

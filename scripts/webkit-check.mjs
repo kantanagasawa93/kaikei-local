@@ -207,7 +207,12 @@ function judge(events, pages) {
         for (const n of navErrors) problems.push(`読み込めません: ${n}`);
         if (e.jsError) problems.push(`調べる処理が失敗: ${String(e.jsError).slice(0, 160)}`);
         else {
-          if ((r.chars ?? -1) < 40) problems.push(`中身が空です (${r.chars} 文字)。ページが落ちた可能性があります`);
+          // 見出しがあれば、短いページでも正常とみなす (データの無い一覧は「まだありません」の案内だけになる。
+          // 新規インストール直後の取引先マスタは 38 文字)。落ちたページには main か見出しが無い
+          const chars = r.chars ?? -1;
+          if (chars < 0 || (!r.title && chars < 40)) {
+            problems.push(`中身が空です (${chars} 文字・見出しなし)。ページが落ちた可能性があります`);
+          }
           if (r.pageOverflowX) problems.push("ページ全体が横にはみ出しています");
           if (r.offscreenCount > 0) problems.push(`窓の右に隠れている操作部品 ${r.offscreenCount} 個: ${r.offscreen.join(" / ")}`);
           for (const t of r.tables ?? []) {

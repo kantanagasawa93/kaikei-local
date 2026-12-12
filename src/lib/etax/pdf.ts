@@ -173,7 +173,12 @@ function drawIncomeReturnFirst(
     row(ctx, "所得税等の額", d.shotokuzei_no_gaku, { bold: true });
   if (d.gensen_choshu != null)
     row(ctx, "源泉徴収税額", d.gensen_choshu);
-  if (d.osameru_zeikin)
+  if (d.shinkoku_nouzei != null)
+    row(ctx, "申告納税額", d.shinkoku_nouzei);
+  if (d.yotei_nouzei)
+    row(ctx, "予定納税額 (第1期分・第2期分)", d.yotei_nouzei);
+  // 第 3 期分の税額。納める税金は 0 円でも書く (予定納税額と申告納税額が同じ時)
+  if (d.osameru_zeikin != null)
     row(ctx, "納める税金", d.osameru_zeikin, { bold: true });
   if (d.kanpu_zeikin)
     row(ctx, "還付される税金", d.kanpu_zeikin, { bold: true });

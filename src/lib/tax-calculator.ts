@@ -145,34 +145,7 @@ export function calculateMedicalDeduction(medicalExpenses: number, income: numbe
   return Math.max(0, Math.min(medicalExpenses - threshold, 2000000));
 }
 
-// 消費税の計算（簡易課税）
-const SIMPLIFIED_TAX_RATES: Record<string, number> = {
-  wholesale: 0.10, // 第一種：卸売業（みなし仕入率90%）
-  retail: 0.20, // 第二種：小売業（みなし仕入率80%）
-  manufacturing: 0.30, // 第三種：製造業等（みなし仕入率70%）
-  other: 0.40, // 第四種：その他（みなし仕入率60%）
-  service: 0.50, // 第五種：サービス業等（みなし仕入率50%）
-  real_estate: 0.60, // 第六種：不動産業（みなし仕入率40%）
-};
-
-export function calculateSimplifiedConsumptionTax(
-  taxableRevenue: number,
-  businessType: string = "service"
-): number {
-  const rate = SIMPLIFIED_TAX_RATES[businessType] || 0.50;
-  // 税抜売上に対する消費税額 × (1 - みなし仕入率)
-  const taxAmount = Math.floor(taxableRevenue / 1.1 * 0.1);
-  return Math.floor(taxAmount * rate);
-}
-
-export function calculateStandardConsumptionTax(
-  taxableRevenue: number,
-  taxablePurchases: number
-): number {
-  const outputTax = Math.floor(taxableRevenue / 1.1 * 0.1);
-  const inputTax = Math.floor(taxablePurchases / 1.1 * 0.1);
-  return Math.max(0, outputTax - inputTax);
-}
+// 消費税の計算は src/lib/consumption-tax.ts (税率ごと・国税と地方税を分けて、申告書と同じ端数処理で計算する)。
 
 // 所得税率の説明を取得
 export function getTaxBracketInfo(taxableIncome: number): {

@@ -8,7 +8,8 @@
  *   3. ocrWithClaude を呼ぶ (license key が必要)
  *   4. ai_ocr_log にリクエスト/レスポンス概要を記録 (透明性)
  *   5. receipts に新規行 (status='confirmed')
- *   6. journals + journal_lines を作成 (借方: 経費 / 貸方: 現金、初期テンプレ)
+ *   6. journals + journal_lines を作成 (借方: 経費 / 貸方: 支払元。支払元は、領収書の印字から読んだ
+ *      支払方法と設定で決まる。設定を選ぶまでは現金 — payment-source.ts)
  *   7. photo_inbox.state='imported', imported_receipt_id を更新
  *
  * 注意:
@@ -24,6 +25,7 @@ import { suggestAccountForItem, suggestAccountForOcrResult } from "@/lib/account
 import { defaultTaxCodeForAccountCode, extractTaxFromIncluded } from "@/lib/tax-classes";
 import { toLocalDateString, todayLocal } from "@/lib/date-utils";
 import { captureDateOfTimestamp, checkReceiptDate } from "@/lib/receipt-date";
+import { resolvePaymentForText } from "@/lib/payment-source";
 import type { OcrResult } from "@/types";
 
 const BATCH_SIZE = 100;
@@ -428,6 +430,10 @@ async function journalizeLocked(
   // (月末に溜めて処理すると、今日の日付では月も年度もずれる)
   const journalDate = ocrDate || takenDate || todayLocal();
   const amount = ocr.amount != null && Number.isFinite(ocr.amount) ? Math.round(ocr.amount) : 0;
+  // 支払元 (貸方): 領収書の印字 (「クレジット」「お預り」など) から支払方法を読み、設定の科目を使う。
+  // AI の書き起こしは主要な行だけのことがあるので、端末内 OCR の全文も合わせて見る。
+  // 設定を選んでいない間は、どの支払方法でも現金 (これまでと同じ)
+  const payment = await resolvePaymentForText([ocr.raw_text, fresh.ocr_text].filter(Boolean).join("\n"));
   // 金額か日付が読めていないもの・日付が怪しいもの・Vision フォールバックは「要確認」として残す
   const needsReview =
     ocr.fallback === "vision" ||
@@ -497,8 +503,8 @@ async function journalizeLocked(
     lineRows.push({
       id: crypto.randomUUID(),
       journal_id: journalId,
-      account_code: "100",
-      account_name: "現金",
+      account_code: payment.account.code,
+      account_name: payment.account.name,
       debit_amount: 0,
       credit_amount: amount,
       tax_code: "OUT",
@@ -1407,7 +1413,7 @@ type Row = Record<string, unknown>;
  *
  * journals / journal_lines 以外は後から足した項目なので、古いスナップショットには無い。
  */
-interface BulkDeleteSnapshot {
+export interface BulkDeleteSnapshot {
   ts: string; // ISO
   journals: Row[];
   journal_lines: Row[];
@@ -1473,7 +1479,29 @@ export async function getBulkDeleteUndoCount(): Promise<number> {
  * @returns 実際に削除できた件数
  */
 export async function bulkDeleteJournals(ids: string[]): Promise<number> {
-  if (ids.length === 0) return 0;
+  const prepared = await prepareJournalDelete(ids);
+  if (!prepared) return 0;
+
+  // stack に push (古いものから捨てる)
+  const stack = await getBulkDeleteUndoStack();
+  stack.unshift(prepared.snapshot);
+  while (stack.length > BULK_DELETE_UNDO_MAX) stack.pop();
+  await setBulkDeleteUndoStack(stack);
+
+  return prepared.commit();
+}
+
+/**
+ * 仕訳の削除を「控える」と「消す」に分けたもの。取り消しの履歴を自分で持つ呼び出し側が使う
+ * (仕訳帳の「直近の一括削除を取り消す」の履歴には積まない)。
+ *
+ * ここでは何も変更しない。呼び出し側が snapshot を保存してから commit() を呼ぶと、実際に消す。
+ * 戻す時は restoreDeletedJournals(snapshot)。消す仕訳が 1 件も無ければ null。
+ */
+export async function prepareJournalDelete(
+  ids: string[],
+): Promise<{ snapshot: BulkDeleteSnapshot; commit: () => Promise<number> } | null> {
+  if (ids.length === 0) return null;
 
   const snap: Required<BulkDeleteSnapshot> = {
     ts: new Date().toISOString(),
@@ -1489,15 +1517,7 @@ export async function bulkDeleteJournals(ids: string[]): Promise<number> {
   };
 
   // ── スナップショット採取 (ここでは何も変更しない) ──
-  type Plan = {
-    id: string;
-    receiptId: string | null;
-    inbox: InboxLink | null;
-    /** 領収書を一緒に消すか (受信箱由来で、他の仕訳が参照していない時) */
-    deleteReceipt: boolean;
-    /** 領収書を残して status を戻すか (受信箱由来でなく、他の仕訳が参照していない時) */
-    resetReceiptStatus: boolean;
-  };
+  type Plan = JournalDeletePlan;
   const plans: Plan[] = [];
   const idSet = new Set(ids);
 
@@ -1578,15 +1598,24 @@ export async function bulkDeleteJournals(ids: string[]): Promise<number> {
     }
     plans.push(plan);
   }
-  if (plans.length === 0) return 0;
+  if (plans.length === 0) return null;
 
-  // stack に push (古いものから捨てる)
-  const stack = await getBulkDeleteUndoStack();
-  stack.unshift(snap);
-  while (stack.length > BULK_DELETE_UNDO_MAX) stack.pop();
-  await setBulkDeleteUndoStack(stack);
+  return { snapshot: snap, commit: () => commitJournalDelete(plans) };
+}
 
-  // ── 実削除 ──
+/** 受信箱の写真とのつながり・領収書の扱いを決めた、仕訳 1 件分の削除の計画 */
+interface JournalDeletePlan {
+  id: string;
+  receiptId: string | null;
+  inbox: InboxLink | null;
+  /** 領収書を一緒に消すか (受信箱由来で、他の仕訳が参照していない時) */
+  deleteReceipt: boolean;
+  /** 領収書を残して status を戻すか (受信箱由来でなく、他の仕訳が参照していない時) */
+  resetReceiptStatus: boolean;
+}
+
+/** 控えた計画どおりに仕訳を消す。@returns 実際に削除できた件数 */
+async function commitJournalDelete(plans: JournalDeletePlan[]): Promise<number> {
   let deleted = 0;
   for (const plan of plans) {
     // 明細取込: 「未仕訳」に戻して、もう一度仕訳を作れるようにする
@@ -1635,8 +1664,18 @@ export async function bulkDeleteJournals(ids: string[]): Promise<number> {
 export async function undoBulkDelete(): Promise<{ restored: number }> {
   const stack = await getBulkDeleteUndoStack();
   if (stack.length === 0) return { restored: 0 };
-  const snap = stack[0];
+  const result = await restoreDeletedJournals(stack[0]);
+  await setBulkDeleteUndoStack(stack.slice(1));
+  return result;
+}
 
+/**
+ * 削除した仕訳を、控えておいた状態 (prepareJournalDelete の snapshot) から戻す。
+ * 仕訳・明細と、削除時に直した関連データ (明細取込・受信箱・領収書・減価償却の記録 など) を元に戻す。
+ * 既にある仕訳 (ほかの経路で戻した・削除できていなかった) には触らない。
+ * @returns 復元した仕訳件数
+ */
+export async function restoreDeletedJournals(snap: BulkDeleteSnapshot): Promise<{ restored: number }> {
   // 領収書 → 仕訳 → 明細 の順 (FK の親から)
   const restoredReceipts = new Set<string>();
   for (const r of snap.receipts ?? []) {
@@ -1713,6 +1752,5 @@ export async function undoBulkDelete(): Promise<{ restored: number }> {
     await db.from("invoices").update({ journal_id: inv.journal_id }).eq("id", inv.id);
   }
 
-  await setBulkDeleteUndoStack(stack.slice(1));
   return { restored };
 }

@@ -21,7 +21,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { Upload, Check, X, CreditCard } from "lucide-react";
+import { Upload, Check, X, CreditCard, Link2, Image as ImageIcon } from "lucide-react";
 import { type ParsedTransaction } from "@/lib/csv-import";
 import { parseBankOrCardCsvBytes } from "@/lib/bank-csv";
 import { toast } from "@/lib/toast";
@@ -31,6 +31,15 @@ import {
   importBankTransactions,
   journalizeBankTransaction,
 } from "@/lib/bank-journal";
+import {
+  LinkTargetChangedError,
+  findReceiptCandidates,
+  linkTransactionToReceiptJournal,
+  loadLinkedReceiptJournals,
+  unlinkTransactionFromReceipt,
+  type ReceiptJournalRef,
+} from "@/lib/statement-receipt-match";
+import { ReceiptPreviewDialog } from "@/components/review/ReceiptPreviewDialog";
 import type { BankAccount, BankTransaction } from "@/types";
 
 export default function TransactionsPage() {
@@ -42,6 +51,13 @@ export default function TransactionsPage() {
   const [monthFilter, setMonthFilter] = useState("");
   // 仕訳作成の二重押し防止 (明細 id 単位)
   const busyIds = useRef<Set<string>>(new Set());
+  // Round 36: 同じ支払いと思われる領収書の仕訳 (未処理の明細 id → 領収書の仕訳)
+  const [candidates, setCandidates] = useState<Map<string, ReceiptJournalRef>>(new Map());
+  // Round 36: 領収書の仕訳に結び付けてある明細 (明細 id → その仕訳)
+  const [linkedReceipts, setLinkedReceipts] = useState<
+    Map<string, { journalId: string; date: string; description: string }>
+  >(new Map());
+  const [preview, setPreview] = useState<{ receiptId: string; journalId: string } | null>(null);
 
   useEffect(() => {
     loadBankAccounts();
@@ -67,7 +83,18 @@ export default function TransactionsPage() {
       .select("*")
       .eq("bank_account_id", selectedAccountId)
       .order("date", { ascending: false });
-    if (data) setTransactions(data);
+    if (!data) return;
+    setTransactions(data);
+    // 領収書との突き合わせ。読めなくても、明細の一覧はそのまま使える
+    try {
+      const [found, linked] = await Promise.all([findReceiptCandidates(data), loadLinkedReceiptJournals(data)]);
+      setCandidates(found);
+      setLinkedReceipts(linked);
+    } catch (e) {
+      console.warn("[transactions] 領収書との突き合わせに失敗:", e);
+      setCandidates(new Map());
+      setLinkedReceipts(new Map());
+    }
   }
 
   const handleFileUpload = useCallback(async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -124,6 +151,50 @@ export default function TransactionsPage() {
     } catch (e) {
       if (e instanceof BankTxAlreadyHandledError) toast.info(e.message);
       else toast.error(`仕訳を作成できませんでした: ${(e as Error)?.message || String(e)}`);
+    } finally {
+      busyIds.current.delete(transaction.id);
+      await loadTransactions();
+    }
+  }
+
+  /** 明細を、同じ支払いの領収書の仕訳に結び付ける (新しい仕訳は作らない) */
+  async function handleLinkReceipt(transaction: BankTransaction, receipt: ReceiptJournalRef) {
+    if (busyIds.current.has(transaction.id)) return;
+    busyIds.current.add(transaction.id);
+    try {
+      const account = bankAccounts.find((a) => a.id === transaction.bank_account_id);
+      const r = await linkTransactionToReceiptJournal(transaction, account, receipt);
+      toast.success(
+        r.changedLines > 0
+          ? `領収書の仕訳に結び付けました (支払元を「${r.toName}」にしました)`
+          : "領収書の仕訳に結び付けました",
+      );
+    } catch (e) {
+      if (e instanceof LinkTargetChangedError) toast.info(e.message);
+      else toast.error(`結び付けられませんでした: ${(e as Error)?.message || String(e)}`);
+    } finally {
+      busyIds.current.delete(transaction.id);
+      await loadTransactions();
+    }
+  }
+
+  /** 領収書の仕訳への結び付けを外す (明細を「未処理」に戻す) */
+  async function handleUnlinkReceipt(transaction: BankTransaction) {
+    if (busyIds.current.has(transaction.id)) return;
+    busyIds.current.add(transaction.id);
+    try {
+      const r = await unlinkTransactionFromReceipt(transaction.id);
+      toast.success(
+        r.statementJournalRestored
+          ? // 二重計上を 1 つにまとめた結び付け: まとめる前 (明細から作った仕訳がある状態) に戻る
+            `結び付けを外して、1 つにまとめる前に戻しました (明細から作った仕訳を戻し、領収書の仕訳の支払元は「${r.creditAccountName}」です)`
+          : r.creditRestored
+            ? `結び付けを外しました (領収書の仕訳の支払元は「${r.creditAccountName}」に戻しました)`
+            : `結び付けを外しました。領収書の仕訳の支払元は「${r.creditAccountName}」のままです (違う時は「帳簿の見直し → 支払元」で直せます)`,
+      );
+    } catch (e) {
+      if (e instanceof LinkTargetChangedError) toast.info(e.message);
+      else toast.error(`外せませんでした: ${(e as Error)?.message || String(e)}`);
     } finally {
       busyIds.current.delete(transaction.id);
       await loadTransactions();
@@ -272,21 +343,61 @@ export default function TransactionsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredTransactions.map((t) => (
+                {filteredTransactions.map((t) => {
+                  const candidate = t.status === "unmatched" ? candidates.get(t.id) : undefined;
+                  const linked = t.status === "matched" ? linkedReceipts.get(t.id) : undefined;
+                  return (
                   <TableRow key={t.id}>
-                    <TableCell className="text-sm">{t.date}</TableCell>
-                    <TableCell>
-                      <p className="text-sm">{t.description}</p>
+                    <TableCell className="text-sm align-top">{t.date}</TableCell>
+                    {/* 長い摘要・領収書の案内は折り返す (折り返せる列が無いと、右端の操作ボタンが枠の外に出る) */}
+                    <TableCell className="min-w-40 whitespace-normal align-top">
+                      <p className="text-sm [overflow-wrap:anywhere] [word-break:break-word]">{t.description}</p>
                       {t.category && (
                         <Badge variant="secondary" className="text-xs mt-1">
                           {t.category}
                         </Badge>
                       )}
+                      {candidate && (
+                        <div className="mt-1.5 space-y-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-1.5 text-xs text-amber-900">
+                          <p className="[overflow-wrap:anywhere] [word-break:break-word]">
+                            同じ金額の領収書を登録済みです: {candidate.date} {candidate.description}
+                            {candidate.evidence ? `（領収書の印字:「${candidate.evidence}」）` : ""}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-6 bg-background text-xs"
+                              onClick={() => handleLinkReceipt(t, candidate)}
+                            >
+                              <Link2 className="h-3 w-3 mr-1" />
+                              領収書に結び付ける
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 text-xs"
+                              onClick={() => setPreview({ receiptId: candidate.receiptId, journalId: candidate.journalId })}
+                            >
+                              <ImageIcon className="h-3 w-3 mr-1" />
+                              領収書を見る
+                            </Button>
+                          </div>
+                          <p className="text-amber-800">
+                            同じ支払いなら、「仕訳」ではなく結び付けてください (「仕訳」にすると、経費が 2 回計上されます)。
+                          </p>
+                        </div>
+                      )}
+                      {linked && (
+                        <p className="mt-1 text-xs text-muted-foreground [overflow-wrap:anywhere] [word-break:break-word]">
+                          領収書の仕訳に結び付け済み: {linked.date} {linked.description}
+                        </p>
+                      )}
                     </TableCell>
-                    <TableCell className={`text-right font-medium ${t.is_income ? "text-green-600" : ""}`}>
+                    <TableCell className={`text-right font-medium align-top ${t.is_income ? "text-green-600" : ""}`}>
                       {t.is_income ? "+" : "-"}{formatCurrency(t.amount)}
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="align-top">
                       <Badge
                         variant={
                           t.status === "matched" ? "default" :
@@ -297,7 +408,7 @@ export default function TransactionsPage() {
                          t.status === "ignored" ? "除外" : "未処理"}
                       </Badge>
                     </TableCell>
-                    <TableCell>
+                    <TableCell className="align-top">
                       {t.status === "unmatched" && (
                         <div className="flex gap-1">
                           <Button
@@ -314,19 +425,39 @@ export default function TransactionsPage() {
                             variant="ghost"
                             onClick={() => handleIgnoreWithRuleReject(t)}
                             className="h-7 text-xs"
+                            title="この明細を除外する (仕訳にしない)"
+                            aria-label="除外する"
                           >
                             <X className="h-3 w-3" />
                           </Button>
                         </div>
                       )}
+                      {linked && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => handleUnlinkReceipt(t)}
+                          className="h-7 text-xs"
+                          title="領収書の仕訳への結び付けを外して、未処理に戻す"
+                        >
+                          外す
+                        </Button>
+                      )}
                     </TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
           </CardContent>
         </Card>
       )}
+
+      <ReceiptPreviewDialog
+        receiptId={preview?.receiptId ?? null}
+        journalId={preview?.journalId}
+        onClose={() => setPreview(null)}
+      />
     </div>
   );
 }
