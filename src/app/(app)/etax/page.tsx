@@ -49,15 +49,17 @@ import {
   computeBlueProfitLoss,
   consumptionResultToSimplifiedData,
   consumptionResultToStandardData,
+  crossCheckFixedAssets,
   crossCheckShotoku,
   fixedAssetsToDepreciationItems,
+  fixedAssetsToSubsidyStatements,
   loadTaxpayerInfo,
   loadYoteiNouzei,
   saveYoteiNouzei,
   splitErrors,
   taxReturnToIncomeReturnData,
   validateTaxpayer,
-  withholdingSlipsToIncomeDetails,
+  applyWithholdingSlips,
   type BalanceSheetAggregate,
   type EtaxContext,
   type JournalLike,
@@ -330,10 +332,8 @@ export default function EtaxPage() {
 
       const income = taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: yoteiTotal });
 
-      // 所得の内訳 (第二表) を源泉徴収票から
-      if (slips.length > 0) {
-        income.income_details = withholdingSlipsToIncomeDetails(slips);
-      }
+      // 所得の内訳 (第二表) と、公的年金等の源泉徴収税額 (第一表) を源泉徴収票から
+      applyWithholdingSlips(income, slips);
 
       let blue: ReturnType<typeof aggregateBlueReturnData> | undefined;
       let balanceSheet: BalanceSheetAggregate | undefined;
@@ -352,8 +352,14 @@ export default function EtaxPage() {
         blue.depreciation = fixedAssetsToDepreciationItems(assets, deps, targetYear);
       }
 
-      const warnings = crossCheckShotoku(income, blue, { balanceSheet });
-      const xtx = buildShotokuShinkokuXtx(ctx, { income, blue });
+      // 補助金を受けて買った資産があれば、国庫補助金等の明細書を付ける (白色でも)
+      const subsidies = fixedAssetsToSubsidyStatements(assets, targetYear);
+      const assetLines = journalsAll.flatMap((j) => (j.lines ?? []).map((l) => ({ ...l, date: j.date })));
+      const warnings = [
+        ...crossCheckShotoku(income, blue, { balanceSheet }),
+        ...crossCheckFixedAssets(assets, assetLines, targetYear, subsidies),
+      ];
+      const xtx = buildShotokuShinkokuXtx(ctx, { income, blue, subsidies });
       const blob = new Blob([xtx.xml], { type: "application/xml" });
 
       // 内容確認用 PDF も一緒に作る

@@ -58,15 +58,33 @@ export async function exportTaxReturnPdf(
     ["Income (net)", taxReturn.income_total],
     ["Blue special deduction", -taxReturn.blue_special_deduction],
   ];
-  // 給与のある年: 給与の収入・給与所得控除・給与所得
+  // 給与のある年: 給与の収入・給与所得控除・所得金額調整控除・給与所得
   const salaryRevenue = taxReturn.salary_revenue ?? 0;
+  const adjustment = taxReturn.income_adjustment ?? 0;
   if (salaryRevenue > 0) {
     const salaryIncome = taxReturn.salary_income ?? 0;
+    rows1.push(["Salary revenue", salaryRevenue], ["Employment income deduction", -(salaryRevenue - salaryIncome - adjustment)]);
+    if (adjustment > 0) rows1.push(["Income amount adjustment deduction", -adjustment]);
+    rows1.push(["Salary income", salaryIncome]);
+  }
+  // 公的年金等のある年
+  const pensionRevenue = taxReturn.pension_revenue ?? 0;
+  if (pensionRevenue > 0) {
+    const pensionIncome = taxReturn.pension_income ?? 0;
     rows1.push(
-      ["Salary revenue", salaryRevenue],
-      ["Employment income deduction", -(salaryRevenue - salaryIncome)],
-      ["Salary income", salaryIncome],
+      ["Public pension revenue", pensionRevenue],
+      ["Public pension deduction", -(pensionRevenue - pensionIncome)],
+      ["Pension income (miscellaneous)", pensionIncome],
     );
+  }
+  if (taxReturn.total_income != null && (salaryRevenue > 0 || pensionRevenue > 0 || taxReturn.income_total < 0)) {
+    rows1.push(["Total income", taxReturn.total_income]);
+  }
+  if ((taxReturn.loss_carryforward_used ?? 0) > 0) {
+    rows1.push(["Net loss carried from prior years", -(taxReturn.loss_carryforward_used ?? 0)]);
+  }
+  if ((taxReturn.net_loss ?? 0) > 0) {
+    rows1.push(["Net loss to carry forward (Table 4)", taxReturn.net_loss ?? 0]);
   }
   for (const [label, amount] of rows1) {
     drawText(label, 60);
@@ -105,6 +123,9 @@ export async function exportTaxReturnPdf(
   const rows3: [string, number][] = [
     ["Taxable income", taxReturn.taxable_income],
     ["Income tax", taxReturn.income_tax],
+    ...((taxReturn.housing_loan_credit ?? 0) > 0
+      ? ([["Housing loan credit", -(taxReturn.housing_loan_credit ?? 0)]] as [string, number][])
+      : []),
     ["Reconstruction surtax", taxReturn.reconstruction_tax],
     ["Withholding credit", -taxReturn.withholding_total],
     ["Tax due", taxReturn.tax_due],

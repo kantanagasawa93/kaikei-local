@@ -22,7 +22,8 @@
  * (家事で使う分は課税仕入にならない。按分の仕訳は「対象外」で振り替えるので、税区分の集計だけでは除けない)。
  *
  * 対応していないもの (画面に注意書きを出す):
- *   - 事業専用割合が 100% でない固定資産の購入 (購入の仕訳と固定資産台帳が結び付いていないので、除けない)
+ *   - 事業専用割合が 100% でない固定資産の購入のうち、固定資産台帳で買った時の仕訳と結び付けていないもの
+ *     (結び付けたものは、事業で使う割合の分だけを課税仕入に数える)
  *   - インボイスの無い仕入 (免税事業者などからの仕入) の控除の制限
  *     (2023-10〜2026-09 は 80%・2026-10〜2028-09 は 70%・2028-10〜2030-09 は 50%・2030-10〜2031-09 は 30%)。
  *     税区分で区別していないので、全額を控除として計算する
@@ -324,7 +325,10 @@ export interface ConsumptionAggregate {
   legacy8: { sales: number; purchases: number };
   /** 家事按分を反映した科目の家事分 (税込)。taxablePurchases からは除いてある (byCode には入ったまま) */
   privateUseExcluded: RateAmounts;
-  /** この年に取得した、事業専用割合が 100% でない固定資産 (購入額の全額が課税仕入に入っているかもしれない) */
+  /**
+   * 事業専用割合が 100% でない固定資産。買った時の仕訳と結び付いているもの (linked) は、家事で使う分を
+   * 課税仕入から除いてある (excluded)。結び付いていないものは、購入額の全額が課税仕入に入っているかもしれない
+   */
   partialUseAssets: PartialUseAsset[];
   /** 税区分が一覧に無い明細の数 (集計に入れていない) */
   unknownTaxCodeLines: number;
@@ -340,12 +344,25 @@ export interface PartialUseAsset {
   name: string;
   businessRatio: number;
   cost: number;
+  /** 買った時の仕訳 (この年の仕訳) と結び付いているか */
+  linked: boolean;
+  /** 課税仕入から除いた家事で使う分 (税込) */
+  excluded: number;
+}
+
+/** 買った時の仕訳と結び付いた、事業専用割合が 100% でない固定資産 (仕訳の id → 資産) */
+export interface AssetPurchase {
+  name: string;
+  accountCode: string;
+  businessRatio: number;
+  cost: number;
 }
 
 /** 仮払消費税・仮受消費税。税抜経理 (消費税を本体と分けて記帳する) の時だけ使う科目 */
 const TAX_EXCLUDED_ACCOUNT_CODES: ReadonlySet<string> = new Set(["151", "251"]);
 
 interface AggregateLine {
+  journal_id?: string | null;
   account_code: string;
   debit_amount: number | null;
   credit_amount: number | null;
@@ -357,6 +374,8 @@ interface AggregateLine {
  *
  * @param businessRatios 家事按分を帳簿に反映した科目 → 事業で使う割合 (0〜100)。
  *   その科目の課税仕入は、事業の分だけを数える
+ * @param assetPurchases 固定資産を買った時の仕訳の id → 資産 (事業専用割合が 100% でないもの)。
+ *   その仕訳の資産の科目の課税仕入は、事業で使う割合の分だけを数える (家事共用資産。消費税法基本通達 11-1-4)
  */
 export function aggregateLines(
   year: number,
@@ -364,10 +383,13 @@ export function aggregateLines(
   categories: AccountCategoryMap,
   journalCount = 0,
   businessRatios: ReadonlyMap<string, number> = new Map(),
+  assetPurchases: ReadonlyMap<string, AssetPurchase> = new Map(),
 ): ConsumptionAggregate {
   const totals = new Map<string, TaxCodeTotal>();
   /** 家事按分のある科目の課税仕入 (科目ごと・税率ごと) */
   const shared = new Map<string, RateAmounts>();
+  /** 家事でも使う固定資産を買った時の課税仕入 (仕訳ごと・税率ごと) */
+  const assetShared = new Map<string, RateAmounts>();
   const agg: ConsumptionAggregate = {
     year,
     byCode: [],
@@ -417,7 +439,12 @@ export function aggregateLines(
       bucket(code, tc.name, tc.sort_order).purchases += net;
       agg.taxablePurchases[rate] += net;
       if (tc.rate === 8 && !tc.reduced) agg.legacy8.purchases += net;
-      if (businessRatios.has(line.account_code)) {
+      const purchase = line.journal_id ? assetPurchases.get(line.journal_id) : undefined;
+      if (purchase && purchase.accountCode === line.account_code) {
+        let a = assetShared.get(line.journal_id as string);
+        if (!a) assetShared.set(line.journal_id as string, (a = { standard: 0, reduced: 0 }));
+        a[rate] += net;
+      } else if (businessRatios.has(line.account_code)) {
         let a = shared.get(line.account_code);
         if (!a) shared.set(line.account_code, (a = { standard: 0, reduced: 0 }));
         a[rate] += net;
@@ -447,6 +474,21 @@ export function aggregateLines(
     }
   }
 
+  // 家事でも使う固定資産は、買った時の課税仕入のうち事業で使う割合の分だけを数える
+  for (const [journalId, amounts] of assetShared) {
+    const p = assetPurchases.get(journalId) as AssetPurchase;
+    const ratio = Math.min(100, Math.max(0, Math.round(p.businessRatio)));
+    let excludedTotal = 0;
+    for (const rate of ["standard", "reduced"] as const) {
+      if (amounts[rate] <= 0) continue;
+      const excluded = amounts[rate] - Math.floor((amounts[rate] * ratio) / 100);
+      agg.taxablePurchases[rate] -= excluded;
+      agg.privateUseExcluded[rate] += excluded;
+      excludedTotal += excluded;
+    }
+    agg.partialUseAssets.push({ name: p.name, businessRatio: ratio, cost: p.cost, linked: true, excluded: excludedTotal });
+  }
+
   agg.byCode = [...totals.values()]
     .filter((t) => t.sales !== 0 || t.purchases !== 0)
     .sort((a, b) => a.sortOrder - b.sortOrder);
@@ -469,7 +511,7 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
   for (let i = 0; i < journalIds.length; i += CHUNK) {
     const { data, error } = await db
       .from("journal_lines")
-      .select("account_code, debit_amount, credit_amount, tax_code")
+      .select("journal_id, account_code, debit_amount, credit_amount, tax_code")
       .in("journal_id", journalIds.slice(i, i + CHUNK));
     if (error) throw error;
     lines.push(...((data as AggregateLine[] | null) ?? []));
@@ -488,19 +530,48 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
     if (a.generated_journal_id) businessRatios.set(a.account_code, Number(a.business_ratio));
   }
 
-  const agg = aggregateLines(year, lines, await loadAccountCategoryMap(), journalIds.length, businessRatios);
-
+  // 家事でも使う固定資産: 買った時の仕訳 (この年のもの) と結び付いていれば、事業で使う割合の分だけを数える
   const { data: assetData, error: assetError } = await db
     .from("fixed_assets")
-    .select("name, business_ratio, acquisition_cost, acquisition_date")
-    .gte("acquisition_date", `${year}-01-01`)
-    .lte("acquisition_date", `${year}-12-31`);
+    .select("name, asset_account_code, business_ratio, acquisition_cost, acquisition_date, purchase_journal_id");
   if (assetError) throw assetError;
-  agg.partialUseAssets = (
-    (assetData as { name: string; business_ratio: number | null; acquisition_cost: number }[] | null) ?? []
-  )
-    .filter((a) => a.business_ratio !== null && Number(a.business_ratio) < 100)
-    .map((a) => ({ name: a.name, businessRatio: Number(a.business_ratio), cost: Number(a.acquisition_cost) || 0 }));
+  type AssetRow = {
+    name: string;
+    asset_account_code: string;
+    business_ratio: number | null;
+    acquisition_cost: number;
+    acquisition_date: string;
+    purchase_journal_id: string | null;
+  };
+  const yearJournals = new Set(journalIds);
+  const partial = ((assetData as AssetRow[] | null) ?? []).filter(
+    (a) => a.business_ratio !== null && Number(a.business_ratio) < 100,
+  );
+  const assetPurchases = new Map<string, AssetPurchase>();
+  for (const a of partial) {
+    if (a.purchase_journal_id && yearJournals.has(a.purchase_journal_id)) {
+      assetPurchases.set(a.purchase_journal_id, {
+        name: a.name,
+        accountCode: a.asset_account_code,
+        businessRatio: Number(a.business_ratio),
+        cost: Number(a.acquisition_cost) || 0,
+      });
+    }
+  }
+
+  const agg = aggregateLines(year, lines, await loadAccountCategoryMap(), journalIds.length, businessRatios, assetPurchases);
+  // この年に取得したのに、買った時の仕訳と結び付いていない資産 (全額が課税仕入に入っているかもしれない)
+  for (const a of partial) {
+    if (assetPurchases.has(a.purchase_journal_id ?? "")) continue;
+    if (!a.acquisition_date.startsWith(`${year}-`)) continue;
+    agg.partialUseAssets.push({
+      name: a.name,
+      businessRatio: Number(a.business_ratio),
+      cost: Number(a.acquisition_cost) || 0,
+      linked: false,
+      excluded: 0,
+    });
+  }
   return agg;
 }
 
@@ -577,13 +648,25 @@ export function aggregateNotes(agg: ConsumptionAggregate, method?: ConsumptionMe
       text: `家事按分で事業主貸へ振り替えた科目は、家事で使う分 (税込 ${privateUse.toLocaleString("ja-JP")} 円) を課税仕入から除いています。`,
     });
   }
-  if (purchasesMatter && agg.partialUseAssets.length > 0) {
-    const names = agg.partialUseAssets.map((a) => `「${a.name}」(事業専用割合 ${a.businessRatio}%)`).join("・");
+  const linkedAssets = agg.partialUseAssets.filter((a) => a.linked && a.excluded > 0);
+  if (purchasesMatter && linkedAssets.length > 0) {
+    const names = linkedAssets
+      .map((a) => `「${a.name}」(事業専用割合 ${a.businessRatio}%・家事の分 ${a.excluded.toLocaleString("ja-JP")} 円)`)
+      .join("・");
+    notes.push({
+      level: "info",
+      text: `家事でも使う固定資産 ${names} は、買った時の課税仕入のうち、家事で使う分を除いています。`,
+    });
+  }
+  const unlinkedAssets = agg.partialUseAssets.filter((a) => !a.linked);
+  if (purchasesMatter && unlinkedAssets.length > 0) {
+    const names = unlinkedAssets.map((a) => `「${a.name}」(事業専用割合 ${a.businessRatio}%)`).join("・");
     notes.push({
       level: "warn",
       text:
         `この年に取得した固定資産 ${names} は、家事でも使う資産です。控除できるのは事業で使う割合の分だけですが、` +
-        "購入の仕訳に課税仕入の税区分が付いていると、全額が課税仕入に入ります (この画面では区別できません)。",
+        "買った時の仕訳と結び付いていないので、その仕訳に課税仕入の税区分が付いていると全額が課税仕入に入ります。" +
+        "固定資産台帳の「直す」で、買った時の仕訳を選んでください。",
     });
   }
   if (purchasesMatter && (agg.taxablePurchases.standard < 0 || agg.taxablePurchases.reduced < 0)) {

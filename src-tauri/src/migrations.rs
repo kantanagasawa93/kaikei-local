@@ -707,3 +707,90 @@ UPDATE tax_returns
        extra_withholding = MAX(0, COALESCE(withholding_total, 0) - COALESCE(
          (SELECT SUM(w.withholding_tax) FROM withholding_slips w WHERE w.year = tax_returns.year), 0));
 "#;
+
+/// v18 (Round 38): 固定資産の補助金・買った時の仕訳 / 公的年金等 / 純損失の繰越し・住宅借入金等特別控除・所得金額調整控除
+///
+/// fixed_assets:
+///   subsidy_amount      — 国庫補助金等のうち、総収入金額に算入しない額 (所得税法 42 条)。
+///                         取得価額からこの額を差し引いた額を基に償却する (補助金の分は経費にならない)
+///   subsidy_name / subsidy_grantor / subsidy_received_on — 補助金の名称・交付した者・交付を受けた日
+///                         (e-Tax の「国庫補助金等の総収入金額不算入に関する明細書」に書く)
+///   purchase_journal_id — 買った時の仕訳。事業で使う割合が 100% でない資産は、消費税の計算で
+///                         その割合の分だけを課税仕入に数える (仕訳と結び付いていないと区別できなかった)
+///
+/// withholding_slips: income_kind に 'pension' (公的年金等の源泉徴収票) を足す。
+///   CHECK 制約は ALTER で変えられないので、表を作り直す (v4 の photo_inbox と同じ手順)。
+///   pension_over_65 — 受け取る人が、その年の 12 月 31 日に 65 歳以上か (公的年金等控除の表が変わる)
+///
+/// tax_returns:
+///   total_income              — 合計所得金額 (繰越損失を差し引く前。基礎控除・配偶者控除の判定に使う)
+///   net_loss                  — その年に生じた純損失のうち、翌年以後に繰り越せる額 (青色申告)
+///   loss_carryforward_used    — 前年以前から繰り越した損失のうち、その年に差し引いた額
+///   loss_carryforward_detail  — 繰越損失の内訳 (JSON: [{ "year": 2024, "available": 300000, "used": 120000 }])
+///   housing_loan_credit_input — 住宅借入金等特別控除の額 (計算明細書・源泉徴収票の控除可能額。利用者が入れる)
+///   housing_loan_credit       — 実際に差し引いた額 (所得税額が上限)
+///   income_adjustment_child   — 所得金額調整控除 (子ども・特別障害者等) の要件に当てはまるか (0/1)
+///   income_adjustment         — 所得金額調整控除額
+///   pension_revenue / pension_income — 公的年金等の収入金額 / 雑所得 (公的年金等控除の後)
+pub const SCHEMA_V18_SQL: &str = r#"
+ALTER TABLE fixed_assets ADD COLUMN subsidy_amount INTEGER DEFAULT 0;
+ALTER TABLE fixed_assets ADD COLUMN subsidy_name TEXT;
+ALTER TABLE fixed_assets ADD COLUMN subsidy_grantor TEXT;
+ALTER TABLE fixed_assets ADD COLUMN subsidy_received_on TEXT;
+ALTER TABLE fixed_assets ADD COLUMN purchase_journal_id TEXT REFERENCES journals(id) ON DELETE SET NULL;
+
+CREATE TABLE withholding_slips_v18 (
+  id TEXT PRIMARY KEY,
+  year INTEGER NOT NULL,
+  payer_name TEXT,
+  payer_address TEXT,
+  payment_amount INTEGER DEFAULT 0,
+  withholding_tax INTEGER DEFAULT 0,
+  social_insurance INTEGER DEFAULT 0,
+  life_insurance_deduction INTEGER DEFAULT 0,
+  earthquake_insurance_deduction INTEGER DEFAULT 0,
+  housing_loan_deduction INTEGER DEFAULT 0,
+  dependents_count INTEGER DEFAULT 0,
+  image_url TEXT,
+  ocr_text TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  income_kind TEXT NOT NULL DEFAULT 'salary'
+    CHECK (income_kind IN ('salary', 'business', 'pension')),
+  shumoku TEXT,
+  pension_over_65 INTEGER DEFAULT 0
+);
+
+INSERT INTO withholding_slips_v18 (
+  id, year, payer_name, payer_address, payment_amount, withholding_tax, social_insurance,
+  life_insurance_deduction, earthquake_insurance_deduction, housing_loan_deduction, dependents_count,
+  image_url, ocr_text, created_at, income_kind, shumoku
+)
+SELECT
+  id, year, payer_name, payer_address, payment_amount, withholding_tax, social_insurance,
+  life_insurance_deduction, earthquake_insurance_deduction, housing_loan_deduction, dependents_count,
+  image_url, ocr_text, created_at, income_kind, shumoku
+FROM withholding_slips;
+
+DROP TABLE withholding_slips;
+ALTER TABLE withholding_slips_v18 RENAME TO withholding_slips;
+
+ALTER TABLE tax_returns ADD COLUMN total_income INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN net_loss INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN loss_carryforward_used INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN loss_carryforward_detail TEXT;
+ALTER TABLE tax_returns ADD COLUMN housing_loan_credit_input INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN housing_loan_credit INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN income_adjustment_child INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN income_adjustment INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN pension_revenue INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN pension_income INTEGER DEFAULT 0;
+
+-- これまでに計算した年分の合計所得金額と、青色申告の純損失 (翌年以後に繰り越せる赤字) を、保存してある額から求める。
+-- 青色申告特別控除は控除前の所得が上限 (古い版で満額のまま保存した行もあるので、ここでも上限を当てる)
+UPDATE tax_returns SET
+  total_income = MAX(0,
+    income_total - MIN(MAX(0, blue_special_deduction), MAX(0, income_total)) + COALESCE(salary_income, 0)),
+  net_loss = CASE WHEN return_type = 'blue' THEN MAX(0,
+    -(income_total - MIN(MAX(0, blue_special_deduction), MAX(0, income_total)) + COALESCE(salary_income, 0)))
+    ELSE 0 END;
+"#;

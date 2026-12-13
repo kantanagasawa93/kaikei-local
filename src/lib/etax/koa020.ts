@@ -1,5 +1,5 @@
 /**
- * 確定申告書 (KOA020) 第一表・第二表 - 令和7年分 (v23.0) の帳票を作る。
+ * 確定申告書 (KOA020) 第一表・第二表・第四表 (損失申告用) - 令和7年分 (v23.0) の帳票を作る。
  *
  * スキーマ: specs/etax/e-tax19/19XMLスキーマ/shotoku/KOA020-023.xsd
  *
@@ -13,13 +13,25 @@
  *   - 年月日・個人番号は、general の名前空間の子に分ける (parts.ts)
  *   - 第二表の繰り返しは、1 枚あたりの行数が決まっている (所得の内訳 4 / 専従者 2 / 社会保険料 3 / 親族 4)。
  *     超える分は次葉 (KOA020-2 をもう 1 つ) に回す
+ *   - 第四表は (一) が KOA020-4、(二) が KOA020-5。申告の種類は第一表と同じ「確定」(損失申告の区分コードは無い)
  */
 
 import type { EtaxContext, WarekiDate } from "./types";
 import { EMBEDDED_FORM_VERSIONS } from "./codes";
 import { type XmlNode, el, elc, ref } from "./xml-builder";
 import { itRef } from "./it-section";
-import { chunk, etaxText, formAttrs, genYymmdd, group, isValidWareki, kojinBango, kubun, yen } from "./parts";
+import {
+  chunk,
+  etaxText,
+  formAttrs,
+  genYymmdd,
+  genYyOfYear,
+  group,
+  isValidWareki,
+  kojinBango,
+  kubun,
+  yen,
+} from "./parts";
 
 // ──────────────────────────────────────────────────────────
 // 第二表 用のサブ構造
@@ -109,7 +121,8 @@ export interface SenjushaInfo {
 /**
  * 確定申告書の入力データ (金額は円単位整数)。
  *
- * 作るのは確定申告 (申告の種類 = 確定) だけ。修正申告・分離課税・損失申告の欄は出していない。
+ * 作るのは確定申告 (申告の種類 = 確定) だけ。修正申告・分離課税の欄は出していない。
+ * 損失申告用 (第四表) は、純損失の年・前の年の損失を差し引く年に、経常所得 (事業・給与・公的年金等) の分だけ出す。
  */
 export interface IncomeReturnData {
   /** 青色 → 第一表「種類」の青色に ○ (ABA00240)。白色は何も付けない */
@@ -135,7 +148,9 @@ export interface IncomeReturnData {
   rishi_shotoku?: number;
   haito_shotoku?: number;
   kyuyo_shotoku?: number;
-  /** 雑所得の計 (⑩ = 公的年金等 + 業務 + その他)。内訳の欄 (⑦〜⑨) は出していない */
+  /** 雑所得のうち公的年金等 (⑦ ABB01060) */
+  koteki_nenkin_shotoku?: number;
+  /** 雑所得の計 (⑩ = 公的年金等 + 業務 + その他)。業務・その他の欄 (⑧・⑨) は出していない */
   zatsu_shotoku?: number;
   soku_jouto_ichiji?: number;
   goukei_shotoku?: number;
@@ -180,9 +195,22 @@ export interface IncomeReturnData {
   kanpu_zeikin?: number;
 
   // その他
+  /** 公的年金等以外の合計所得金額 (ABB00775)。公的年金等の収入がある年だけ */
+  koteki_igai_goukei?: number;
   senjusha_kyuyo?: number;
   aoiro_tokubetsu_kojo?: number;
+  /** 雑所得・一時所得等の源泉徴収税額の合計額 (ABB00810。公的年金等の源泉徴収税額) */
   zatsu_gensen?: number;
+  /** 本年分で差し引く繰越損失額 (ABB00830) */
+  kurikoshi_sonshitsu?: number;
+  /**
+   * 所得金額調整控除の額 (給与所得から差し引いた額)。**XTX には書かない** (給与所得の欄はこれを引いた後の額)。
+   * 第一表の給与の「区分」欄は、利用者が e-Tax で確かめる (辻褄チェックの案内に使う)
+   */
+  shotoku_kingaku_chosei?: number;
+
+  /** 第四表 (損失申告用)。純損失の年・前の年の損失を差し引く年だけ */
+  sonshitsu?: LossReturnData;
 
   /**
    * 還付先の口座。**まだ XTX に出していない** (IT 部の KANPU_KINYUKIKAN と ABB00950 が要る。入力する画面も無い)。
@@ -203,6 +231,31 @@ export interface IncomeReturnData {
   fuyo_shinzoku?: FuyoShinzokuInfo[];
   /** 事業専従者 (ABE00010 繰り返し) */
   senjusha?: SenjushaInfo[];
+}
+
+/** 前の年から繰り越してきた純損失 (青色申告の年に生じたもの) */
+export interface CarriedLossRow {
+  /** 損失の生じた年 (西暦) */
+  year: number;
+  /** 前年分までに引ききれなかった損失額 */
+  available: number;
+  /** 本年分で差し引く損失額 */
+  used: number;
+}
+
+/**
+ * 第四表 (損失申告用) の入力。経常所得 (事業・給与・公的年金等) だけを扱う
+ * (譲渡・一時・山林・退職・株式・先物・雑損失・被災事業用資産・変動所得の欄は出さない)。
+ */
+export interface LossReturnData {
+  /** 経常所得 = 損失額又は所得金額 (損益通算の後。赤字はマイナス)。第一表の合計 (⑫) と同じ */
+  keijo_shotoku: number;
+  /** 翌年以後に繰り越す、青色申告者の損失の金額 (その年の純損失) */
+  aoiro_sonshitsu?: number;
+  /** 前の年から繰り越してきた損失 (3 年前・2 年前・前年。ほかの年は無視する) */
+  carried?: CarriedLossRow[];
+  /** 繰越損失を差し引いた後の所得 (雑損控除・医療費控除・寄附金控除の計算に使う所得金額の合計額) */
+  income_after_carryforward?: number;
 }
 
 /** 第二表 1 枚あたりの行数 (XSD の繰り返し回数) */
@@ -273,7 +326,7 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
     yen("ABB00350", d.rishi_shotoku),
     yen("ABB00360", d.haito_shotoku),
     yen("ABB00370", d.kyuyo_shotoku),
-    group("ABB01050", [yen("ABB01130", d.zatsu_shotoku)]),
+    group("ABB01050", [yen("ABB01060", d.koteki_nenkin_shotoku), yen("ABB01130", d.zatsu_shotoku)]),
     yen("ABB00400", d.soku_jouto_ichiji),
     yen("ABB00410", d.goukei_shotoku),
   ]);
@@ -338,9 +391,11 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
 
   // その他
   const sonota = group("ABB00770", [
+    yen("ABB00775", d.koteki_igai_goukei),
     yen("ABB00790", d.senjusha_kyuyo),
     yen("ABB00800", d.aoiro_tokubetsu_kojo),
     yen("ABB00810", d.zatsu_gensen),
+    yen("ABB00830", d.kurikoshi_sonshitsu),
   ]);
 
   const body = group("ABB00000", [shunyu, shotoku, kojo, zeikin, sonota]);
@@ -514,13 +569,106 @@ function buildKOA020_2(ctx: EtaxContext, d: IncomeReturnData): XmlNode[] {
   return pages;
 }
 
+// ──────────────────────────────────────────────────────────
+// 第四表 (損失申告用)
+// ──────────────────────────────────────────────────────────
+
+/**
+ * 第四表 (一) (KOA020-4): 1. 損失額又は所得金額 / 2. 損益の通算。
+ * 経常所得 (A) だけなので、通算の前後で金額は変わらない (譲渡・一時・山林・退職の欄は空)。
+ */
+function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
+  const header = elc("ABM00000", [
+    ref("ABM00010", "NENBUN"),
+    ref("ABM00020", "SHINKOKU_KBN"),
+    elc("ABM00030", [
+      elc("ABM00040", [ref("ABM00060", "NOZEISHA_ADR")]),
+      itRef(ctx, "ABM00070", "NOZEISHA_NM_KN"),
+      ref("ABM00080", "NOZEISHA_NM"),
+    ]),
+  ]);
+  const a = Math.round(loss.keijo_shotoku);
+  const keijo = (outer: string, inner: string, leaf: string) => elc(outer, [elc(inner, [yen(leaf, a)!])]);
+  const body = elc("ABN00000", [
+    elc("ABN00010", [elc("ABN00020", [yen("ABN00030", a)!])]),
+    elc("ABN00780", [
+      keijo("ABN00790", "ABN00800", "ABN00810"), // 通算前
+      keijo("ABN00910", "ABN00920", "ABN00930"), // 第 1 次通算後
+      keijo("ABN01050", "ABN01060", "ABN01070"), // 第 2 次通算後
+      keijo("ABN01210", "ABN01220", "ABN01230"), // 第 3 次通算後
+      keijo("ABN01370", "ABN01380", "ABN01390"), // 損失額又は所得金額
+      yen("ABN01520", a)!, // 損失額又は所得金額の合計額 (第一表の合計 ⑫ と同じ)
+    ]),
+  ]);
+  return elc("KOA020-4", [header, body], { page: 1 });
+}
+
+/** 繰越損失の年 (A = 3 年前 / B = 2 年前 / C = 前年) ごとの要素名 */
+const CARRY_SLOTS = [
+  // 年分・青色の年、前年分までに引ききれなかった損失額、本年分で差し引く損失額、翌年分以後に繰り越す損失額
+  { offset: 3, year: "ABP00320", blueWrap: "ABP00330", blueYear: "ABP00340", avail: ["ABP00470", "ABP00480", "ABP00490", "ABP00500"], used: ["ABP00840", "ABP00850", "ABP00860", "ABP00870"], rest: null },
+  { offset: 2, year: "ABP00360", blueWrap: "ABP00370", blueYear: "ABP00380", avail: ["ABP00590", "ABP00600", "ABP00610", "ABP00620"], used: ["ABP00960", "ABP00970", "ABP00980", "ABP00990"], rest: ["ABP01210", "ABP01220", "ABP01230", "ABP01240"] },
+  { offset: 1, year: "ABP00400", blueWrap: "ABP00410", blueYear: "ABP00420", avail: ["ABP00710", "ABP00720", "ABP00730", "ABP00740"], used: ["ABP01080", "ABP01090", "ABP01100", "ABP01110"], rest: ["ABP01330", "ABP01340", "ABP01350", "ABP01360"] },
+] as const;
+
+/** 入れ物を 3 段重ねて、いちばん内側に金額を置く */
+function nested(tags: readonly string[], amount: number): XmlNode {
+  let node = yen(tags[tags.length - 1], amount)!;
+  for (let i = tags.length - 2; i >= 0; i--) node = elc(tags[i], [node]);
+  return node;
+}
+
+/**
+ * 第四表 (二) (KOA020-5): 3. 翌年以後に繰り越す損失額 / 4. 繰越損失を差し引く計算。
+ *   (c) 翌年分以後に繰り越す額 = (a) 前年分までに引ききれなかった損失額 − (b) 本年分で差し引く損失額
+ *   3 年前 (A) の残りは繰り越せないので、(c) の欄は B・C だけ (項目の仕様書の計算式)
+ */
+function buildKOA020_5(year: number, loss: LossReturnData): XmlNode {
+  const header = elc("ABO00000", [ref("ABO00010", "NENBUN"), ref("ABO00020", "SHINKOKU_KBN")]);
+  const rows = CARRY_SLOTS.map((slot) => {
+    const row = (loss.carried ?? []).find((c) => c.year === year - slot.offset);
+    const available = Math.max(0, Math.round(row?.available ?? 0));
+    const used = Math.min(available, Math.max(0, Math.round(row?.used ?? 0)));
+    return { slot, origin: year - slot.offset, available, used, present: available > 0 };
+  }).filter((r) => r.present);
+
+  const carryCalc =
+    rows.length > 0
+      ? elc("ABP00310", [
+          ...rows.flatMap((r) => [
+            elc(r.slot.year, genYyOfYear(r.origin)),
+            elc(r.slot.blueWrap, [elc(r.slot.blueYear, genYyOfYear(r.origin))]),
+          ]),
+          elc("ABP00460", rows.map((r) => nested(r.slot.avail, r.available))),
+          elc("ABP00830", rows.map((r) => nested(r.slot.used, r.used))),
+          group("ABP01200", [
+            ...rows.filter((r) => r.slot.rest).map((r) => nested(r.slot.rest!, r.available - r.used)),
+            yen("ABP01445", loss.income_after_carryforward),
+          ]),
+        ])
+      : undefined;
+
+  const aoiro = Math.max(0, Math.round(loss.aoiro_sonshitsu ?? 0));
+  const body = group("ABP00000", [aoiro > 0 ? elc("ABP00010", [yen("ABP00020", aoiro)!]) : undefined, carryCalc]);
+  return elc("KOA020-5", body ? [header, body] : [header], { page: 1 });
+}
+
+/** 第四表を付ける年か (純損失がある・前の年の損失を差し引く) */
+export function needsLossForm(loss: LossReturnData | undefined): loss is LossReturnData {
+  if (!loss) return false;
+  return (loss.aoiro_sonshitsu ?? 0) > 0 || (loss.carried ?? []).some((c) => c.available > 0);
+}
+
 /**
  * KOA020 (申告書) の帳票を返す。RKO0010 (所得税の申告) の XTX に入れる。
  */
 export function buildKOA020Part(ctx: EtaxContext, data: IncomeReturnData): XmlNode {
+  const lossPages = needsLossForm(data.sonshitsu)
+    ? [buildKOA020_4(ctx, data.sonshitsu), buildKOA020_5(ctx.fiscalYear, data.sonshitsu)]
+    : [];
   return elc(
     "KOA020",
-    [buildKOA020_1(ctx, data), ...buildKOA020_2(ctx, data)],
+    [buildKOA020_1(ctx, data), ...buildKOA020_2(ctx, data), ...lossPages],
     formAttrs(ctx, EMBEDDED_FORM_VERSIONS.KOA020, "KOA020")
   );
 }

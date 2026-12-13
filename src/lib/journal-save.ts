@@ -100,6 +100,8 @@ export interface JournalDraft {
   description: string;
   lines: JournalLineDraft[];
   receipt_id?: string | null;
+  /** 決算整理の仕訳 (減価償却など) */
+  is_adjustment?: boolean;
 }
 
 /** 仕訳を新規登録する。失敗したら何も残さずに例外を投げる。 */
@@ -113,6 +115,7 @@ export async function createJournal(draft: JournalDraft): Promise<string> {
     date: draft.date,
     description: draft.description,
     receipt_id: draft.receipt_id ?? null,
+    ...(draft.is_adjustment ? { is_adjustment: 1 } : {}),
   });
   if (headerError) throw headerError;
 

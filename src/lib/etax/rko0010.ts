@@ -14,6 +14,7 @@
  *         <IT>...</IT>
  *         <KOA020 VR="23.0" ...>...</KOA020>  ← 申告書 (必須)
  *         <KOA210 VR="11.0" ...>...</KOA210>  ← 青色決算書 (任意)
+ *         <KOB210 VR="3.0" ...>...</KOB210>   ← 国庫補助金等の明細書 (補助金ごと・任意)
  *       </CONTENTS>
  *     </RKO0010>
  *   </DATA>
@@ -36,6 +37,7 @@ import {
   type BlueReturnData,
   buildKOA210Part,
 } from "./koa210";
+import { type SubsidyStatement, buildKOB210Part } from "./kob210";
 
 /**
  * 所得税申告 (確定申告) データ。青色申告決算書 (blue) は任意 (任意で組み込める)。
@@ -45,6 +47,8 @@ export interface ShotokuShinkokuData {
   income: IncomeReturnData;
   /** 青色申告決算書 (青色申告者のみ) */
   blue?: BlueReturnData;
+  /** 国庫補助金等の総収入金額不算入に関する明細書 (補助金 1 件ごとに 1 枚。白色でも付ける) */
+  subsidies?: SubsidyStatement[];
 }
 
 /**
@@ -63,6 +67,8 @@ export function buildShotokuShinkokuXtx(
   if (data.blue) {
     formParts.push(buildKOA210Part(ctx, data.blue));
   }
+  // 手続きの XSD が決めている順番: KOA020 → … → KOA210 → … → KOB210
+  (data.subsidies ?? []).forEach((s, i) => formParts.push(buildKOB210Part(ctx, s, i + 1)));
 
   const xml = wrapInEnvelope({
     procedureCode,

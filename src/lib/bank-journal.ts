@@ -13,10 +13,17 @@ import { db } from "@/lib/localDb";
 import { findAccountCodeByName, getAccountByCode } from "@/lib/accounts";
 import { findMatchingRule, recordRuleApplication } from "@/lib/auto-rules";
 import { createJournal } from "@/lib/journal-save";
-import { CARD_PAYABLE } from "@/lib/card-settlement";
+import { CARD_PAYABLE, normalizeStatementText } from "@/lib/card-settlement";
+import {
+  createFixedAsset,
+  isFixedAssetAccount,
+  linkPurchaseJournal,
+  purchaseTaxCodeForAssetAccount,
+  type FixedAssetInput,
+} from "@/lib/fixed-assets";
 import { defaultTaxCodeForAccountCode, extractTaxFromIncluded } from "@/lib/tax-classes";
 import type { ParsedTransaction } from "@/lib/csv-import";
-import type { BankAccount, BankTransaction } from "@/types";
+import type { AutoRule, BankAccount, BankTransaction, FixedAsset } from "@/types";
 
 // ---------------------------------------------------------------------------
 // 取り込み
@@ -105,6 +112,67 @@ export async function importBankTransactions(
 // 仕訳化
 // ---------------------------------------------------------------------------
 
+/** 補助金の入金を、台帳の資産の補助金に足す (取得価額から差し引いて償却する額) */
+async function addSubsidyToAsset(
+  subsidy: { assetId: string; name?: string | null; grantor?: string | null },
+  amount: number,
+  date: string,
+): Promise<void> {
+  const { data, error } = await db.from("fixed_assets").select("*").eq("id", subsidy.assetId).single();
+  if (error) throw error;
+  const asset = data as FixedAsset | null;
+  if (!asset) throw new Error("補助金を記録する資産が見つかりません (削除されたかもしれません)");
+  const total = Math.round(Number(asset.subsidy_amount) || 0) + amount;
+  if (total > Math.round(Number(asset.acquisition_cost) || 0)) {
+    throw new Error(`補助金の合計 (${total.toLocaleString("ja-JP")} 円) が「${asset.name}」の取得価額を超えます`);
+  }
+  const { error: updateError } = await db
+    .from("fixed_assets")
+    .update({
+      subsidy_amount: total,
+      subsidy_received_on: date,
+      subsidy_name: (subsidy.name ?? "").trim() || asset.subsidy_name || null,
+      subsidy_grantor: (subsidy.grantor ?? "").trim() || asset.subsidy_grantor || null,
+    })
+    .eq("id", asset.id);
+  if (updateError) throw updateError;
+}
+
+/** 明細の口座・入出金・文字で当たる自動登録ルールを作る (同じ文字・同じ科目のルールが既にあれば作らない) */
+export async function createRuleFromChoice(
+  tx: Pick<BankTransaction, "bank_account_id" | "is_income">,
+  choice: { accountCode: string; accountName: string; taxCode: string },
+  matchText: string,
+): Promise<"created" | "exists"> {
+  const text = matchText.trim();
+  if (!text) throw new Error("ルールの文字を入れてください");
+  const { data, error } = await db.from("auto_rules").select("id, match_text, account_code, bank_account_id, is_income");
+  if (error) throw error;
+  const key = normalizeStatementText(text);
+  const exists = ((data as Pick<AutoRule, "id" | "match_text" | "account_code" | "bank_account_id" | "is_income">[] | null) ?? []).some(
+    (r) =>
+      normalizeStatementText(r.match_text ?? "") === key &&
+      r.account_code === choice.accountCode &&
+      (r.bank_account_id ?? null) === (tx.bank_account_id ?? null) &&
+      (r.is_income === null || r.is_income === undefined || Boolean(r.is_income) === Boolean(tx.is_income)),
+  );
+  if (exists) return "exists";
+  const { error: insertError } = await db.from("auto_rules").insert({
+    bank_account_id: tx.bank_account_id ?? null,
+    is_income: Boolean(tx.is_income) ? 1 : 0,
+    match_text: text,
+    match_type: "contains",
+    priority: 50,
+    action_type: "suggest_journal",
+    account_code: choice.accountCode,
+    account_name: choice.accountName,
+    tax_code: choice.taxCode || null,
+    partner_id: null,
+  });
+  if (insertError) throw insertError;
+  return "created";
+}
+
 const inFlight = new Set<string>();
 
 /** 明細の相手科目: カード明細は未払金、それ以外 (銀行) は普通預金。 */
@@ -115,6 +183,143 @@ export function counterAccountOf(account: Pick<BankAccount, "account_type"> | un
   return account?.account_type === "bank" || !account
     ? { code: "110", name: "普通預金" }
     : { code: "210", name: "未払金" };
+}
+
+// ---------------------------------------------------------------------------
+// 科目の候補 (仕訳にする前に、画面で見せて選び直してもらう)
+// ---------------------------------------------------------------------------
+
+/** 明細の科目をどこから決めたか */
+export type JournalChoiceSource = "rule" | "category" | "income" | "subsidy" | "card_refund" | "default";
+
+export interface JournalChoice {
+  accountCode: string;
+  accountName: string;
+  taxCode: string;
+  source: JournalChoiceSource;
+  /** source = rule の時のルール */
+  rule?: Pick<AutoRule, "id" | "match_text"> | null;
+}
+
+/**
+ * 科目に合わせた税区分の既定 (明細の向き込み)。
+ * 固定資産を買った (出金) 時は課税仕入 (土地は非課税)。資産の科目への入金 (補助金・敷金の返金など) は対象外。
+ * それ以外は科目の既定 (経費は課税仕入 10%、売上高は課税売上 10%、資産・負債・資本は対象外 など)。
+ */
+export function taxCodeForBankChoice(accountCode: string, isIncome: boolean): string {
+  if (isFixedAssetAccount(accountCode)) return isIncome ? "OUT" : purchaseTaxCodeForAssetAccount(accountCode);
+  return defaultTaxCodeForAccountCode(accountCode);
+}
+
+/**
+ * 補助金・助成金・給付金らしい入金の摘要か (文字だけの推定)。
+ * 補助金は売上ではなく、消費税は不課税。売上高 (課税売上 10%) のまま仕訳すると、消費税を余計に納めることになる。
+ * 「次世代自動車」は、電気自動車などの購入補助金 (CEV 補助金) を交付する団体の名前に入る語
+ */
+const SUBSIDY_WORDS = [
+  "補助金",
+  "ホジヨキン",
+  "助成金",
+  "ジヨセイキン",
+  "給付金",
+  "キユウフキン",
+  "交付金",
+  "コウフキン",
+  "次世代自動車",
+  "ジセダイジドウシヤ",
+].map(normalizeStatementText);
+
+export function looksLikeSubsidyText(description: string | null | undefined): boolean {
+  const text = normalizeStatementText(description ?? "");
+  return text !== "" && SUBSIDY_WORDS.some((w) => text.includes(w));
+}
+
+/**
+ * ルールが無い時の科目 (純関数)。
+ *   入金: 銀行口座は売上高 (摘要が補助金らしい時は雑収入・不課税) /
+ *         カードの明細は返金なので雑費 (経費から差し引く。買った時の科目を選んでもらう)
+ *   出金: 明細の分類 (CSV の「カテゴリ」など) から引ければその科目、無ければ雑費
+ */
+export function fallbackJournalChoice(
+  tx: Pick<BankTransaction, "is_income" | "category"> & { description?: string | null },
+  account: Pick<BankAccount, "account_type"> | undefined,
+): JournalChoice {
+  const isIncome = Boolean(tx.is_income);
+  const pick = (code: string, source: JournalChoiceSource): JournalChoice => ({
+    accountCode: code,
+    accountName: getAccountByCode(code)?.name ?? code,
+    taxCode: taxCodeForBankChoice(code, isIncome),
+    source,
+  });
+  if (isIncome) {
+    if (account?.account_type === "credit_card") return pick("699", "card_refund");
+    // 車などを買うための補助金なら、画面で資産の科目を選び直してもらう (台帳の資産の補助金として記録する)
+    if (looksLikeSubsidyText(tx.description)) return { ...pick("410", "subsidy"), taxCode: "NT" };
+    return pick("400", "income");
+  }
+  const byCategory = tx.category ? findAccountCodeByName(tx.category) : null;
+  return byCategory ? pick(byCategory, "category") : pick("699", "default");
+}
+
+/** 明細を仕訳にする時の科目の候補 (自動登録ルール → 明細の分類 → 既定) */
+export async function suggestJournalChoice(
+  tx: BankTransaction,
+  account: Pick<BankAccount, "account_type"> | undefined,
+): Promise<JournalChoice> {
+  const matched = await findMatchingRule(tx);
+  if (matched && matched.action_type !== "ignore" && matched.account_code) {
+    const code = matched.account_code;
+    return {
+      accountCode: code,
+      accountName: matched.account_name || getAccountByCode(code)?.name || code,
+      taxCode: matched.tax_code || taxCodeForBankChoice(code, Boolean(tx.is_income)),
+      source: "rule",
+      rule: { id: matched.id, match_text: matched.match_text },
+    };
+  }
+  return fallbackJournalChoice(tx, account);
+}
+
+/**
+ * 自動登録ルールの文字の候補: 摘要から、振込・振替などの取引の種類の語と数字を外したもの (純関数)。
+ * 銀行の摘要は「振込 ﾃｽﾄｼﾖｳｼﾞ (ｶ」「口座振替 ﾃﾞﾝｷﾘﾖｳｷﾝ 0612」のように、種類の語・日付・番号が付く。
+ */
+export function ruleTextFromDescription(description: string): string {
+  const normalized = normalizeStatementText(description);
+  const stripped = normalized
+    .replace(/^(振込|フリコミ|振替|フリカエ|口座振替|コウザフリカエ|自動振替|ジドウフリカエ|入金|ニユウキン|ニュウキン|デビツト|デビット|IB|ネツト|ネット)+/u, "")
+    .replace(/[0-9０-９/／.\-ー:：]+$/u, "")
+    .replace(/^[0-9０-９/／.\-:：]+/u, "")
+    .trim();
+  return stripped.length >= 2 ? stripped : normalized;
+}
+
+/** 固定資産を買った明細: 台帳の資産と結び付ける / 新しく登録する */
+export type FixedAssetAction =
+  | { kind: "link"; assetId: string }
+  | {
+      kind: "create";
+      input: Omit<FixedAssetInput, "acquisition_date" | "acquisition_cost" | "asset_account_code" | "purchase_journal_id">;
+    };
+
+export interface JournalizeOptions {
+  asCardSettlement?: boolean;
+  /**
+   * 利用者が選んだ科目・税区分・摘要 (無ければ自動の候補で仕訳する)。
+   * ruleId: 画面で最初に出した候補が自動登録ルールのものだった時、そのルール。ルールの科目のまま仕訳したら「採用」、
+   * 選び直したら「却下」として記録する (ルールの正答率)
+   */
+  choice?: {
+    accountCode: string;
+    accountName: string;
+    taxCode: string;
+    description?: string;
+    ruleId?: string | null;
+  } | null;
+  /** 固定資産の科目で出金を仕訳する時 */
+  fixedAsset?: FixedAssetAction | null;
+  /** 固定資産の科目で入金を仕訳する時: 台帳の資産の補助金として記録する */
+  subsidy?: { assetId: string; name?: string | null; grantor?: string | null } | null;
 }
 
 export class BankTxAlreadyHandledError extends Error {
@@ -133,7 +338,7 @@ export class BankTxAlreadyHandledError extends Error {
 export async function journalizeBankTransaction(
   tx: BankTransaction,
   account: Pick<BankAccount, "account_type"> | undefined,
-  opts: { asCardSettlement?: boolean } = {},
+  opts: JournalizeOptions = {},
 ): Promise<string> {
   if (opts.asCardSettlement) {
     if (Boolean(tx.is_income)) throw new Error("入金の明細は、カードの引き落としにできません");
@@ -158,29 +363,50 @@ export async function journalizeBankTransaction(
     const amount = Math.abs(Math.round(tx.amount));
     if (amount === 0) throw new Error("金額が 0 円の明細は仕訳にできません");
     // カードの引き落としは、自動登録ルールの科目を使わない (ルールが経費の科目を指していても未払金にする)
-    const matched = opts.asCardSettlement ? null : await findMatchingRule(tx);
+    const matched = opts.asCardSettlement || opts.choice ? null : await findMatchingRule(tx);
     const isIncome = Boolean(tx.is_income);
     const counter = counterAccountOf(account);
 
     let code: string;
     let name: string;
+    let taxCode: string;
     if (opts.asCardSettlement) {
       code = CARD_PAYABLE.code;
       name = getAccountByCode(code)?.name ?? CARD_PAYABLE.name;
+      // カードの引き落としは買い物ではない (課税仕入はカードで使った時の仕訳の側) ので対象外
+      taxCode = "OUT";
+    } else if (opts.choice) {
+      code = opts.choice.accountCode;
+      name = opts.choice.accountName || getAccountByCode(code)?.name || code;
+      taxCode = opts.choice.taxCode || taxCodeForBankChoice(code, isIncome);
     } else if (matched && matched.action_type !== "ignore" && matched.account_code) {
       code = matched.account_code;
       name = matched.account_name || getAccountByCode(code)?.name || code;
-    } else if (isIncome) {
-      code = "400";
-      name = getAccountByCode("400")?.name ?? "売上高";
+      // 税区分: ルールの指定 > 科目の既定 (租税公課は対象外、保険料は非課税 など)
+      taxCode = matched.tax_code || taxCodeForBankChoice(code, isIncome);
     } else {
-      const byCategory = tx.category ? findAccountCodeByName(tx.category) : null;
-      code = byCategory ?? "699";
-      name = getAccountByCode(code)?.name ?? "雑費";
+      const fb = fallbackJournalChoice(tx, account);
+      code = fb.accountCode;
+      name = fb.accountName;
+      taxCode = fb.taxCode;
     }
-    // 税区分: ルールの指定 > 科目の既定 (租税公課は対象外、保険料は非課税 など)。
-    // カードの引き落としは買い物ではない (課税仕入はカードで使った時の仕訳の側) ので対象外
-    const taxCode = opts.asCardSettlement ? "OUT" : matched?.tax_code || defaultTaxCodeForAccountCode(code);
+    if (code === counter.code) throw new Error(`相手の科目 (${counter.name}) と同じ科目は選べません`);
+    // 画面でルールの候補を出していた時: ルールの科目のままなら採用 (ルールの取引先も付ける)、選び直したら却下
+    let suggestedRule: { id: string; accepted: boolean; partnerId: string | null } | null = null;
+    if (opts.choice?.ruleId) {
+      const { data: ruleRow } = await db.from("auto_rules").select("*").eq("id", opts.choice.ruleId).single();
+      const r = ruleRow as AutoRule | null;
+      if (r) {
+        const accepted = r.account_code === code;
+        suggestedRule = { id: r.id, accepted, partnerId: accepted ? (r.partner_id ?? null) : null };
+      }
+    }
+    if (opts.fixedAsset && (isIncome || !isFixedAssetAccount(code))) {
+      throw new Error("固定資産の台帳に結び付けられるのは、固定資産の科目で仕訳する出金だけです");
+    }
+    if (opts.subsidy && (!isIncome || !isFixedAssetAccount(code))) {
+      throw new Error("補助金として記録できるのは、固定資産の科目で仕訳する入金だけです");
+    }
     const taxAmount = extractTaxFromIncluded(amount, taxCode);
 
     const main = {
@@ -190,7 +416,7 @@ export async function journalizeBankTransaction(
       credit_amount: isIncome ? amount : 0,
       tax_code: taxCode,
       tax_amount: taxAmount,
-      partner_id: matched?.partner_id ?? null,
+      partner_id: matched?.partner_id ?? suggestedRule?.partnerId ?? null,
       memo: null,
     };
     const other = {
@@ -205,7 +431,7 @@ export async function journalizeBankTransaction(
     };
     const journalId = await createJournal({
       date: tx.date,
-      description: tx.description,
+      description: (opts.choice?.description ?? "").trim() || tx.description,
       lines: isIncome ? [other, main] : [main, other],
     });
 
@@ -219,10 +445,31 @@ export async function journalizeBankTransaction(
       throw linkError;
     }
 
+    // 固定資産の台帳・補助金。失敗したら仕訳も明細の状態も戻す (台帳に無い固定資産の仕訳を残さない)
+    try {
+      if (opts.fixedAsset?.kind === "link") {
+        await linkPurchaseJournal(opts.fixedAsset.assetId, journalId);
+      } else if (opts.fixedAsset?.kind === "create") {
+        await createFixedAsset({
+          ...opts.fixedAsset.input,
+          asset_account_code: code,
+          acquisition_date: tx.date,
+          acquisition_cost: amount,
+          purchase_journal_id: journalId,
+        });
+      }
+      if (opts.subsidy) await addSubsidyToAsset(opts.subsidy, amount, tx.date);
+    } catch (e) {
+      await db.from("bank_transactions").update({ status: "unmatched", journal_id: null }).eq("id", tx.id);
+      await db.from("journals").delete().eq("id", journalId);
+      throw e;
+    }
+
     // ルール採用履歴 (失敗しても仕訳は出来ているので握る)
-    if (matched) {
+    const applied = matched ? { id: matched.id, accepted: true } : suggestedRule;
+    if (applied) {
       try {
-        await recordRuleApplication(matched.id, tx.id, true);
+        await recordRuleApplication(applied.id, tx.id, applied.accepted);
       } catch {
         /* 統計だけの記録 */
       }

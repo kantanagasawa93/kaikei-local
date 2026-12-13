@@ -657,20 +657,24 @@ export function PaymentSourceTab({
           </CardHeader>
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">
-              銀行口座の明細のうち、摘要からカードの引き落としと読めたものを、経費の科目で仕訳しています。
+              銀行口座の明細と仕訳帳の仕訳のうち、摘要からカードの引き落としと読めたものを、経費の科目で仕訳しています。
               カードで使った分を領収書やカードの明細で記帳していれば、同じ支払いが経費に 2 回入っています。
               引き落としは「未払金の支払い」(借方 未払金 / 貸方 普通預金) にします。カードの引き落としでないものは、そのままで構いません。
             </p>
             <ul className="divide-y divide-border">
               {settlements.map((item) => (
-                <li key={item.tx.id} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 py-2 text-sm">
+                <li key={item.journalId} className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2 py-2 text-sm">
                   <div className="min-w-0 flex-1 space-y-1">
                     <p className="font-medium tabular-nums">
-                      {item.tx.date}・{yen(item.amount)}
-                      {item.account && <span className="ml-2 font-normal text-muted-foreground">{item.account.name}</span>}
+                      {item.date}・{yen(item.amount)}
+                      {item.account ? (
+                        <span className="ml-2 font-normal text-muted-foreground">{item.account.name}</span>
+                      ) : (
+                        <span className="ml-2 font-normal text-muted-foreground">仕訳帳で入れた仕訳</span>
+                      )}
                     </p>
                     <p className="text-xs text-muted-foreground [overflow-wrap:anywhere] [word-break:break-word]">
-                      {item.tx.description}（いまの科目: {item.accountNames.join("・")}）{" "}
+                      {item.description}（いまの科目: {item.accountNames.join("・")}）{" "}
                       <Link
                         href={`/journals/edit/?id=${item.journalId}`}
                         className="whitespace-nowrap text-primary underline-offset-4 hover:underline"

@@ -40,8 +40,8 @@ import {
   type ReceiptJournalRef,
 } from "@/lib/statement-receipt-match";
 import { ReceiptPreviewDialog } from "@/components/review/ReceiptPreviewDialog";
+import { JournalizeDialog } from "@/components/transactions/JournalizeDialog";
 import { looksLikeCardSettlement } from "@/lib/card-settlement";
-import { confirmDialog } from "@/lib/confirm";
 import type { BankAccount, BankTransaction } from "@/types";
 
 export default function TransactionsPage() {
@@ -53,6 +53,8 @@ export default function TransactionsPage() {
   const [monthFilter, setMonthFilter] = useState("");
   // 仕訳作成の二重押し防止 (明細 id 単位)
   const busyIds = useRef<Set<string>>(new Set());
+  /** 科目を選んで仕訳にする明細 (ダイアログ) */
+  const [journalizing, setJournalizing] = useState<BankTransaction | null>(null);
   // Round 36: 同じ支払いと思われる領収書の仕訳 (未処理の明細 id → 領収書の仕訳)
   const [candidates, setCandidates] = useState<Map<string, ReceiptJournalRef>>(new Map());
   // Round 36: 領収書の仕訳に結び付けてある明細 (明細 id → その仕訳)
@@ -112,12 +114,22 @@ export default function TransactionsPage() {
     setParsedData(result.transactions);
 
     const encLabel = result.encoding === "shift_jis" ? " [Shift_JIS 自動変換]" : "";
+    const skippedNote =
+      result.skippedRows > 0
+        ? ` 日付か金額を読めなかった ${result.skippedRows} 行は取り込みません (CSV の該当の行を確かめてください)。`
+        : "";
     if (result.transactions.length === 0) {
-      toast.error("CSV を解釈できませんでした。対応銀行の形式か確認してください。");
+      toast.error(
+        result.skippedRows > 0
+          ? `CSV の ${result.skippedRows} 行とも、日付か金額を読めませんでした。`
+          : "CSV を解釈できませんでした。日付・摘要・金額の列がある CSV か確かめてください。",
+      );
     } else if (result.fallback) {
       toast.info(
-        `汎用パーサで ${result.transactions.length} 件を読み込みました${encLabel}。銀行自動判別に失敗したので取引先名が一部崩れる可能性があります。`
+        `列の名前から判別して ${result.transactions.length} 件を読み込みました${encLabel}。入金・出金の向きと金額を、取り込む前に確かめてください。${skippedNote}`
       );
+    } else if (result.skippedRows > 0) {
+      toast.info(`${result.bankName} として ${result.transactions.length} 件を読み込みました${encLabel}。${skippedNote}`);
     } else {
       toast.success(
         `${result.bankName} として ${result.transactions.length} 件を読み込みました${encLabel}。`
@@ -144,23 +156,14 @@ export default function TransactionsPage() {
     }
   }
 
-  async function handleCreateJournal(transaction: BankTransaction, opts: { asCardSettlement?: boolean } = {}) {
+  /** カードの引き落とし: 未払金の支払いとして、科目を選ばずに仕訳する (ほかの明細は JournalizeDialog で科目を選ぶ) */
+  async function handleSettleCard(transaction: BankTransaction) {
     if (busyIds.current.has(transaction.id)) return;
     const account = bankAccounts.find((a) => a.id === transaction.bank_account_id);
-    // カードの引き落としを経費で仕訳すると、カードで使った分 (領収書・カードの明細) と二重になる
-    if (!opts.asCardSettlement && looksLikeCardSettlement(transaction, account)) {
-      const ok = await confirmDialog(
-        "この明細はカードの引き落としに見えます。カードで使った分は、領収書やカードの明細で経費になっているので、" +
-          "ここで経費として仕訳すると二重に計上されます。\n\nカードの引き落としなら、「未払金の支払いとして仕訳」を押してください。" +
-          "カードの引き落としではない時だけ、経費として仕訳します。",
-        "経費として仕訳しますか？",
-      );
-      if (!ok) return;
-    }
     busyIds.current.add(transaction.id);
     try {
-      await journalizeBankTransaction(transaction, account, opts);
-      if (opts.asCardSettlement) toast.success("未払金の支払い (カードの引き落とし) として仕訳しました");
+      await journalizeBankTransaction(transaction, account, { asCardSettlement: true });
+      toast.success("未払金の支払い (カードの引き落とし) として仕訳しました");
     } catch (e) {
       if (e instanceof BankTxAlreadyHandledError) toast.info(e.message);
       else toast.error(`仕訳を作成できませんでした: ${(e as Error)?.message || String(e)}`);
@@ -389,7 +392,7 @@ export default function TransactionsPage() {
                             size="sm"
                             variant="outline"
                             className="h-6 bg-background text-xs"
-                            onClick={() => handleCreateJournal(t, { asCardSettlement: true })}
+                            onClick={() => handleSettleCard(t)}
                           >
                             <CreditCard className="h-3 w-3 mr-1" />
                             未払金の支払いとして仕訳
@@ -453,8 +456,9 @@ export default function TransactionsPage() {
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => handleCreateJournal(t)}
+                            onClick={() => setJournalizing(t)}
                             className="h-7 text-xs"
+                            title="科目を確かめて仕訳にする"
                           >
                             <Check className="h-3 w-3 mr-1" />
                             仕訳
@@ -491,6 +495,20 @@ export default function TransactionsPage() {
           </CardContent>
         </Card>
       )}
+
+      <JournalizeDialog
+        tx={journalizing}
+        account={journalizing ? bankAccounts.find((a) => a.id === journalizing.bank_account_id) : undefined}
+        receiptHint={(() => {
+          const c = journalizing ? candidates.get(journalizing.id) : undefined;
+          return c ? `${c.date} ${c.description}` : null;
+        })()}
+        onClose={() => setJournalizing(null)}
+        onDone={() => {
+          setJournalizing(null);
+          void loadTransactions();
+        }}
+      />
 
       <ReceiptPreviewDialog
         receiptId={preview?.receiptId ?? null}

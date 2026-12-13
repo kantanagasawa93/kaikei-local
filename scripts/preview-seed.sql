@@ -10,7 +10,9 @@
 --   - 支払方法の印字 (クレジット・お預り・交通系 IC・カードの売上票・案内の定型文)
 --   - 口座・カードの明細 (長い摘要 / 同じ支払いの領収書がある明細 / 明細と領収書の両方から作った仕訳 /
 --     カードの引き落とし / 通帳の ATM 引き出し)
---   - 源泉徴収票 (給与・事業の報酬 / 長い支払者名 / 所在地なし / 報酬らしい「給与」)
+--   - 源泉徴収票 (給与・事業の報酬・公的年金等 / 長い支払者名 / 所在地なし / 報酬らしい「給与」)
+--   - 固定資産 (補助金・長い資産名・買った時の仕訳との結び付き) / 自動登録ルール (見直したほうがよいもの) /
+--     前の年の赤字 (純損失の繰越し)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -181,5 +183,41 @@ INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amo
  ('cs4a', 'cs4', '110', '普通預金',      12, 0, 'OUT', 0), ('cs4b', 'cs4', '420', '受取利息', 0,      12, 'EXM',       0),
  ('cs5a', 'cs5', '607', '接待交際費',  3240, 0, 'P08R', 240), ('cs5b', 'cs5', '100', '現金',  0,    3240, 'OUT',       0),
  ('cs6a', 'cs6', '620', '新聞図書費',  1080, 0, 'P08',   80), ('cs6b', 'cs6', '100', '現金',  0,    1080, 'OUT',       0);
+
+-- 固定資産・補助金・公的年金等・自動登録ルール・前の年の赤字。
+--   bt12: 車の代金 (未処理) → 明細取込で「車両運搬具」を選ぶと、台帳に登録する欄が出る
+--   bt13: 補助金の入金 (未処理) → 資産の科目を選ぶと、台帳の資産の補助金として記録する欄が出る
+--   fa1: 補助金を受けて買った架空の乗用車 (長い名前・事業専用割合 80%・買った時の仕訳 fj1 と結び付き済み)
+--   fa2: 台帳にだけある資産 (買った時の仕訳と結び付いていない → 台帳と帳簿の照合の注意)
+--   ws4: 公的年金等 (65 歳以上) → 確定申告の計算で公的年金等控除・給与と年金の所得金額調整控除が出る
+--   rule-*: 自動登録ルール (よく当たる・半年使われていない・同じ条件・正答率が低い・科目表に無い科目)
+--   tr-2024: 2024 年分は青色申告の赤字 → 2025 年分の確定申告で「前の年から繰り越した赤字」に出る
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('fj1', '2026-06-17', '架空自動車販売 乗用車の購入 (とても長い摘要の例: 車両本体・付属品・登録費用を含む)', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('fl1', 'fj1', '162', '車両運搬具', 4400000, 0, 'P10', 400000), ('fl1c', 'fj1', '110', '普通預金', 0, 4400000, 'OUT', 0);
+INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years, depreciation_method,
+  business_ratio, subsidy_amount, subsidy_name, subsidy_grantor, subsidy_received_on, purchase_journal_id) VALUES
+ ('fa1', '乗用車 (架空モデル ロングレンジ 四輪駆動 とても長い資産名の例)', '162', '2026-06-17', 4400000, 6, 'straight_line',
+  80, 500000, '架空の電気自動車導入補助金', '架空振興センター', '2026-10-01', 'fj1'),
+ ('fa2', 'ノートパソコン (架空)', '163', '2026-03-10', 330000, 4, 'straight_line', 100, 0, NULL, NULL, NULL, NULL);
+INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, journal_id, status) VALUES
+ ('bt12', 'ba-bank', '2026-11-20', 'ﾌﾘｺﾐ ｶｸｳｼﾞﾄﾞｳｼﾔﾊﾝﾊﾞｲ(ｶ', 2750000, 0, NULL, 'unmatched'),
+ ('bt13', 'ba-bank', '2026-12-01', 'ﾌﾘｺﾐ ｶｸｳｼﾝｺｳｾﾝﾀ- ﾎｼﾞﾖｷﾝ', 300000, 1, NULL, 'unmatched');
+
+INSERT INTO withholding_slips (id, year, income_kind, shumoku, payer_name, payer_address, payment_amount, withholding_tax, social_insurance, pension_over_65) VALUES
+ ('ws4', 2025, 'pension', '老齢年金', '架空年金機構', '東京都千代田区千代田1-1-1', 1980000, 18000, 62000, 1);
+
+INSERT INTO auto_rules (id, bank_account_id, is_income, match_text, match_type, priority, action_type, account_code, account_name, tax_code,
+  applied_count, accepted_count, is_enabled, created_at) VALUES
+ ('rule-card', 'ba-bank', 0, 'カクウカード', 'contains', 50, 'suggest_journal', '210', '未払金', 'OUT', 3, 3, 1, '2025-01-10 09:00:00'),
+ ('rule-old', NULL, NULL, 'カイヤクシタサブスク', 'contains', 0, 'suggest_journal', '605', '通信費', 'P10', 0, 0, 1, '2025-01-10 09:00:00'),
+ ('rule-dup', 'ba-bank', 0, 'ｶｸｳｶｰﾄﾞ', 'contains', 10, 'suggest_journal', '210', '未払金', 'OUT', 0, 0, 1, '2025-02-10 09:00:00'),
+ ('rule-bad', NULL, NULL, 'フードマート', 'contains', 0, 'suggest_journal', '607', '接待交際費', 'P10', 5, 1, 1, '2025-01-10 09:00:00'),
+ ('rule-gone', NULL, NULL, 'カクウスイサン', 'contains', 0, 'suggest_journal', 'A999', '削除した科目 (他社ソフトから取り込んだとても長い科目名の例)', 'P10', 0, 0, 1, '2025-01-10 09:00:00');
+
+INSERT INTO tax_returns (id, year, return_type, status, revenue_total, expense_total, income_total, blue_special_deduction,
+  total_income, net_loss, basic_deduction, taxable_income, income_tax, reconstruction_tax, withholding_total, tax_due) VALUES
+ ('tr-2024', 2024, 'blue', 'calculated', 1800000, 2600000, -800000, 0, 0, 800000, 480000, 0, 0, 0, 0, 0);
 
 COMMIT;

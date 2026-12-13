@@ -121,6 +121,74 @@ export function calculateSalaryIncome(revenue: number, year: number): number {
   return Math.min(x - 690_000, byFormula());
 }
 
+/**
+ * 公的年金等に係る雑所得 (公的年金等控除の後)。国税庁タックスアンサー No.1600 (令和8年4月1日現在法令等) の
+ * 「公的年金等に係る雑所得の速算表 (令和2年分以後)」。
+ *
+ *   revenue     公的年金等の収入金額の合計額 (公的年金等の源泉徴収票の支払金額の合計)
+ *   over65      受け取る人が、その年の 12 月 31 日に 65 歳以上か
+ *   otherIncome 公的年金等に係る雑所得以外の合計所得金額。1,000 万円を超えると控除が 10 万円、
+ *               2,000 万円を超えると 20 万円少なくなる
+ *
+ *   収入金額               65 歳未満            65 歳以上
+ *   〜 130 万円未満        収入 − 60 万円       (330 万円未満まで) 収入 − 110 万円
+ *   〜 410 万円未満        収入 × 0.75 − 27.5 万円
+ *   〜 770 万円未満        収入 × 0.85 − 68.5 万円
+ *   〜 1,000 万円未満      収入 × 0.95 − 145.5 万円
+ *   1,000 万円以上         収入 − 195.5 万円
+ *   (控除額は otherIncome の区分に応じて 10 万円・20 万円ずつ少ない。0 未満は 0)
+ *
+ * 割合を掛けた額の 1 円未満は切り捨てる (所得を整数にする)。0.75 などを浮動小数で掛けない
+ */
+export function calculatePensionIncome(revenue: number, over65: boolean, otherIncome: number): number {
+  const x = Math.max(0, Math.floor(revenue || 0));
+  const cut = otherIncome > 20_000_000 ? 200_000 : otherIncome > 10_000_000 ? 100_000 : 0;
+  if (x < 1_300_000 || (over65 && x < 3_300_000)) {
+    return Math.max(0, x - ((over65 ? 1_100_000 : 600_000) - cut));
+  }
+  if (x < 4_100_000) return Math.floor((x * 75) / 100) - (275_000 - cut);
+  if (x < 7_700_000) return Math.floor((x * 85) / 100) - (685_000 - cut);
+  if (x < 10_000_000) return Math.floor((x * 95) / 100) - (1_455_000 - cut);
+  return x - (1_955_000 - cut);
+}
+
+/** 所得金額調整控除が関わる給与の収入 (これを超えると、子ども・特別障害者等の要件に当てはまる人は控除を受けられる) */
+export const INCOME_ADJUSTMENT_SALARY_THRESHOLD = 8_500_000;
+
+/**
+ * 所得金額調整控除 (子ども・特別障害者等を有する者等)。国税庁タックスアンサー No.1411。
+ *   {給与等の収入金額 (1,000 万円超は 1,000 万円) − 850 万円} × 10% (1 円未満の端数は切り上げ。最大 15 万円)
+ * 要件 (本人が特別障害者 / 23 歳未満の扶養親族がいる / 特別障害者の同一生計配偶者・扶養親族がいる) は、
+ * 呼ぶ側が確かめる
+ */
+export function incomeAdjustmentForChildren(salaryRevenue: number): number {
+  const x = Math.max(0, Math.floor(salaryRevenue || 0));
+  if (x <= INCOME_ADJUSTMENT_SALARY_THRESHOLD) return 0;
+  return Math.ceil((Math.min(x, 10_000_000) - INCOME_ADJUSTMENT_SALARY_THRESHOLD) / 10);
+}
+
+/**
+ * 所得金額調整控除 (給与所得と年金所得の双方を有する者)。国税庁タックスアンサー No.1411。
+ *   {給与所得控除後の給与等の金額 (10 万円超は 10 万円) + 公的年金等に係る雑所得の金額 (10 万円超は 10 万円)} − 10 万円
+ * 両方がある時だけ (どちらかが 0 なら控除は無い)
+ */
+export function incomeAdjustmentForPension(salaryAfterDeduction: number, pensionIncome: number): number {
+  if (!(salaryAfterDeduction > 0) || !(pensionIncome > 0)) return 0;
+  return Math.max(0, Math.min(salaryAfterDeduction, 100_000) + Math.min(pensionIncome, 100_000) - 100_000);
+}
+
+/**
+ * 配偶者控除・配偶者特別控除の上限 (本人の合計所得金額で決まる)。70 歳以上の配偶者 (老人控除対象配偶者) の
+ * 配偶者控除の額を上限に使う: 900 万円以下 48 万円 / 950 万円以下 32 万円 / 1,000 万円以下 16 万円 /
+ * 1,000 万円超は受けられない
+ */
+export function spouseDeductionCap(totalIncome: number): number {
+  if (totalIncome > 10_000_000) return 0;
+  if (totalIncome > 9_500_000) return 160_000;
+  if (totalIncome > 9_000_000) return 320_000;
+  return 480_000;
+}
+
 /** 給与所得控除の額 (給与の収入 − 給与所得) */
 export function salaryDeductionOf(revenue: number, year: number): number {
   const x = Math.max(0, Math.floor(revenue || 0));

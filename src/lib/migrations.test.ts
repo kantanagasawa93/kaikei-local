@@ -181,3 +181,43 @@ describe("DB マイグレーション v17 (給与所得のある年の申告)", 
     raw.close();
   });
 });
+
+describe("DB マイグレーション v18 (固定資産の補助金・公的年金等・純損失の繰越し)", () => {
+  it("源泉徴収票を作り直しても中身は残り、「公的年金等」を入れられる。これまでの申告から純損失・合計所得金額を求める", () => {
+    const raw = new DatabaseSync(":memory:");
+    const migs = loadMigrations();
+    for (const m of migs.filter((x) => x.version <= 17)) raw.exec(m.sql);
+    raw.exec(`
+      INSERT INTO withholding_slips (id, year, payer_name, payment_amount, withholding_tax, social_insurance, income_kind, shumoku)
+      VALUES ('s1', 2025, '株式会社サンプル', 1200000, 20000, 150000, 'salary', '給料'),
+             ('s2', 2025, '架空デザイン事務所', 300000, 30630, 0, 'business', '報酬');
+      INSERT INTO tax_returns (id, year, return_type, income_total, blue_special_deduction, salary_income) VALUES
+        ('profit', 2025, 'blue', 2000000, 650000, 550000),
+        -- 古い版で、赤字なのに青色申告特別控除を満額のまま保存した行
+        ('loss-blue', 2024, 'blue', -1000000, 650000, 300000),
+        ('loss-white', 2023, 'white', -500000, 0, 0);
+      INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years)
+      VALUES ('car', '乗用車', '162', '2026-06-17', 3300000, 6);
+    `);
+    raw.exec(migs.find((x) => x.version === 18)!.sql);
+
+    expect(raw.prepare("SELECT id, payer_name, income_kind, shumoku, pension_over_65 FROM withholding_slips ORDER BY id").all()).toEqual([
+      { id: "s1", payer_name: "株式会社サンプル", income_kind: "salary", shumoku: "給料", pension_over_65: 0 },
+      { id: "s2", payer_name: "架空デザイン事務所", income_kind: "business", shumoku: "報酬", pension_over_65: 0 },
+    ]);
+    raw.exec("INSERT INTO withholding_slips (id, year, income_kind, pension_over_65) VALUES ('s3', 2025, 'pension', 1)");
+    expect(() => raw.exec("INSERT INTO withholding_slips (id, year, income_kind) VALUES ('s4', 2025, 'other')")).toThrow();
+
+    expect(raw.prepare("SELECT id, total_income, net_loss, loss_carryforward_used FROM tax_returns ORDER BY id").all()).toEqual([
+      // 赤字の年: 青色申告特別控除は引けない → −1,000,000 + 300,000 = −700,000 を繰り越せる
+      { id: "loss-blue", total_income: 0, net_loss: 700000, loss_carryforward_used: 0 },
+      // 白色申告の赤字は繰り越せない
+      { id: "loss-white", total_income: 0, net_loss: 0, loss_carryforward_used: 0 },
+      { id: "profit", total_income: 1900000, net_loss: 0, loss_carryforward_used: 0 },
+    ]);
+    expect(raw.prepare("SELECT subsidy_amount, purchase_journal_id FROM fixed_assets").all()).toEqual([
+      { subsidy_amount: 0, purchase_journal_id: null },
+    ]);
+    raw.close();
+  });
+});

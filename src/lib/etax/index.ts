@@ -39,15 +39,19 @@ export {
   type YoteiNouzei,
 } from "./storage";
 export { buildEtaxConfirmationPdf, type EtaxPdfInput } from "./pdf";
-export { crossCheckShotoku } from "./cross-check";
+export { crossCheckShotoku, crossCheckFixedAssets } from "./cross-check";
+export { buildKOB210Part, type SubsidyStatement } from "./kob210";
 export {
   taxReturnToIncomeReturnData,
   aggregateBlueReturnData,
   consumptionResultToStandardData,
   consumptionResultToSimplifiedData,
   withholdingSlipsToIncomeDetails,
+  applyWithholdingSlips,
+  INCOME_DETAIL_KIND,
   slipsMissingPayer,
   fixedAssetsToDepreciationItems,
+  fixedAssetsToSubsidyStatements,
   aggregateBalanceSheet,
   buildBalanceSheet,
   type BalanceSheetAggregate,
@@ -70,7 +74,10 @@ export {
   type HaigushaInfo,
   type FuyoShinzokuInfo,
   type SenjushaInfo,
+  type LossReturnData,
+  type CarriedLossRow,
   buildKOA020Part,
+  needsLossForm,
   settleThirdPeriod,
 } from "./koa020";
 export {

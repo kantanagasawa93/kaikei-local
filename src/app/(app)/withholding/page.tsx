@@ -34,6 +34,13 @@ import {
 /** 入力欄の文字列 → 0 以上の整数 (空・数字でない時は 0) */
 const toAmount = (v: string): number => Math.max(0, parseInt(v.replace(/[,，\s]/g, ""), 10) || 0);
 
+/** 種類の選択肢の名前 */
+const KIND_OPTION_LABEL: Record<WithholdingIncomeKind, string> = {
+  salary: "給与（給与所得の源泉徴収票）",
+  business: "事業の報酬（報酬・料金などの支払調書・請求書の源泉徴収）",
+  pension: "公的年金等（公的年金等の源泉徴収票）",
+};
+
 export default function WithholdingPage() {
   const currentYear = new Date().getFullYear();
   const [slips, setSlips] = useState<WithholdingSlip[]>([]);
@@ -57,6 +64,8 @@ export default function WithholdingPage() {
   const [lifeInsurance, setLifeInsurance] = useState("");
   const [earthquakeInsurance, setEarthquakeInsurance] = useState("");
   const [housingLoan, setHousingLoan] = useState("");
+  // 公的年金等: 受け取る人が、その年の 12 月 31 日に 65 歳以上
+  const [pensionOver65, setPensionOver65] = useState(false);
 
   useEffect(() => {
     loadSlips();
@@ -88,6 +97,7 @@ export default function WithholdingPage() {
     setLifeInsurance("");
     setEarthquakeInsurance("");
     setHousingLoan("");
+    setPensionOver65(false);
     setOcrResult(null);
     setSelectedFile(null);
   }
@@ -112,6 +122,7 @@ export default function WithholdingPage() {
     setLifeInsurance(str(slip.life_insurance_deduction));
     setEarthquakeInsurance(str(slip.earthquake_insurance_deduction));
     setHousingLoan(str(slip.housing_loan_deduction));
+    setPensionOver65(Boolean(Number(slip.pension_over_65)));
     setDialogOpen(true);
   }
 
@@ -159,11 +170,13 @@ export default function WithholdingPage() {
         payer_address: payerAddress.trim() || null,
         payment_amount: toAmount(paymentAmount),
         withholding_tax: toAmount(withholdingTax),
-        // 報酬の支払調書には、社会保険料・保険料控除の欄が無い (入っていても計算に使わないので 0 にする)
-        social_insurance: isSalary ? toAmount(socialInsurance) : 0,
+        // 報酬の支払調書には、社会保険料・保険料控除の欄が無い (入っていても計算に使わないので 0 にする)。
+        // 公的年金等の源泉徴収票は、社会保険料 (介護保険料など) だけ
+        social_insurance: kind === "business" ? 0 : toAmount(socialInsurance),
         life_insurance_deduction: isSalary ? toAmount(lifeInsurance) : 0,
         earthquake_insurance_deduction: isSalary ? toAmount(earthquakeInsurance) : 0,
         housing_loan_deduction: isSalary ? toAmount(housingLoan) : 0,
+        pension_over_65: kind === "pension" && pensionOver65 ? 1 : 0,
       };
 
       if (editingId) {
@@ -251,8 +264,8 @@ export default function WithholdingPage() {
       </div>
 
       <p className="text-sm text-muted-foreground">
-        給与の源泉徴収票と、報酬・料金から源泉徴収された時の支払調書を登録します。給与は確定申告で所得に足し、
-        どちらも源泉徴収税額を差し引きます (事業の報酬の金額は、帳簿の売上に入っている前提です)。
+        給与・公的年金等の源泉徴収票と、報酬・料金から源泉徴収された時の支払調書を登録します。給与・年金は確定申告で
+        所得に足し、どれも源泉徴収税額を差し引きます (事業の報酬の金額は、帳簿の売上に入っている前提です)。
       </p>
 
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
@@ -274,21 +287,30 @@ export default function WithholdingPage() {
               <Label>種類</Label>
               <Select value={kind} onValueChange={(v) => v && setKind(v as WithholdingIncomeKind)}>
                 <SelectTrigger className="w-full">
-                  <SelectValue>
-                    {kind === "salary"
-                      ? "給与（給与所得の源泉徴収票）"
-                      : "事業の報酬（報酬・料金などの支払調書・請求書の源泉徴収）"}
-                  </SelectValue>
+                  <SelectValue>{KIND_OPTION_LABEL[kind]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="salary">給与（給与所得の源泉徴収票）</SelectItem>
-                  <SelectItem value="business">事業の報酬（報酬・料金などの支払調書・請求書の源泉徴収）</SelectItem>
+                  <SelectItem value="salary">{KIND_OPTION_LABEL.salary}</SelectItem>
+                  <SelectItem value="business">{KIND_OPTION_LABEL.business}</SelectItem>
+                  <SelectItem value="pension">{KIND_OPTION_LABEL.pension}</SelectItem>
                 </SelectContent>
               </Select>
-              {!isSalary && (
+              {kind === "business" && (
                 <p className="text-xs text-muted-foreground">
                   支払金額は帳簿の売上として入れてください。確定申告では、源泉徴収税額だけを差し引きます。
                 </p>
+              )}
+              {kind === "pension" && (
+                <div className="space-y-1 pt-1">
+                  <label className="flex items-center gap-2 text-sm">
+                    <input type="checkbox" checked={pensionOver65} onChange={(e) => setPensionOver65(e.target.checked)} />
+                    受け取る人が、{year || "その"}年の 12 月 31 日に 65 歳以上
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    65 歳以上かどうかで公的年金等控除の額が変わります (65 歳以上は 110 万円まで、65 歳未満は 60 万円まで所得になりません)。
+                    企業年金・個人年金保険は、ここではなく雑所得 (その他) です。
+                  </p>
+                </div>
               )}
             </div>
 
@@ -302,7 +324,7 @@ export default function WithholdingPage() {
                 <Input
                   value={shumoku}
                   onChange={(e) => setShumoku(e.target.value)}
-                  placeholder={isSalary ? DEFAULT_SHUMOKU.salary : "原稿料・デザイン料 など"}
+                  placeholder={kind === "business" ? "原稿料・デザイン料 など" : DEFAULT_SHUMOKU[kind]}
                   maxLength={10}
                 />
               </div>
@@ -327,6 +349,12 @@ export default function WithholdingPage() {
                 <Label>源泉徴収税額</Label>
                 <Input type="number" min={0} value={withholdingTax} onChange={(e) => setWithholdingTax(e.target.value)} placeholder="0" />
               </div>
+              {kind === "pension" && (
+                <div className="space-y-1">
+                  <Label>社会保険料の金額（介護保険料・後期高齢者医療保険料など）</Label>
+                  <Input type="number" min={0} value={socialInsurance} onChange={(e) => setSocialInsurance(e.target.value)} placeholder="0" />
+                </div>
+              )}
               {isSalary && (
                 <>
                   <div className="space-y-1">
@@ -377,6 +405,12 @@ export default function WithholdingPage() {
                   {formatCurrency(t.businessWithholding)}
                 </span>
               )}
+              {t.pensionCount > 0 && (
+                <span className="text-muted-foreground">
+                  公的年金等 {t.pensionCount}枚: 支払金額 {formatCurrency(t.pensionRevenue)}・源泉徴収税額{" "}
+                  {formatCurrency(t.pensionWithholding)}
+                </span>
+              )}
             </div>
           ))}
         </div>
@@ -418,9 +452,10 @@ export default function WithholdingPage() {
                         <TableCell className="min-w-48 whitespace-normal align-top">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="[overflow-wrap:anywhere]">{slip.payer_name || "（支払者なし）"}</span>
-                            <Badge variant={k === "salary" ? "secondary" : "outline"}>
+                            <Badge variant={k === "business" ? "outline" : "secondary"}>
                               {SLIP_KIND_LABEL[k]}
                               {slip.shumoku ? `・${slip.shumoku}` : ""}
+                              {k === "pension" ? (Number(slip.pension_over_65) ? "・65歳以上" : "・65歳未満") : ""}
                             </Badge>
                           </div>
                           {slip.payer_address && (
@@ -456,7 +491,7 @@ export default function WithholdingPage() {
                         <TableCell className="text-right align-top">{formatCurrency(slip.payment_amount)}</TableCell>
                         <TableCell className="text-right align-top">{formatCurrency(slip.withholding_tax)}</TableCell>
                         <TableCell className="text-right align-top">
-                          {k === "salary" ? formatCurrency(slip.social_insurance) : "-"}
+                          {k === "business" ? "-" : formatCurrency(slip.social_insurance)}
                         </TableCell>
                         <TableCell className="align-top">
                           <div className="flex justify-end gap-1">

@@ -21,6 +21,7 @@ import type {
   BlueReturnData,
   TaxpayerInfo,
 } from "./index";
+import { needsLossForm, type LossReturnData } from "./koa020";
 import { yearToWareki, formatWareki } from "./codes";
 
 interface PageCtx {
@@ -142,7 +143,8 @@ function drawIncomeReturnFirst(
   if (d.eigyo_shotoku != null) row(ctx, "営業等所得", d.eigyo_shotoku);
   if (d.fudosan_shotoku) row(ctx, "不動産所得", d.fudosan_shotoku);
   if (d.kyuyo_shotoku) row(ctx, "給与所得", d.kyuyo_shotoku);
-  if (d.zatsu_shotoku) row(ctx, "雑所得", d.zatsu_shotoku);
+  if (d.koteki_nenkin_shotoku) row(ctx, "雑所得 (公的年金等)", d.koteki_nenkin_shotoku);
+  if (d.zatsu_shotoku && d.zatsu_shotoku !== d.koteki_nenkin_shotoku) row(ctx, "雑所得", d.zatsu_shotoku);
   if (d.goukei_shotoku != null)
     row(ctx, "合計所得金額", d.goukei_shotoku, { bold: true });
 
@@ -185,11 +187,48 @@ function drawIncomeReturnFirst(
 
   ctx.y -= 4;
   heading(ctx, "5. その他");
+  if (d.koteki_igai_goukei != null) row(ctx, "公的年金等以外の合計所得金額", d.koteki_igai_goukei);
   if (d.senjusha_kyuyo) row(ctx, "専従者給与合計", d.senjusha_kyuyo);
   if (d.aoiro_tokubetsu_kojo)
     row(ctx, "青色申告特別控除額", d.aoiro_tokubetsu_kojo);
   if (d.zatsu_gensen)
     row(ctx, "雑所得等の源泉徴収税額合計", d.zatsu_gensen);
+  if (d.kurikoshi_sonshitsu) row(ctx, "本年分で差し引く繰越損失額", d.kurikoshi_sonshitsu);
+  if (d.shotoku_kingaku_chosei)
+    row(ctx, "所得金額調整控除 (給与所得から差し引いた額)", d.shotoku_kingaku_chosei);
+}
+
+// ──────────────────────────────────────────────────────────
+// 第四表 (損失申告用)
+// ──────────────────────────────────────────────────────────
+
+function drawLossReturn(ctx: PageCtx, year: number, loss: LossReturnData) {
+  text(ctx, "確定申告書 第四表 (損失申告用)", 40, { size: 16, bold: true });
+  ctx.y -= 24;
+  heading(ctx, "1・2. 損失額又は所得金額 (損益の通算の後)");
+  row(ctx, "経常所得 (事業・給与・公的年金等)", loss.keijo_shotoku, { bold: true });
+  ctx.y -= 4;
+  heading(ctx, "3. 翌年以後に繰り越す損失額");
+  row(ctx, "青色申告者の損失の金額", loss.aoiro_sonshitsu ?? 0, { bold: true });
+  const carried = (loss.carried ?? []).filter((c) => c.year >= year - 3 && c.year < year && c.available > 0);
+  if (carried.length > 0) {
+    ctx.y -= 4;
+    heading(ctx, "4. 繰越損失を差し引く計算 (青色申告の純損失)");
+    for (const c of [...carried].sort((a, b) => a.year - b.year)) {
+      const w = yearToWareki(c.year);
+      text(ctx, `${c.year}年分 (${w.era}${w.yy}年分)`, 60, { bold: true });
+      ctx.y -= 14;
+      row(ctx, "前年分までに引ききれなかった損失額", c.available);
+      row(ctx, "本年分で差し引く損失額", c.used);
+      row(
+        ctx,
+        c.year === year - 3 ? "翌年分以後に繰り越す損失額 (期限切れ)" : "翌年分以後に繰り越す損失額",
+        c.year === year - 3 ? 0 : c.available - c.used
+      );
+    }
+    if (loss.income_after_carryforward != null)
+      row(ctx, "医療費控除などの計算に使う所得金額", loss.income_after_carryforward, { bold: true });
+  }
 }
 
 // ──────────────────────────────────────────────────────────
@@ -488,6 +527,12 @@ export async function buildEtaxConfirmationPdf(
   // Page 2: 第二表
   ctx = addPage(pdf, font, bold);
   drawIncomeReturnSecond(ctx, input.income);
+
+  // 第四表 (損失申告用): 純損失の年・前の年の損失を差し引く年
+  if (needsLossForm(input.income.sonshitsu)) {
+    ctx = addPage(pdf, font, bold);
+    drawLossReturn(ctx, input.year, input.income.sonshitsu);
+  }
 
   // Page 3+: 青色申告決算書
   if (input.blue) {

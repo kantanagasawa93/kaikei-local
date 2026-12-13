@@ -134,7 +134,7 @@ describe("カードの引き落としの仕訳 (DB)", () => {
     expect(lines(wrong)[0]).toMatchObject({ account_code: "699", tax_code: "P10" });
 
     const found = await findSettlementsBookedAsExpense({ from: "2026-01-01", to: "2026-12-31" });
-    expect(found.map((f) => [f.tx.date, f.amount, f.accountNames])).toEqual([["2026-04-27", 52_300, ["雑費"]]]);
+    expect(found.map((f) => [f.date, f.amount, f.accountNames])).toEqual([["2026-04-27", 52_300, ["雑費"]]]);
     expect(await findSettlementsBookedAsExpense({ from: "2025-01-01", to: "2025-12-31" })).toEqual([]);
 
     await reassignLines({ lineIds: found[0].lineIds, toCode: "210" });
@@ -143,5 +143,27 @@ describe("カードの引き落としの仕訳 (DB)", () => {
 
     await undoLastReassign();
     expect(lines(wrong)[0]).toMatchObject({ account_code: "699", tax_code: "P10", tax_amount: 4_754 });
+  });
+
+  it("仕訳帳で手で入れた引き落としも見つける (預金から払って、借方が経費のものだけ)", async () => {
+    const journal = (id: string, date: string, description: string, ls: [string, number, number][]) => {
+      t.raw.prepare("INSERT INTO journals (id, date, description) VALUES (?, ?, ?)").run(id, date, description);
+      const stmt = t.raw.prepare(
+        "INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code) VALUES (?, ?, ?, ?, ?, ?, 'P10')",
+      );
+      ls.forEach(([code, debit, credit], i) => stmt.run(`${id}-${i}`, id, code, code === "699" ? "雑費" : code, debit, credit));
+    };
+    journal("m1", "2026-05-27", "ラクテンカードサービス 5月分", [["699", 41_000, 0], ["110", 0, 41_000]]);
+    journal("m2", "2026-05-27", "ラクテンカードサービス 5月分", [["210", 41_000, 0], ["110", 0, 41_000]]); // 未払金で入れた (正しい)
+    journal("m3", "2026-05-28", "デビット コンビニ", [["699", 500, 0], ["110", 0, 500]]); // デビットは引き落としではない
+    journal("m4", "2026-05-29", "セゾンカード 返金", [["110", 1_000, 0], ["699", 0, 1_000]]); // 入金
+    journal("m5", "2025-05-27", "ラクテンカードサービス 前の年", [["699", 9_000, 0], ["110", 0, 9_000]]);
+    const found = await findSettlementsBookedAsExpense({ from: "2026-01-01", to: "2026-12-31" });
+    expect(found.map((f) => [f.journalId, f.tx, f.date, f.amount, f.accountNames])).toEqual([
+      ["m1", null, "2026-05-27", 41_000, ["雑費"]],
+    ]);
+    expect((await findSettlementsBookedAsExpense()).map((f) => f.journalId)).toEqual(["m1", "m5"]);
+    await reassignLines({ lineIds: found[0].lineIds, toCode: "210" });
+    expect((await findSettlementsBookedAsExpense()).map((f) => f.journalId)).toEqual(["m5"]);
   });
 });

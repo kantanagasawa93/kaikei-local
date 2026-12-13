@@ -10,6 +10,10 @@ import {
   capBlueDeduction,
   calculateSalaryIncome,
   salaryDeductionOf,
+  calculatePensionIncome,
+  incomeAdjustmentForChildren,
+  incomeAdjustmentForPension,
+  spouseDeductionCap,
 } from "@/lib/tax-calculator";
 
 describe("calculateIncomeTax — 速算表", () => {
@@ -214,5 +218,56 @@ describe("calculateSalaryIncome — 給与所得控除 (国税庁 No.1410 / 所�
     expect(calculateSalaryIncome(0, 2026)).toBe(0);
     expect(calculateSalaryIncome(-5, 2026)).toBe(0);
     expect(calculateSalaryIncome(1_240_000.7, 2026)).toBe(500_000);
+  });
+});
+
+describe("calculatePensionIncome — 公的年金等に係る雑所得 (令和2年分以後の表)", () => {
+  it.each([
+    // [収入, 65歳以上, 年金以外の合計所得, 雑所得]
+    [600_000, false, 0, 0],
+    [600_001, false, 0, 1],
+    [1_299_999, false, 0, 699_999],
+    [1_300_000, false, 0, 700_000],
+    [4_099_999, false, 0, 2_799_999],
+    [4_100_000, false, 0, 2_800_000],
+    [7_699_999, false, 0, 5_859_999],
+    [7_700_000, false, 0, 5_860_000],
+    [9_999_999, false, 0, 8_044_999],
+    [10_000_000, false, 0, 8_045_000],
+    [1_100_000, true, 0, 0],
+    [3_299_999, true, 0, 2_199_999],
+    [3_300_000, true, 0, 2_200_000],
+    [3_000_000, false, 0, 1_975_000],
+    // 年金以外の合計所得が 1,000 万円超 → 控除 −10 万円 / 2,000 万円超 → −20 万円
+    [1_000_000, false, 10_000_000, 400_000],
+    [1_000_000, false, 10_000_001, 500_000],
+    [2_000_000, true, 20_000_001, 1_100_000],
+    [5_000_000, true, 20_000_001, 3_765_000],
+    [0, true, 0, 0],
+  ])("収入 %d・65歳以上 %s・ほかの所得 %d → %d", (revenue, over65, other, expected) => {
+    expect(calculatePensionIncome(revenue, over65, other)).toBe(expected);
+  });
+});
+
+describe("所得金額調整控除・配偶者控除の上限", () => {
+  it("子ども・特別障害者等: 850 万円を超えた分の 10% (1 円未満切上げ・1,000 万円まで)", () => {
+    expect(incomeAdjustmentForChildren(8_500_000)).toBe(0);
+    expect(incomeAdjustmentForChildren(8_500_001)).toBe(1);
+    expect(incomeAdjustmentForChildren(9_000_000)).toBe(50_000);
+    expect(incomeAdjustmentForChildren(10_000_000)).toBe(150_000);
+    expect(incomeAdjustmentForChildren(15_000_000)).toBe(150_000);
+  });
+  it("給与と年金の両方: それぞれ 10 万円まで足して 10 万円を引く", () => {
+    expect(incomeAdjustmentForPension(0, 500_000)).toBe(0);
+    expect(incomeAdjustmentForPension(500_000, 0)).toBe(0);
+    expect(incomeAdjustmentForPension(50_000, 80_000)).toBe(30_000);
+    expect(incomeAdjustmentForPension(500_000, 500_000)).toBe(100_000);
+  });
+  it("配偶者控除・配偶者特別控除の上限は、本人の合計所得金額で決まる", () => {
+    expect(spouseDeductionCap(9_000_000)).toBe(480_000);
+    expect(spouseDeductionCap(9_000_001)).toBe(320_000);
+    expect(spouseDeductionCap(9_500_001)).toBe(160_000);
+    expect(spouseDeductionCap(10_000_000)).toBe(160_000);
+    expect(spouseDeductionCap(10_000_001)).toBe(0);
   });
 });

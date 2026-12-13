@@ -1342,6 +1342,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V17_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 18,
+            description: "fixed_asset_subsidy_pension_loss_carryforward",
+            sql: migrations::SCHEMA_V18_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

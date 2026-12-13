@@ -90,6 +90,7 @@ export const INCOME_FULL: IncomeReturnData = {
   rishi_shotoku: 1_016,
   haito_shotoku: 20_017,
   kyuyo_shotoku: 650_018,
+  koteki_nenkin_shotoku: 20_034,
   zatsu_shotoku: 90_019,
   soku_jouto_ichiji: 100_020,
   goukei_shotoku: 5_561_099,
@@ -121,9 +122,24 @@ export const INCOME_FULL: IncomeReturnData = {
   yotei_nouzei: 40_000,
   osameru_zeikin: 44_900,
 
+  koteki_igai_goukei: 5_541_065,
   senjusha_kyuyo: 960_005,
   aoiro_tokubetsu_kojo: 650_000,
   zatsu_gensen: 4_006,
+  kurikoshi_sonshitsu: 300_036,
+  shotoku_kingaku_chosei: 50_000,
+
+  // 第四表: 3 年前・2 年前・前年の損失 (金額の辻褄は合わせていない。XSD の形だけを見る)
+  sonshitsu: {
+    keijo_shotoku: 5_561_099,
+    aoiro_sonshitsu: 100_039,
+    carried: [
+      { year: 2022, available: 300_036, used: 300_036 },
+      { year: 2023, available: 400_037, used: 0 },
+      { year: 2024, available: 500_038, used: 0 },
+    ],
+    income_after_carryforward: 5_261_063,
+  },
 
   kanpu_ginko: "サンプル銀行",
   kanpu_shiten: "千代田支店",

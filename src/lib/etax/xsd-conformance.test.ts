@@ -30,6 +30,7 @@ import { buildKOA020Part, type IncomeReturnData } from "./koa020";
 import { buildKOA210Part, computeBlueProfitLoss, type BlueReturnData } from "./koa210";
 import { crossCheckShotoku } from "./cross-check";
 import { buildShotokuShinkokuXtx } from "./rko0010";
+import { buildKOB210Part } from "./kob210";
 import { buildConsumptionTaxStandardXtx } from "./rsh0010";
 import { buildConsumptionTaxSimplifiedXtx } from "./rsh0030";
 import {
@@ -38,9 +39,12 @@ import {
   consumptionResultToSimplifiedData,
   consumptionResultToStandardData,
   fixedAssetsToDepreciationItems,
+  fixedAssetsToSubsidyStatements,
+  applyWithholdingSlips,
   taxReturnToIncomeReturnData,
   withholdingSlipsToIncomeDetails,
 } from "./mapping";
+import { computeIncomeTaxReturn } from "@/lib/income-tax-return";
 import { SIMPLIFIED_BUSINESS_TYPES, computeConsumptionTax } from "@/lib/consumption-tax";
 import type { EtaxContext } from "./types";
 import type { XmlNode } from "./xml-builder";
@@ -204,6 +208,48 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income: INCOME_FULL, blue: BLUE_FULL });
       expect(validate(xtx.xml, "RKO0010", "RKO0010-full")).toEqual([]);
     });
+
+    it("申告書 + 青色申告決算書 + 国庫補助金等の明細書 2 枚 (KOB210 は KOA210 の後ろ)", () => {
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), {
+        income: INCOME_FULL,
+        blue: BLUE_FULL,
+        subsidies: [
+          {
+            name: "架空の次世代自動車導入補助金",
+            grantor: "架空の自動車振興センター",
+            purpose: "普通自動車の取得",
+            amount: 650_000,
+            excluded: 650_000,
+            receivedOn: "2025-10-01",
+            assetKind: "車両運搬具",
+            assetDetail: "普通自動車",
+            note: "架空のデータ",
+          },
+          { name: "架空の市の補助金", amount: 100_000, excluded: 80_000 },
+        ],
+      });
+      expect(xtx.xml.indexOf("<KOB210")).toBeGreaterThan(xtx.xml.indexOf("<KOA210"));
+      expect(xtx.xml).toContain('id="KOB210-2"');
+      expect(validate(xtx.xml, "RKO0010", "RKO0010-subsidy")).toEqual([]);
+    });
+  });
+
+  describe("KOB210 国庫補助金等の総収入金額不算入に関する明細書 (shotoku/KOB210-003.xsd)", () => {
+    it("長い名前・使えない文字・日付の無い補助金", () => {
+      const ctx = fixtureContext(TAXPAYER_MINIMAL);
+      const xml = shotokuDocument(ctx, [
+        buildKOB210Part(ctx, {
+          name: "ｸﾘｰﾝｴﾈﾙｷﾞｰ自動車導入促進補助金".repeat(3),
+          grantor: "一般社団法人 架空の自動車振興センター 東京事務所",
+          amount: 1_000_000,
+          excluded: 1_000_000,
+          receivedOn: "2025-13-40",
+          assetKind: "車両運搬具",
+          assetDetail: "とても長い名前の普通自動車 (事業と家事の共用)",
+        }),
+      ]);
+      expect(validate(xml, "RKO0010", "KOB210-long")).toEqual([]);
+    });
   });
 
   describe("RSH0010 消費税の申告・一般用 (XTX まるごと・shohi/RSH0010-232.xsd)", () => {
@@ -255,6 +301,39 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       return buildShotokuShinkokuXtx(fixtureContext(), { income, blue });
     };
 
+    it("所得税: 補助金を受けて買った車 (減価償却の明細は補助金を差し引いた額・明細書を付ける)", () => {
+      const taxReturn = APP_TAX_RETURN;
+      const car = {
+        ...APP_ASSET,
+        subsidy_amount: 650_000,
+        subsidy_name: "架空の次世代自動車導入補助金",
+        subsidy_grantor: "架空の自動車振興センター",
+        subsidy_received_on: `${taxReturn.year}-10-01`,
+      };
+      const income = taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: 0 });
+      const blue = aggregateBlueReturnData(taxReturn, APP_JOURNALS);
+      blue.depreciation = fixedAssetsToDepreciationItems([car], [APP_DEPRECIATION], taxReturn.year);
+      expect(blue.depreciation[0]).toMatchObject({ acquired_price: 5_350_000, note: "補助金650,000円控除" });
+      const subsidies = fixedAssetsToSubsidyStatements([car, { ...APP_ASSET, id: "no-subsidy" }], taxReturn.year);
+      expect(subsidies).toEqual([
+        {
+          name: "架空の次世代自動車導入補助金",
+          grantor: "架空の自動車振興センター",
+          purpose: "普通自動車の取得",
+          amount: 650_000,
+          excluded: 650_000,
+          receivedOn: `${taxReturn.year}-10-01`,
+          assetKind: "車両運搬具",
+          assetDetail: "普通自動車",
+        },
+      ]);
+      // 補助金を受けた年の明細書にだけ入る
+      expect(fixedAssetsToSubsidyStatements([car], taxReturn.year + 1)).toEqual([]);
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income, blue, subsidies });
+      expect(xtx.xml).toContain("<BUO00000>650000</BUO00000>");
+      expect(validate(xtx.xml, "RKO0010", "RKO0010-app-subsidy")).toEqual([]);
+    });
+
     it.each([
       ["予定納税なし", 0],
       ["予定納税あり (納める税金が残る)", 100_000],
@@ -278,7 +357,96 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       expect(loss.tax_due).toBe(-20_000);
       const xtx = shotokuFromApp(0, loss);
       expect(xtx.xml).toContain("<ABB00410>-450000</ABB00410>");
+      // 純損失 450,000 円を翌年以後へ繰り越す: 第四表 (一)・(二) を付ける
+      expect(loss.net_loss).toBe(450_000);
+      expect(xtx.xml).toContain("<ABN00030>-450000</ABN00030>");
+      expect(xtx.xml).toContain("<ABN01520>-450000</ABN01520>");
+      expect(xtx.xml).toContain("<ABP00010><ABP00020>450000</ABP00020></ABP00010>");
+      expect(xtx.xml).not.toContain("<ABP00310>");
       expect(validate(xtx.xml, "RKO0010", "RKO0010-app-loss")).toEqual([]);
+    });
+
+    it("所得税: 前の年の損失を差し引く年 (第四表 (二) の繰越損失の計算)", () => {
+      const input = {
+        ...APP_RETURN_INPUT,
+        carriedLosses: [
+          { year: 2022, available: 300_000 },
+          { year: 2024, available: 5_000_000 },
+        ],
+      };
+      const taxReturn = appTaxReturn(input);
+      expect(taxReturn).toMatchObject({ total_income: 4_900_000, loss_carryforward_used: 4_900_000, taxable_income: 0 });
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      applyWithholdingSlips(income, input.slips);
+      expect(income.kurikoshi_sonshitsu).toBe(4_900_000);
+      expect(income.sonshitsu).toMatchObject({ keijo_shotoku: 4_900_000, income_after_carryforward: 0 });
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      const xml = xtx.xml;
+      expect(xml).toContain("<ABB00830>4900000</ABB00830>");
+      expect(xml).not.toContain("<ABP00010>"); // この年に新しい損失は無い
+      // 3 年前 (令和 4 年) 300,000 を全部、前年 (令和 6 年) 5,000,000 から 4,600,000 を差し引き、400,000 を繰り越す
+      expect(xml).toContain("<ABP00320><gen:era>5</gen:era><gen:yy>4</gen:yy></ABP00320>");
+      expect(xml).toContain("<ABP00470><ABP00480><ABP00490><ABP00500>300000</ABP00500>");
+      expect(xml).toContain("<ABP00840><ABP00850><ABP00860><ABP00870>300000</ABP00870>");
+      expect(xml).toContain("<ABP00710><ABP00720><ABP00730><ABP00740>5000000</ABP00740>");
+      expect(xml).toContain("<ABP01080><ABP01090><ABP01100><ABP01110>4600000</ABP01110>");
+      expect(xml).toContain("<ABP01330><ABP01340><ABP01350><ABP01360>400000</ABP01360>");
+      expect(xml).toContain("<ABP01445>0</ABP01445>");
+      expect(xml).not.toContain("<ABP00360>"); // 2 年前 (令和 5 年) は損失なし
+      expect(validate(xml, "RKO0010", "RKO0010-app-carryforward")).toEqual([]);
+    });
+
+    it("所得税: 公的年金等・所得金額調整控除・住宅借入金等特別控除", () => {
+      const pensionSlip = {
+        ...APP_SLIP,
+        id: "ws-3",
+        income_kind: "pension" as const,
+        payer_name: "架空年金機構",
+        payment_amount: 2_500_000,
+        withholding_tax: 30_000,
+        social_insurance: 50_000,
+        pension_over_65: 1,
+      };
+      const input = { ...APP_RETURN_INPUT, slips: [APP_SLIP, pensionSlip], housingLoanCredit: 100_050 };
+      const result = computeIncomeTaxReturn(input);
+      // 年金 2,500,000 − 1,100,000 = 1,400,000 (65 歳以上・年金以外の所得 1,000 万円以下)
+      // 給与と年金の両方 → 所得金額調整控除 min(550,000, 10 万) + min(1,400,000, 10 万) − 10 万 = 100,000
+      expect(result).toMatchObject({ pensionIncome: 1_400_000, incomeAdjustment: { pension: 100_000 }, salaryIncome: 450_000 });
+      const taxReturn = appTaxReturn(input);
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      applyWithholdingSlips(income, input.slips);
+      expect(income).toMatchObject({
+        koteki_nenkin: 2_500_000,
+        koteki_nenkin_shotoku: 1_400_000,
+        zatsu_shotoku: 1_400_000,
+        kyuyo_shotoku: 450_000,
+        goukei_shotoku: 6_200_000,
+        koteki_igai_goukei: 4_900_000,
+        zatsu_gensen: 30_000,
+        jutaku_kojo: 100_000,
+        gensen_choshu: 50_000,
+        shotoku_kingaku_chosei: 100_000,
+      });
+      expect(income.sashihiki_shotokuzei).toBe(taxReturn.income_tax - 100_000);
+      expect(income.shotokuzei_no_gaku).toBe(taxReturn.income_tax - 100_000 + taxReturn.reconstruction_tax);
+      expect(income.income_details?.map((r) => r.kind)).toEqual(["給与", "雑（公的年金等）"]);
+      const issues = crossCheckShotoku(income);
+      expect(issues.some((m) => m.includes("所得金額調整控除"))).toBe(true);
+      expect(issues.some((m) => m.includes("住宅借入金等特別控除額の計算明細書"))).toBe(true);
+      expect(issues.some((m) => m.includes("公的年金等の源泉徴収票"))).toBe(false);
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      for (const tag of [
+        "<ABB00100>2500000</ABB00100>",
+        "<ABB01050><ABB01060>1400000</ABB01060><ABB01130>1400000</ABB01130></ABB01050>",
+        "<ABB00775>4900000</ABB00775>",
+        "<ABB00810>30000</ABB00810>",
+        "<ABB00650>100000</ABB00650>",
+        "<ABD00020>雑（公的年金等）</ABD00020>",
+      ]) {
+        expect(xtx.xml).toContain(tag);
+      }
+      expect(xtx.xml).not.toContain("<KOA020-4");
+      expect(validate(xtx.xml, "RKO0010", "RKO0010-app-pension")).toEqual([]);
     });
 
     it("所得税: 給与の欄と、報酬の支払調書 (所得の内訳の「営業等」)", () => {

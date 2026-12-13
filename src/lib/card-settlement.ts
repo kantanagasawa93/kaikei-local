@@ -121,8 +121,13 @@ export function looksLikeCardSettlement(
 
 /** 経費で仕訳してしまった、カードの引き落とし */
 export interface SettlementBookedAsExpense {
-  tx: BankTransaction;
+  /** 明細取込から作った仕訳なら、その明細。仕訳帳で手で入れた仕訳は null */
+  tx: BankTransaction | null;
+  /** 明細の口座 (手で入れた仕訳は null) */
   account: BankAccount | null;
+  /** 仕訳の日付・摘要 */
+  date: string;
+  description: string;
   journalId: string;
   /** 経費 (売上原価を含む) の借方の行。未払金に付け替える */
   lineIds: string[];
@@ -143,9 +148,14 @@ async function selectIn<T>(table: string, columns: string, column: string, ids: 
   return out;
 }
 
+/** 預金・現金の科目 (手で入れた仕訳で、ここから払っていればカードの引き落としの候補) */
+const PAID_FROM_ACCOUNTS: ReadonlySet<string> = new Set(["100", "101", "110", "111"]);
+
 /**
- * 明細取込で仕訳にした、銀行口座のカードの引き落としのうち、借方が経費の科目になっているもの。
+ * カードの引き落としのうち、借方が経費の科目になっている仕訳。
  * (カードで払った分が領収書・カードの明細で経費になっていれば、二重に計上されている)
+ *   - 明細取込で仕訳にした、銀行口座の明細
+ *   - 仕訳帳で手で入れた仕訳: 摘要がカードの引き落としらしく、貸方が預金・現金 (明細と結び付いていないもの)
  */
 export async function findSettlementsBookedAsExpense(range?: {
   from: string;
@@ -165,7 +175,6 @@ export async function findSettlementsBookedAsExpense(range?: {
   const txs = ((txRows as BankTransaction[] | null) ?? []).filter(
     (tx) => tx.journal_id && looksLikeCardSettlement(tx, accounts.get(tx.bank_account_id)),
   );
-  if (txs.length === 0) return [];
 
   const lines = await selectIn<{
     id: string;
@@ -196,11 +205,77 @@ export async function findSettlementsBookedAsExpense(range?: {
     out.push({
       tx,
       account: accounts.get(tx.bank_account_id) ?? null,
+      date: tx.date,
+      description: tx.description,
       journalId: tx.journal_id as string,
       lineIds: expenseLines.map((l) => l.id),
       accountNames: [...new Set(expenseLines.map((l) => l.account_name || l.account_code))],
       amount: expenseLines.reduce((a, l) => a + Number(l.debit_amount), 0),
     });
   }
-  return out.sort((a, b) => b.tx.date.localeCompare(a.tx.date));
+  out.push(...(await findManualSettlements(range, new Set(txs.map((tx) => tx.journal_id as string)), categories)));
+  return out.sort((a, b) => b.date.localeCompare(a.date));
+}
+
+/** 仕訳帳で手で入れた、カードの引き落としらしい仕訳 (明細と結び付いた仕訳は除く) */
+async function findManualSettlements(
+  range: { from: string; to: string } | undefined,
+  seen: ReadonlySet<string>,
+  categories: Awaited<ReturnType<typeof loadAccountCategoryMap>>,
+): Promise<SettlementBookedAsExpense[]> {
+  let jq = db.from("journals").select("id, date, description");
+  if (range) jq = jq.gte("date", range.from).lte("date", range.to);
+  const { data: journalRows, error } = await jq;
+  if (error) throw error;
+  const candidates = ((journalRows as { id: string; date: string; description: string | null }[] | null) ?? []).filter(
+    (j) => !seen.has(j.id) && looksLikeCardSettlementText(j.description ?? ""),
+  );
+  if (candidates.length === 0) return [];
+  // 明細と結び付いている仕訳 (別の口座の明細・カードの明細から作ったものなど) は、上で見ているか、引き落としではない
+  const linked = new Set(
+    (
+      await selectIn<{ journal_id: string | null }>(
+        "bank_transactions",
+        "journal_id",
+        "journal_id",
+        candidates.map((j) => j.id),
+      )
+    ).map((r) => r.journal_id),
+  );
+  const manual = candidates.filter((j) => !linked.has(j.id));
+  if (manual.length === 0) return [];
+  const lines = await selectIn<{
+    id: string;
+    journal_id: string;
+    account_code: string;
+    account_name: string | null;
+    debit_amount: number;
+    credit_amount: number;
+  }>(
+    "journal_lines",
+    "id, journal_id, account_code, account_name, debit_amount, credit_amount",
+    "journal_id",
+    manual.map((j) => j.id),
+  );
+  const out: SettlementBookedAsExpense[] = [];
+  for (const j of manual) {
+    const ls = lines.filter((l) => l.journal_id === j.id);
+    if (!ls.some((l) => PAID_FROM_ACCOUNTS.has(l.account_code) && Number(l.credit_amount) > 0)) continue;
+    const expenseLines = ls.filter((l) => {
+      const kind = classifyAccountCode(l.account_code, categories);
+      return (kind === "expense" || kind === "cogs") && Number(l.debit_amount) > 0;
+    });
+    if (expenseLines.length === 0) continue;
+    out.push({
+      tx: null,
+      account: null,
+      date: j.date,
+      description: j.description ?? "",
+      journalId: j.id,
+      lineIds: expenseLines.map((l) => l.id),
+      accountNames: [...new Set(expenseLines.map((l) => l.account_name || l.account_code))],
+      amount: expenseLines.reduce((a, l) => a + Number(l.debit_amount), 0),
+    });
+  }
+  return out;
 }

@@ -13,6 +13,9 @@
  */
 
 import { db } from "@/lib/localDb";
+import { classifyAccountCode, loadAccountCategoryMap, type AccountCategoryMap } from "@/lib/accounts";
+import { normalizeStatementText } from "@/lib/card-settlement";
+import { ruleTextFromDescription } from "@/lib/bank-journal";
 
 export interface RecurringCandidate {
   /** グループ識別キー (partner_id + amount) */
@@ -29,9 +32,59 @@ export interface RecurringCandidate {
   rhythm: "monthly" | "weekly" | "irregular";
   /** 直近の出現日 (YYYY-MM-DD) */
   lastSeen: string;
-  /** account_code (借方の最頻) */
+  /** 入金 (売上など) の取引か。ルールの入出金の向きに使う */
+  isIncome: boolean;
+  /** 相手の科目 (入金なら売上などの貸方、出金なら経費などの借方) */
   accountCode: string | null;
   accountName: string | null;
+  /** ルールに使う文字 (取引先名。無ければ摘要から日付・振込の語を外したもの) */
+  matchText: string;
+}
+
+interface LineLike {
+  partner_id: string | null;
+  account_code: string;
+  account_name: string;
+  debit_amount: number;
+  credit_amount: number;
+}
+
+/**
+ * 仕訳 1 件の「相手の科目」と金額を決める (純関数)。
+ *   - 売上などの貸方がある → 入金。科目 = 売上の行、金額 = 口座などに入った額 (借方の資産の行。無ければ売上の額)
+ *   - 経費の借方がある → 出金。科目 = いちばん大きい経費の行、金額 = 口座・カードから出た額 (貸方の行。無ければ経費の額)
+ *   - どちらも無い (借入金の返済などの振替) → 借方のいちばん大きい行
+ * 以前は借方のいちばん大きい行だけを見ていたので、入金の仕訳では「普通預金」をルールの科目にしていた
+ * (明細取込で、普通預金 / 普通預金 の仕訳を作ろうとする)
+ */
+export function pickRecurringLine(
+  lines: LineLike[],
+  categories?: AccountCategoryMap,
+): { isIncome: boolean; line: LineLike; amount: number } | null {
+  if (lines.length === 0) return null;
+  const kind = (l: LineLike) => classifyAccountCode(l.account_code, categories);
+  const maxBy = (ls: LineLike[], f: (l: LineLike) => number) =>
+    ls.reduce<LineLike | null>((best, l) => (best === null || f(l) > f(best) ? l : best), null);
+  const revenue = lines.filter((l) => kind(l) === "revenue" && l.credit_amount > 0);
+  if (revenue.length > 0) {
+    const line = maxBy(revenue, (l) => l.credit_amount) as LineLike;
+    const received = maxBy(lines.filter((l) => kind(l) === "bs" && l.debit_amount > 0), (l) => l.debit_amount);
+    return { isIncome: true, line, amount: received?.debit_amount ?? line.credit_amount };
+  }
+  const expense = lines.filter((l) => (kind(l) === "expense" || kind(l) === "cogs") && l.debit_amount > 0);
+  if (expense.length > 0) {
+    const line = maxBy(expense, (l) => l.debit_amount) as LineLike;
+    const paid = maxBy(lines.filter((l) => kind(l) === "bs" && l.credit_amount > 0), (l) => l.credit_amount);
+    return { isIncome: false, line, amount: paid?.credit_amount ?? line.debit_amount };
+  }
+  const line = maxBy(lines, (l) => l.debit_amount) as LineLike;
+  if (!(line.debit_amount > 0)) return null;
+  return { isIncome: false, line, amount: line.debit_amount };
+}
+
+/** ルールの文字と科目の組 (登録済みかを比べる。半角・全角や空白の違いは同じとみなす) */
+export function recurringRuleKey(matchText: string | null | undefined, accountCode: string | null | undefined): string {
+  return `${normalizeStatementText(matchText ?? "")}:${accountCode ?? ""}`;
 }
 
 interface JournalRow {
@@ -61,6 +114,7 @@ export async function detectRecurringCandidates(): Promise<
     .order("date", { ascending: false });
   const rows = (journals as JournalRow[] | null) ?? [];
   if (rows.length === 0) return [];
+  const categories = await loadAccountCategoryMap().catch(() => undefined);
 
   // partner 名のキャッシュ
   const partnerNames = new Map<string, string>();
@@ -76,6 +130,7 @@ export async function detectRecurringCandidates(): Promise<
   // グループ化: partner_id + amount でキー
   interface Group {
     partnerId: string | null;
+    isIncome: boolean;
     amount: number;
     accountCode: string;
     accountName: string;
@@ -86,18 +141,17 @@ export async function detectRecurringCandidates(): Promise<
   for (const j of rows) {
     const lines = j.journal_lines ?? [];
     if (lines.length === 0) continue;
-    // 代表行 = 最大借方の line
-    let primary = lines[0];
-    for (const ln of lines) {
-      if (ln.debit_amount > primary.debit_amount) primary = ln;
-    }
-    if (primary.debit_amount === 0) continue;
-    const key = `${primary.partner_id ?? "_no_partner"}:${primary.debit_amount}`;
+    const picked = pickRecurringLine(lines, categories);
+    if (!picked) continue;
+    const primary = picked.line;
+    const partnerId = primary.partner_id ?? lines.find((l) => l.partner_id)?.partner_id ?? null;
+    const key = `${partnerId ?? "_no_partner"}:${picked.isIncome ? "in" : "out"}:${picked.amount}`;
     let g = groups.get(key);
     if (!g) {
       g = {
-        partnerId: primary.partner_id,
-        amount: primary.debit_amount,
+        partnerId,
+        isIncome: picked.isIncome,
+        amount: picked.amount,
         accountCode: primary.account_code,
         accountName: primary.account_name,
         descriptions: [],
@@ -142,10 +196,14 @@ export async function detectRecurringCandidates(): Promise<
       }
     }
 
+    const partnerName = g.partnerId ? partnerNames.get(g.partnerId) ?? null : null;
     out.push({
       key,
       partnerId: g.partnerId,
-      partnerName: g.partnerId ? partnerNames.get(g.partnerId) ?? null : null,
+      partnerName,
+      // 明細の摘要は月ごとに日付などが変わる (「ﾃﾞﾝｷﾘﾖｳｷﾝ 0627」) ので、そのままでは翌月に当たらない
+      matchText: (partnerName ?? "").trim() || ruleTextFromDescription(topDesc),
+      isIncome: g.isIncome,
       description: topDesc,
       amount: g.amount,
       occurrences: g.dates.length,
@@ -172,7 +230,7 @@ export async function detectRecurringCandidates(): Promise<
 export async function createAutoRuleFromCandidate(
   c: RecurringCandidate,
 ): Promise<string> {
-  const matchText = (c.partnerName ?? c.description ?? "").trim();
+  const matchText = (c.matchText ?? "").trim();
   if (!matchText) throw new Error("ルール化できる取引先名/摘要がありません");
   const lo = Math.round(c.amount * 0.97);
   const hi = Math.round(c.amount * 1.03);
@@ -180,7 +238,7 @@ export async function createAutoRuleFromCandidate(
     .from("auto_rules")
     .insert({
       bank_account_id: null,
-      is_income: null,
+      is_income: c.isIncome ? 1 : 0,
       match_text: matchText,
       match_type: "contains",
       amount_min: lo,
@@ -206,7 +264,7 @@ export async function listRuledMatchTexts(): Promise<Set<string>> {
   const { data } = await db.from("auto_rules").select("match_text, account_code");
   const set = new Set<string>();
   for (const r of (data as { match_text: string; account_code: string | null }[] | null) ?? []) {
-    set.add(`${(r.match_text ?? "").trim().toLowerCase()}:${r.account_code ?? ""}`);
+    set.add(recurringRuleKey(r.match_text, r.account_code));
   }
   return set;
 }

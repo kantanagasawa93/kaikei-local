@@ -22,9 +22,11 @@ import type {
   BalanceSheetData,
 } from "./index";
 import { BS_EXTRA_ROWS_MAX, type BalanceSheetExtraRow } from "./koa210";
-import { DEFAULT_SHUMOKU, slipKind } from "@/lib/income-tax-return";
+import type { SubsidyStatement } from "./kob210";
+import { DEFAULT_SHUMOKU, parseLossDetail, slipKind, totalSlips } from "@/lib/income-tax-return";
+import { calculateSalaryIncome, incomeAdjustmentForPension } from "@/lib/tax-calculator";
 import type { ShohiCommonData } from "./shohi-common";
-import { settleThirdPeriod } from "./koa020";
+import { settleThirdPeriod, type LossReturnData } from "./koa020";
 import type { ConsumptionTaxResult } from "@/lib/consumption-tax";
 import type {
   TaxReturn,
@@ -32,11 +34,12 @@ import type {
   FixedAsset,
   FixedAssetDepreciation,
 } from "@/types";
-import { straightLineRate, monthsInService } from "@/lib/depreciation";
+import { straightLineRate, monthsInService, depreciableCost, subsidyOf } from "@/lib/depreciation";
 import {
   classifyAccountCode,
   DEFAULT_ACCOUNT_DIRECTORY,
   DEFAULT_CATEGORY_MAP,
+  getAccountByCode,
   type AccountCategoryMap,
   type AccountDirectory,
 } from "@/lib/accounts";
@@ -123,6 +126,8 @@ export interface JournalLike {
  * TaxReturn から IncomeReturnData (第一表の金額部分) を生成。
  *
  * @param opts.yoteiNouzei 予定納税額 (第 1 期分 + 第 2 期分)。税務署から通知された額
+ *
+ * 源泉徴収票から作る欄 (第二表の所得の内訳・公的年金等の源泉徴収税額) は applyWithholdingSlips で足す。
  */
 export function taxReturnToIncomeReturnData(
   tr: TaxReturn,
@@ -143,13 +148,31 @@ export function taxReturnToIncomeReturnData(
     tr.medical_deduction +
     tr.small_business_deduction;
 
-  // 所得税等の額 (= incomeTax + reconstructionTax)
-  const shotokuzeiNoGaku = tr.income_tax + tr.reconstruction_tax;
   // 事業所得 = 売上 − 経費 − 青色申告特別控除
   const businessIncome = tr.income_total - blueSpecial;
-  // 給与 (確定申告ページで源泉徴収票から計算した額。migration v17 より前の行は 0)
+  // 給与・公的年金等 (確定申告ページで源泉徴収票から計算した額。migration v17・v18 より前の行は 0)
   const salaryRevenue = Math.max(0, Math.round(tr.salary_revenue ?? 0));
   const salaryIncome = salaryRevenue > 0 ? Math.max(0, Math.round(tr.salary_income ?? 0)) : 0;
+  const pensionRevenue = Math.max(0, Math.round(tr.pension_revenue ?? 0));
+  const pensionIncome = pensionRevenue > 0 ? Math.max(0, Math.round(tr.pension_income ?? 0)) : 0;
+  // 合計 (⑫)。事業の赤字は給与・年金の所得から差し引く (損益通算)。引き切れない赤字はマイナスのまま書く
+  // (第四表 (一) の「損失額又は所得金額の合計額」と同じ額)
+  const goukei = businessIncome + salaryIncome + pensionIncome;
+  const totalIncome = tr.total_income ?? Math.max(0, goukei);
+
+  // 公的年金等以外の合計所得金額 (公的年金等控除の区分を決めた額)。給与所得は、給与と年金の両方がある時の
+  // 所得金額調整控除を差し引く前の額で数える (income-tax-return.ts と同じ)
+  const pensionAdjustment =
+    pensionRevenue > 0 && salaryRevenue > 0
+      ? incomeAdjustmentForPension(calculateSalaryIncome(salaryRevenue, tr.year), pensionIncome)
+      : 0;
+  const kotekiIgai = Math.max(0, businessIncome + salaryIncome + pensionAdjustment);
+
+  // 住宅借入金等特別控除: 申告書の欄 (ABB00650) には計算明細書の控除額を書き、差引所得税額は 0 を下回らない
+  const jutaku = Math.max(0, Math.round(tr.housing_loan_credit_input ?? 0));
+  const sashihiki = Math.max(0, tr.income_tax - jutaku);
+  // 所得税等の額 (= 差引所得税額 + 復興特別所得税額)
+  const shotokuzeiNoGaku = sashihiki + tr.reconstruction_tax;
 
   // 申告納税額 (ABB00720) = 所得税等の額 − 源泉徴収税額。黒字の時は百円未満切捨て・赤字 (還付) はそのまま
   // (KOA020 項目の仕様書の計算式。外国税額控除等は扱っていない)
@@ -158,20 +181,36 @@ export function taxReturnToIncomeReturnData(
   // 予定納税額 (ABB00730) と、第 3 期分の税額 (ABB00750 納める税金 / ABB00760 還付される税金)
   const yotei = Math.max(0, Math.round(opts?.yoteiNouzei ?? 0));
 
+  // 第四表 (損失申告用): 純損失の年 (青色) か、前の年の損失を差し引く年
+  const netLoss = tr.return_type === "blue" ? Math.max(0, Math.round(tr.net_loss ?? (goukei < 0 ? -goukei : 0))) : 0;
+  const carried = parseLossDetail(tr.loss_carryforward_detail);
+  const carryUsed = Math.max(0, Math.round(tr.loss_carryforward_used ?? 0));
+  const sonshitsu: LossReturnData | undefined =
+    netLoss > 0 || carried.some((c) => c.available > 0)
+      ? {
+          keijo_shotoku: goukei,
+          aoiro_sonshitsu: netLoss || undefined,
+          carried,
+          income_after_carryforward: Math.max(0, totalIncome - carryUsed),
+        }
+      : undefined;
+
   return {
     shinkoku_shurui: tr.return_type === "blue" ? "青色" : "白色",
 
     // 収入金額等
     eigyo_income: tr.revenue_total,
     kyuyo_income: salaryRevenue > 0 ? salaryRevenue : undefined,
+    koteki_nenkin: pensionRevenue > 0 ? pensionRevenue : undefined,
 
     // 所得金額等。tax_returns.income_total は「売上 − 経費」(青色申告特別控除前) なので、
     // 申告書の所得金額 (①・⑫) には控除後の金額を入れる。控除前のままだと
     // 決算書の所得金額と一致せず、⑫ − 所得控除 ≠ 課税される所得金額 になる。
     eigyo_shotoku: businessIncome,
     kyuyo_shotoku: salaryRevenue > 0 ? salaryIncome : undefined,
-    // 合計 (⑫)。事業の赤字は給与所得から差し引く (損益通算)
-    goukei_shotoku: businessIncome + salaryIncome,
+    koteki_nenkin_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
+    zatsu_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
+    goukei_shotoku: goukei,
 
     // 所得控除
     iryo_kojo: tr.medical_deduction,
@@ -187,6 +226,8 @@ export function taxReturnToIncomeReturnData(
     // 税金の計算
     kazei_shotoku: tr.taxable_income,
     shotokuzei: tr.income_tax,
+    jutaku_kojo: jutaku > 0 ? jutaku : undefined,
+    sashihiki_shotokuzei: sashihiki,
     fukkou_tokubetsu: tr.reconstruction_tax,
     shotokuzei_no_gaku: shotokuzeiNoGaku,
     gensen_choshu: tr.withholding_total,
@@ -195,7 +236,12 @@ export function taxReturnToIncomeReturnData(
     ...settleThirdPeriod(shinkokuNouzei, yotei),
 
     // その他
+    koteki_igai_goukei: pensionRevenue > 0 ? kotekiIgai : undefined,
     aoiro_tokubetsu_kojo: blueSpecial || undefined,
+    kurikoshi_sonshitsu: carryUsed > 0 ? carryUsed : undefined,
+    shotoku_kingaku_chosei: Math.max(0, Math.round(tr.income_adjustment ?? 0)) || undefined,
+
+    sonshitsu,
   };
 }
 
@@ -320,11 +366,12 @@ export function aggregateBlueReturnData(
 export function withholdingSlipsToIncomeDetails(
   slips: WithholdingSlip[]
 ): IncomeBreakdownItem[] {
-  // 所得の種類: 給与の源泉徴収票は「給与」、報酬の支払調書は事業所得の「営業等」
+  // 所得の種類: 給与の源泉徴収票は「給与」、報酬の支払調書は事業所得の「営業等」、
+  // 公的年金等の源泉徴収票は「雑（公的年金等）」(確定申告の手引きの書き方)
   return slips.map((s) => {
     const kind = slipKind(s);
     return {
-      kind: kind === "business" ? "営業等" : "給与",
+      kind: INCOME_DETAIL_KIND[kind],
       shumoku: (s.shumoku ?? "").trim() || DEFAULT_SHUMOKU[kind],
       payer_name: (s.payer_name ?? "").trim(),
       payer_identifier: (s.payer_address ?? "").trim() || undefined,
@@ -332,6 +379,24 @@ export function withholdingSlipsToIncomeDetails(
       withholding: s.withholding_tax,
     };
   });
+}
+
+/** 第二表「所得の内訳」の所得の種類 (10 文字まで) */
+export const INCOME_DETAIL_KIND = {
+  salary: "給与",
+  business: "営業等",
+  pension: "雑（公的年金等）",
+} as const satisfies Record<ReturnType<typeof slipKind>, string>;
+
+/**
+ * 源泉徴収票から、第二表の所得の内訳と、第一表「雑所得・一時所得等の源泉徴収税額の合計額」(ABB00810。
+ * 公的年金等の源泉徴収税額) を入れる
+ */
+export function applyWithholdingSlips(income: IncomeReturnData, slips: WithholdingSlip[]): void {
+  if (slips.length === 0) return;
+  income.income_details = withholdingSlipsToIncomeDetails(slips);
+  const pensionWithholding = totalSlips(slips).pensionWithholding;
+  income.zatsu_gensen = pensionWithholding > 0 ? pensionWithholding : undefined;
 }
 
 /** 支払者の名前か所在地が入っていない源泉徴収票の枚数 (e-Tax の「所得の内訳」では、どちらも要る) */
@@ -348,6 +413,12 @@ export function slipsMissingPayer(slips: WithholdingSlip[]): number {
  * fixed_asset_depreciations で当年の減価償却額を引き、
  * 残高を計算する (ナイーブ実装: depr_amount は year 指定で取る)。
  */
+/** 減価償却の欄の摘要 (15 文字まで)。桁区切りを入れると収まらない時は外す */
+function subsidyNote(amount: number): string {
+  const withComma = `補助金${amount.toLocaleString("ja-JP")}円控除`;
+  return withComma.length <= 15 ? withComma : `補助金${amount}円控除`;
+}
+
 export function fixedAssetsToDepreciationItems(
   assets: FixedAsset[],
   depreciations: FixedAssetDepreciation[],
@@ -371,11 +442,17 @@ export function fixedAssetsToDepreciationItems(
     const rate =
       a.depreciation_method === "straight_line" ? straightLineRate(useful) : 0;
 
+    // 補助金 (国庫補助金等の総収入金額不算入額) を受けた資産は、取得価額から差し引いた額を書く
+    // (所得税法施行令 90 条)。いくら差し引いたかは摘要に書く
+    const cost = depreciableCost(a);
+    const subsidy = subsidyOf(a);
     items.push({
       name: a.name,
       acquired: a.acquisition_date.slice(0, 7),
-      acquired_price: a.acquisition_cost,
-      depreciation_base: a.acquisition_cost - (a.residual_value || 0),
+      acquired_price: cost,
+      // 平成 19 年 4 月以後に取得した資産の定額法は、取得価額がそのまま償却の基礎になる
+      depreciation_base: cost,
+      note: subsidy > 0 ? subsidyNote(subsidy) : undefined,
       method: a.depreciation_method === "straight_line" ? "定額" : "定率",
       useful_years: useful,
       rate,
@@ -391,6 +468,38 @@ export function fixedAssetsToDepreciationItems(
   }
 
   return items;
+}
+
+// ──────────────────────────────────────────────────────────
+// fixed_assets → KOB210 国庫補助金等の総収入金額不算入に関する明細書
+// ──────────────────────────────────────────────────────────
+
+/** 補助金を受けた年 (受けた日が無い時は、資産を取得した年) */
+export function subsidyYear(a: Pick<FixedAsset, "subsidy_received_on" | "acquisition_date">): number {
+  const d = a.subsidy_received_on || a.acquisition_date;
+  return Number(String(d).slice(0, 4));
+}
+
+/**
+ * その年に受けた補助金ごとに、明細書の中身を作る。
+ * 収入にしない額は「固定資産の取得に充てた額」= 補助金 (取得価額が上限。subsidyOf)
+ */
+export function fixedAssetsToSubsidyStatements(assets: FixedAsset[], year: number): SubsidyStatement[] {
+  return assets
+    .filter((a) => subsidyOf(a) > 0 && subsidyYear(a) === year)
+    .map((a) => {
+      const excluded = subsidyOf(a);
+      return {
+        name: (a.subsidy_name ?? "").trim() || "補助金",
+        grantor: (a.subsidy_grantor ?? "").trim() || undefined,
+        purpose: `${a.name}の取得`,
+        amount: Math.round(Number(a.subsidy_amount) || 0),
+        excluded,
+        receivedOn: a.subsidy_received_on || undefined,
+        assetKind: getAccountByCode(a.asset_account_code)?.name,
+        assetDetail: a.name,
+      };
+    });
 }
 
 // ──────────────────────────────────────────────────────────

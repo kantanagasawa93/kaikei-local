@@ -27,9 +27,15 @@ import {
 } from "@/components/ui/table";
 import { getTaxBracketInfo } from "@/lib/tax-calculator";
 import {
+  carriedLossesFromReturns,
   computeIncomeTaxReturn,
+  HOUSING_LOAN_CREDIT_MAX,
+  INCOME_ADJUSTMENT_SALARY_THRESHOLD,
+  LOSS_CARRYFORWARD_YEARS,
+  parseLossDetail,
   taxReturnColumns,
   totalSlips,
+  type CarriedLossInput,
   type IncomeTaxReturnInput,
   type SlipTotals,
 } from "@/lib/income-tax-return";
@@ -60,6 +66,20 @@ export default function TaxReturnPage() {
   const [slipTotals, setSlipTotals] = useState<SlipTotals | null>(null);
   // 集計に入れられなかった明細 (科目が未分類) と、この計算に入っていないもの
   const [warnings, setWarnings] = useState<string[]>([]);
+  // 計算に入れたこと・申告の時にすること (純損失の繰越し・住宅借入金等特別控除の明細書など)
+  const [infos, setInfos] = useState<string[]>([]);
+  // 所得金額調整控除 (子ども・特別障害者等) の要件に当てはまる
+  const [incomeAdjustmentChild, setIncomeAdjustmentChild] = useState(false);
+  // 住宅借入金等特別控除の額 (計算明細書の控除額)
+  const [housingLoanCredit, setHousingLoanCredit] = useState(0);
+  // 前の年から繰り越した純損失 (損失の生じた年 → その年の初めに残っている額)。利用者が直せる
+  const [carriedLosses, setCarriedLosses] = useState<Record<number, number>>({});
+  // 前の年までの申告 (このアプリで計算したもの) から求めた額
+  const [carriedFromReturns, setCarriedFromReturns] = useState<CarriedLossInput[]>([]);
+  // 繰越損失の欄を出す (前の年の申告に損失が無くても、利用者が入れられるように)
+  const [showCarry, setShowCarry] = useState(false);
+  // 繰越損失を入れる年 (3 年前・2 年前・前年)
+  const carriedYears = Array.from({ length: LOSS_CARRYFORWARD_YEARS }, (_, i) => year - LOSS_CARRYFORWARD_YEARS + i);
 
   useEffect(() => {
     loadTaxReturn();
@@ -78,6 +98,23 @@ export default function TaxReturnPage() {
       .eq("year", year);
     setSlipTotals(slipsError ? null : totalSlips((slipRows ?? []) as WithholdingSlip[]));
 
+    // 前の 3 年の申告から、繰り越されてくる純損失を求める
+    const { data: priorRows } = await supabase
+      .from("tax_returns")
+      .select("year, return_type, net_loss, loss_carryforward_detail")
+      .gte("year", year - LOSS_CARRYFORWARD_YEARS)
+      .lte("year", year - 1);
+    const fromReturns = carriedLossesFromReturns(
+      year,
+      (priorRows ?? []) as Pick<TaxReturn, "year" | "return_type" | "net_loss" | "loss_carryforward_detail">[],
+    );
+    setCarriedFromReturns(fromReturns);
+    // この年の申告に保存した額があれば、それを使う (利用者が直した額)。無ければ前の年の申告から求めた額
+    const saved = data ? parseLossDetail(data.loss_carryforward_detail) : [];
+    const initial = saved.length > 0 ? saved : fromReturns;
+    setCarriedLosses(Object.fromEntries(initial.map((l) => [l.year, l.available])));
+    setShowCarry(initial.some((l) => l.available > 0));
+
     if (data) {
       setTaxReturn(data);
       setReturnType(data.return_type);
@@ -89,6 +126,8 @@ export default function TaxReturnPage() {
       setMedicalDeduction(data.medical_deduction);
       setSmallBusinessDeduction(data.small_business_deduction);
       setExtraWithholding(data.extra_withholding ?? 0);
+      setIncomeAdjustmentChild(Boolean(data.income_adjustment_child));
+      setHousingLoanCredit(data.housing_loan_credit_input ?? 0);
 
       // 経費内訳を読み込み
       const { data: expData } = await supabase
@@ -109,8 +148,11 @@ export default function TaxReturnPage() {
       setMedicalDeduction(0);
       setSmallBusinessDeduction(0);
       setExtraWithholding(0);
+      setIncomeAdjustmentChild(false);
+      setHousingLoanCredit(0);
     }
     setWarnings([]);
+    setInfos([]);
   }
 
   async function handleCalculate() {
@@ -221,6 +263,11 @@ export default function TaxReturnPage() {
       dependents: dependentsDeduction,
       medical: medicalDeduction,
       smallBusiness: smallBusinessDeduction,
+      incomeAdjustmentChild,
+      housingLoanCredit,
+      carriedLosses: carriedYears
+        .map((y) => ({ year: y, available: carriedLosses[y] ?? 0 }))
+        .filter((l) => l.available > 0),
     };
     const result = computeIncomeTaxReturn(input);
     nextWarnings.push(...result.notes);
@@ -272,12 +319,18 @@ export default function TaxReturnPage() {
 
     await loadTaxReturn();
     setWarnings(nextWarnings); // loadTaxReturn が消すので、その後に出す
+    setInfos(result.info);
   }
 
   const formatCurrency = (amount: number) =>
     new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY" }).format(amount);
 
   const bracketInfo = taxReturn ? getTaxBracketInfo(taxReturn.taxable_income) : null;
+  const carriedDiffers = carriedYears.some(
+    (y) => (carriedLosses[y] ?? 0) !== (carriedFromReturns.find((l) => l.year === y)?.available ?? 0),
+  );
+  const showAdjustment =
+    incomeAdjustmentChild || (slipTotals?.salaryRevenue ?? 0) > INCOME_ADJUSTMENT_SALARY_THRESHOLD;
 
   return (
     <div className="space-y-6">
@@ -328,6 +381,17 @@ export default function TaxReturnPage() {
         </div>
       )}
 
+      {infos.length > 0 && (
+        <div className="rounded-md border border-sky-300 bg-sky-50 px-4 py-3 text-sm text-sky-900 space-y-2">
+          <p className="font-semibold">計算に入れたこと・申告の時にすること</p>
+          <ul className="list-disc pl-5 space-y-1">
+            {infos.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       <Tabs defaultValue="input">
         <TabsList>
           <TabsTrigger value="input">控除入力</TabsTrigger>
@@ -358,7 +422,7 @@ export default function TaxReturnPage() {
           <Card>
             <CardHeader>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <CardTitle className="text-lg">給与・報酬の源泉徴収票</CardTitle>
+                <CardTitle className="text-lg">源泉徴収票（給与・報酬・公的年金等）</CardTitle>
                 <Link href="/withholding" className="text-sm font-medium underline underline-offset-4">
                   登録・直す →
                 </Link>
@@ -367,10 +431,10 @@ export default function TaxReturnPage() {
             <CardContent className="space-y-2 text-sm">
               {slipTotals === null ? (
                 <p className="text-amber-700">源泉徴収票を読み込めませんでした。</p>
-              ) : slipTotals.salaryCount + slipTotals.businessCount === 0 ? (
+              ) : slipTotals.salaryCount + slipTotals.businessCount + slipTotals.pensionCount === 0 ? (
                 <p className="text-muted-foreground">
-                  {year}年分の源泉徴収票はありません。給与を受け取った年や、報酬から源泉徴収された年は登録してください
-                  (給与は所得に、源泉徴収税額は差し引く税額に入ります)。
+                  {year}年分の源泉徴収票はありません。給与・公的年金等を受け取った年や、報酬から源泉徴収された年は登録してください
+                  (給与・年金は所得に、源泉徴収税額は差し引く税額に入ります)。
                 </p>
               ) : (
                 <>
@@ -393,12 +457,143 @@ export default function TaxReturnPage() {
                       </span>
                     </div>
                   )}
+                  {slipTotals.pensionCount > 0 && (
+                    <div className="flex flex-wrap justify-between gap-x-4">
+                      <span>
+                        公的年金等（{slipTotals.pensionCount}枚・{slipTotals.pensionOver65 ? "65 歳以上" : "65 歳未満"}）
+                      </span>
+                      <span className="text-muted-foreground">
+                        支払金額 {formatCurrency(slipTotals.pensionRevenue)} ・ 源泉徴収税額{" "}
+                        {formatCurrency(slipTotals.pensionWithholding)} ・ 社会保険料{" "}
+                        {formatCurrency(slipTotals.pensionSocialInsurance)}
+                      </span>
+                    </div>
+                  )}
                   <p className="text-xs text-muted-foreground">
-                    給与の支払金額は、給与所得控除を引いて所得に足します。事業の報酬は帳簿の売上に入っているので、
-                    源泉徴収税額だけを差し引きます。
+                    給与の支払金額は給与所得控除を、公的年金等は公的年金等控除を引いて所得に足します。
+                    事業の報酬は帳簿の売上に入っているので、源泉徴収税額だけを差し引きます。
                   </p>
                 </>
               )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="text-lg">税額控除・前の年の赤字</CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-5 text-sm">
+              {showAdjustment && (
+                <div className="space-y-1">
+                  <label className="flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      className="mt-1"
+                      checked={incomeAdjustmentChild}
+                      onChange={(e) => setIncomeAdjustmentChild(e.target.checked)}
+                    />
+                    <span>
+                      所得金額調整控除を受ける（本人が特別障害者 / 23 歳未満の扶養親族がいる /
+                      特別障害者の同一生計配偶者・扶養親族がいる）
+                    </span>
+                  </label>
+                  <p className="pl-6 text-xs text-muted-foreground">
+                    給与の収入が 850 万円を超える年だけ、(給与の収入 − 850 万円) × 10%（最大 15 万円）を給与所得から差し引きます。
+                    給与と公的年金等の両方がある時の調整控除は、印が無くても計算に入ります。
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <Label>住宅借入金等特別控除の額</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={HOUSING_LOAN_CREDIT_MAX}
+                  className="md:w-72"
+                  value={housingLoanCredit || ""}
+                  onChange={(e) => setHousingLoanCredit(Math.max(0, parseInt(e.target.value) || 0))}
+                  placeholder="計算明細書の控除額"
+                />
+                <p className="text-xs text-muted-foreground">
+                  住宅ローン控除を受ける年に入れます。所得税から差し引き、引き切れない分は住民税から差し引かれることがあります。
+                  e-Tax では「住宅借入金等特別控除額の計算明細書」も付けます。
+                  {slipTotals && slipTotals.salaryHousingLoan > 0 && (
+                    <>
+                      {" "}
+                      源泉徴収票の住宅借入金等特別控除の額: {formatCurrency(slipTotals.salaryHousingLoan)}（年末調整で受けた額。
+                      2 年目以降は、計算明細書の額と同じことが多い）
+                      {housingLoanCredit === 0 && (
+                        <button
+                          type="button"
+                          className="ml-1 font-medium underline underline-offset-2"
+                          onClick={() => setHousingLoanCredit(slipTotals.salaryHousingLoan)}
+                        >
+                          この額を入れる
+                        </button>
+                      )}
+                    </>
+                  )}
+                </p>
+              </div>
+
+              <div className="space-y-2">
+                <div className="font-medium">前の年から繰り越した赤字（純損失の繰越し）</div>
+                {!showCarry ? (
+                  <p className="text-xs text-muted-foreground">
+                    前の 3 年のうちに、青色申告で赤字 (所得から引き切れない損失) を繰り越した年がある時は、この年の所得から差し引けます。{" "}
+                    <button
+                      type="button"
+                      className="font-medium underline underline-offset-2"
+                      onClick={() => setShowCarry(true)}
+                    >
+                      繰り越した赤字を入れる
+                    </button>
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-xs text-muted-foreground">
+                      その年の初めに残っている額 (前の年までに差し引ききれなかった額) を入れます。古い年の分から差し引きます。
+                      このアプリで計算した前の年の申告から求めた額を最初に入れています。アプリで申告していない年は、
+                      確定申告書の控えの第四表を見て直してください。
+                    </p>
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                      {carriedYears.map((y, i) => (
+                        <div key={y} className="space-y-1">
+                          <Label>
+                            {y}年分（{LOSS_CARRYFORWARD_YEARS - i === 1 ? "前年" : `${LOSS_CARRYFORWARD_YEARS - i} 年前`}）
+                          </Label>
+                          <Input
+                            type="number"
+                            min={0}
+                            value={carriedLosses[y] || ""}
+                            onChange={(e) =>
+                              setCarriedLosses((prev) => ({ ...prev, [y]: Math.max(0, parseInt(e.target.value) || 0) }))
+                            }
+                            placeholder="0"
+                          />
+                        </div>
+                      ))}
+                    </div>
+                    {carriedDiffers && carriedFromReturns.length > 0 && (
+                      <p className="text-xs text-amber-700">
+                        前の年の申告から求めた額 (
+                        {carriedFromReturns.map((l) => `${l.year}年分 ${formatCurrency(l.available)}`).join("・")}
+                        ) と違います。{" "}
+                        <button
+                          type="button"
+                          className="font-medium underline underline-offset-2"
+                          onClick={() =>
+                            setCarriedLosses(Object.fromEntries(carriedFromReturns.map((l) => [l.year, l.available])))
+                          }
+                        >
+                          前の年の申告の額にする
+                        </button>
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
             </CardContent>
           </Card>
 
@@ -411,9 +606,10 @@ export default function TaxReturnPage() {
                 <div className="space-y-1">
                   <Label>社会保険料（源泉徴収票の分を除く）</Label>
                   <Input type="number" min={0} value={extraSocialInsurance || ""} onChange={(e) => setExtraSocialInsurance(Math.max(0, parseInt(e.target.value) || 0))} placeholder="国民年金、国民健康保険等" />
-                  {slipTotals && slipTotals.salarySocialInsurance > 0 && (
+                  {slipTotals && slipTotals.salarySocialInsurance + slipTotals.pensionSocialInsurance > 0 && (
                     <p className="text-xs text-muted-foreground">
-                      源泉徴収票の社会保険料 {formatCurrency(slipTotals.salarySocialInsurance)} は、計算で足します
+                      源泉徴収票の社会保険料{" "}
+                      {formatCurrency(slipTotals.salarySocialInsurance + slipTotals.pensionSocialInsurance)} は、計算で足します
                     </p>
                   )}
                 </div>
@@ -444,12 +640,16 @@ export default function TaxReturnPage() {
                 <div className="space-y-1">
                   <Label>源泉徴収税額（源泉徴収票を登録していない分）</Label>
                   <Input type="number" min={0} value={extraWithholding || ""} onChange={(e) => setExtraWithholding(Math.max(0, parseInt(e.target.value) || 0))} />
-                  {slipTotals && slipTotals.salaryWithholding + slipTotals.businessWithholding > 0 && (
-                    <p className="text-xs text-muted-foreground">
-                      源泉徴収票の源泉徴収税額{" "}
-                      {formatCurrency(slipTotals.salaryWithholding + slipTotals.businessWithholding)} は、計算で足します
-                    </p>
-                  )}
+                  {slipTotals &&
+                    slipTotals.salaryWithholding + slipTotals.businessWithholding + slipTotals.pensionWithholding > 0 && (
+                      <p className="text-xs text-muted-foreground">
+                        源泉徴収票の源泉徴収税額{" "}
+                        {formatCurrency(
+                          slipTotals.salaryWithholding + slipTotals.businessWithholding + slipTotals.pensionWithholding,
+                        )}{" "}
+                        は、計算で足します
+                      </p>
+                    )}
                 </div>
               </div>
 
@@ -528,9 +728,20 @@ export default function TaxReturnPage() {
                         <div className="flex justify-between">
                           <span>給与所得控除</span>
                           <span className="text-red-600">
-                            -{formatCurrency((taxReturn.salary_revenue ?? 0) - (taxReturn.salary_income ?? 0))}
+                            -
+                            {formatCurrency(
+                              (taxReturn.salary_revenue ?? 0) -
+                                (taxReturn.salary_income ?? 0) -
+                                (taxReturn.income_adjustment ?? 0),
+                            )}
                           </span>
                         </div>
+                        {(taxReturn.income_adjustment ?? 0) > 0 && (
+                          <div className="flex justify-between">
+                            <span>所得金額調整控除</span>
+                            <span className="text-red-600">-{formatCurrency(taxReturn.income_adjustment ?? 0)}</span>
+                          </div>
+                        )}
                         <div className="flex justify-between font-bold">
                           <span>給与所得</span>
                           <span>{formatCurrency(taxReturn.salary_income ?? 0)}</span>
@@ -539,17 +750,72 @@ export default function TaxReturnPage() {
                     </div>
                   )}
 
-                  {(taxReturn.salary_revenue ?? 0) > 0 && (
-                    <div className="flex justify-between font-bold">
-                      <span>合計所得金額{taxReturn.income_total - taxReturn.blue_special_deduction < 0 ? "（事業の赤字を給与所得から差し引き）" : ""}</span>
-                      <span>
-                        {formatCurrency(
-                          Math.max(
-                            0,
-                            taxReturn.income_total - taxReturn.blue_special_deduction + (taxReturn.salary_income ?? 0),
-                          ),
-                        )}
-                      </span>
+                  {(taxReturn.pension_revenue ?? 0) > 0 && (
+                    <div>
+                      <h3 className="font-semibold text-sm text-muted-foreground mb-2">公的年金等</h3>
+                      <div className="space-y-2">
+                        <div className="flex justify-between">
+                          <span>公的年金等の収入（源泉徴収票の支払金額）</span>
+                          <span>{formatCurrency(taxReturn.pension_revenue ?? 0)}</span>
+                        </div>
+                        <div className="flex justify-between">
+                          <span>公的年金等控除</span>
+                          <span className="text-red-600">
+                            -{formatCurrency((taxReturn.pension_revenue ?? 0) - (taxReturn.pension_income ?? 0))}
+                          </span>
+                        </div>
+                        <div className="flex justify-between font-bold">
+                          <span>雑所得（公的年金等）</span>
+                          <span>{formatCurrency(taxReturn.pension_income ?? 0)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  {((taxReturn.salary_revenue ?? 0) > 0 ||
+                    (taxReturn.pension_revenue ?? 0) > 0 ||
+                    (taxReturn.net_loss ?? 0) > 0 ||
+                    (taxReturn.loss_carryforward_used ?? 0) > 0) && (
+                    <div className="space-y-2">
+                      <div className="flex justify-between font-bold">
+                        <span>
+                          合計所得金額
+                          {taxReturn.income_total - taxReturn.blue_special_deduction < 0 &&
+                          (taxReturn.salary_revenue ?? 0) + (taxReturn.pension_revenue ?? 0) > 0
+                            ? "（事業の赤字をほかの所得から差し引き）"
+                            : ""}
+                        </span>
+                        <span>
+                          {formatCurrency(
+                            taxReturn.total_income ??
+                              Math.max(
+                                0,
+                                taxReturn.income_total -
+                                  taxReturn.blue_special_deduction +
+                                  (taxReturn.salary_income ?? 0) +
+                                  (taxReturn.pension_income ?? 0),
+                              ),
+                          )}
+                        </span>
+                      </div>
+                      {(taxReturn.loss_carryforward_used ?? 0) > 0 && (
+                        <div className="flex justify-between text-sm">
+                          <span>前の年から繰り越した赤字（純損失）</span>
+                          <span className="text-red-600">-{formatCurrency(taxReturn.loss_carryforward_used ?? 0)}</span>
+                        </div>
+                      )}
+                      {(taxReturn.net_loss ?? 0) > 0 && (
+                        <div className="rounded-md bg-muted/60 px-3 py-2 text-sm">
+                          <div className="flex justify-between font-medium">
+                            <span>翌年以後に繰り越せる赤字（純損失）</span>
+                            <span>{formatCurrency(taxReturn.net_loss ?? 0)}</span>
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            期限内に、第四表 (損失申告用) を付けて申告すると、翌年から 3 年間の所得から差し引けます
+                            (e-Tax 用のファイルには第四表を入れます)。
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -587,6 +853,25 @@ export default function TaxReturnPage() {
                         <span>所得税額</span>
                         <span>{formatCurrency(taxReturn.income_tax)}</span>
                       </div>
+                      {(taxReturn.housing_loan_credit_input ?? 0) > 0 && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>
+                              住宅借入金等特別控除
+                              {(taxReturn.housing_loan_credit ?? 0) < (taxReturn.housing_loan_credit_input ?? 0)
+                                ? `（${formatCurrency(taxReturn.housing_loan_credit_input ?? 0)} のうち、所得税から引ける分）`
+                                : ""}
+                            </span>
+                            <span className="text-green-600">-{formatCurrency(taxReturn.housing_loan_credit ?? 0)}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span>差引所得税額</span>
+                            <span>
+                              {formatCurrency(Math.max(0, taxReturn.income_tax - (taxReturn.housing_loan_credit ?? 0)))}
+                            </span>
+                          </div>
+                        </>
+                      )}
                       <div className="flex justify-between">
                         <span>復興特別所得税</span>
                         <span>{formatCurrency(taxReturn.reconstruction_tax)}</span>

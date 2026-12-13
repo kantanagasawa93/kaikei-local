@@ -123,6 +123,19 @@ export interface FixedAsset {
   disposed_at: string | null;
   notes: string | null;
   created_at: string;
+  /**
+   * 国庫補助金等のうち、総収入金額に算入しない額 (所得税法 42 条。migration v18)。
+   * 取得価額からこの額を差し引いた額を基に償却する
+   */
+  subsidy_amount?: number | null;
+  /** 補助金の名称 (例: クリーンエネルギー自動車導入促進補助金) */
+  subsidy_name?: string | null;
+  /** 補助金を交付した者の名称 */
+  subsidy_grantor?: string | null;
+  /** 補助金の交付を受けた日 (YYYY-MM-DD) */
+  subsidy_received_on?: string | null;
+  /** 買った時の仕訳 (消費税の計算で、事業で使う割合の分だけを課税仕入に数える) */
+  purchase_journal_id?: string | null;
 }
 
 export interface FixedAssetDepreciation {
@@ -292,7 +305,7 @@ export interface BankTransaction {
  *   salary   = 給与所得の源泉徴収票。支払金額を給与の収入として申告書に足す
  *   business = 報酬・料金などの支払調書。売上は帳簿にあるので、源泉徴収税額だけを足す
  */
-export type WithholdingIncomeKind = "salary" | "business";
+export type WithholdingIncomeKind = "salary" | "business" | "pension";
 
 export interface WithholdingSlip {
   id: string;
@@ -302,6 +315,8 @@ export interface WithholdingSlip {
   income_kind?: WithholdingIncomeKind | null;
   /** e-Tax「所得の内訳」の種目 (給料・賞与 / 原稿料 など)。空なら種類ごとの既定 */
   shumoku?: string | null;
+  /** 公的年金等: 受け取る人が、その年の 12 月 31 日に 65 歳以上か (0/1。migration v18) */
+  pension_over_65?: number | boolean | null;
   payer_name: string | null;
   /** 支払者の所在地 (または法人番号)。e-Tax の「所得の内訳」に要る */
   payer_address: string | null;
@@ -336,6 +351,25 @@ export interface TaxReturn {
   extra_social_insurance?: number | null;
   /** 源泉徴収票を登録していない源泉徴収税額。withholding_total は合計 */
   extra_withholding?: number | null;
+  /** 合計所得金額 (繰越損失を差し引く前。migration v18 より前の行は無い) */
+  total_income?: number | null;
+  /** その年に生じた純損失のうち、翌年以後に繰り越せる額 (青色申告) */
+  net_loss?: number | null;
+  /** 前年以前から繰り越した損失のうち、その年に差し引いた額 */
+  loss_carryforward_used?: number | null;
+  /** 繰越損失の内訳 (JSON: [{ year, available, used }]) */
+  loss_carryforward_detail?: string | null;
+  /** 住宅借入金等特別控除の額 (計算明細書の額。利用者が入れる) */
+  housing_loan_credit_input?: number | null;
+  /** 住宅借入金等特別控除のうち、実際に差し引いた額 (所得税額が上限) */
+  housing_loan_credit?: number | null;
+  /** 所得金額調整控除 (子ども・特別障害者等) の要件に当てはまるか (0/1) */
+  income_adjustment_child?: number | boolean | null;
+  /** 所得金額調整控除額 */
+  income_adjustment?: number | null;
+  /** 公的年金等の収入金額 / 雑所得 (公的年金等控除の後) */
+  pension_revenue?: number | null;
+  pension_income?: number | null;
   basic_deduction: number;
   social_insurance_deduction: number;
   life_insurance_deduction: number;

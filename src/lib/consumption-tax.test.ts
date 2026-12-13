@@ -550,13 +550,41 @@ describe("aggregateConsumption: DB から集計する", () => {
     asset.run("fa3", "架空の旧車両", "162", "2024-05-01", 1_100_000, 6, 50); // 別の年に取得
 
     const agg = await aggregateConsumption(2026);
-    expect(agg.partialUseAssets).toEqual([{ name: "架空の車両", businessRatio: 80, cost: 3_300_000 }]);
+    expect(agg.partialUseAssets).toEqual([
+      { name: "架空の車両", businessRatio: 80, cost: 3_300_000, linked: false, excluded: 0 },
+    ]);
     // 金額は変えない (購入の仕訳と台帳が結び付いていないので、どの明細かを決められない)
     expect(agg.taxablePurchases.standard).toBe(3_300_000);
     const note = aggregateNotes(agg, "standard").find((n) => n.text.includes("固定資産"));
     expect(note?.level).toBe("warn");
     expect(note?.text).toContain("「架空の車両」(事業専用割合 80%)");
     expect(aggregateNotes(agg, "simplified").some((n) => n.text.includes("固定資産"))).toBe(false);
+  });
+
+  it("買った時の仕訳と結び付いた家事共用の資産は、事業で使う割合の分だけを課税仕入に数える", async () => {
+    journal("buy", "2026-05-01", [["162", 3_300_000, 0, "P10"], ["110", 0, 3_300_000, "OUT"]]);
+    journal("pc", "2026-06-01", [["163", 220_000, 0, "P10"], ["110", 0, 220_000, "OUT"]]);
+    // 前の年に買った資産の仕訳 (この年の集計には入らない)
+    journal("old", "2025-05-01", [["162", 1_100_000, 0, "P10"], ["110", 0, 1_100_000, "OUT"]]);
+    const asset = t.raw.prepare(
+      "INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years, business_ratio, purchase_journal_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    asset.run("fa1", "架空の車両", "162", "2026-05-01", 3_300_000, 6, 80, "buy");
+    asset.run("fa2", "架空のパソコン", "163", "2026-06-01", 220_000, 4, 100, "pc");
+    asset.run("fa3", "架空の旧車両", "162", "2025-05-01", 1_100_000, 6, 50, "old");
+
+    const agg = await aggregateConsumption(2026);
+    // 3,300,000 のうち家事の 20% = 660,000 を除く
+    expect(agg.taxablePurchases.standard).toBe(2_640_000 + 220_000);
+    expect(agg.privateUseExcluded.standard).toBe(660_000);
+    expect(agg.partialUseAssets).toEqual([
+      { name: "架空の車両", businessRatio: 80, cost: 3_300_000, linked: true, excluded: 660_000 },
+    ]);
+    const notes = aggregateNotes(agg, "standard");
+    expect(notes.find((n) => n.text.includes("架空の車両"))).toMatchObject({ level: "info" });
+    expect(notes.find((n) => n.text.includes("架空の車両"))?.text).toContain("家事の分 660,000 円");
+    // 2 割特例・簡易課税では仕入を使わないので、何も言わない
+    expect(aggregateNotes(agg, "special").some((n) => n.text.includes("架空の車両"))).toBe(false);
   });
 
   it("仕訳が無い年は 0", async () => {

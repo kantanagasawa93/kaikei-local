@@ -16,6 +16,20 @@ export function straightLineRate(usefulLifeYears: number): number {
   return straightLineRateMilli(usefulLifeYears) / 1000;
 }
 
+/** 補助金の額 (0 未満・取得価額を超える値は丸める) */
+export function subsidyOf(asset: Pick<FixedAsset, "acquisition_cost" | "subsidy_amount">): number {
+  const cost = Math.max(0, Math.round(Number(asset.acquisition_cost) || 0));
+  return Math.min(cost, Math.max(0, Math.round(Number(asset.subsidy_amount) || 0)));
+}
+
+/**
+ * 償却の基になる取得価額 = 実際の取得価額 − 国庫補助金等の総収入金額不算入額 (所得税法 42 条・施行令 90 条)。
+ * 補助金は収入にならない代わりに、その分は償却費 (経費) にもならない。決算書の「取得価額」もこの額を書く。
+ */
+export function depreciableCost(asset: Pick<FixedAsset, "acquisition_cost" | "subsidy_amount">): number {
+  return Math.max(0, Math.round(Number(asset.acquisition_cost) || 0)) - subsidyOf(asset);
+}
+
 /**
  * "YYYY-MM-DD" を年・月に分解する。Date パースだと日付だけの文字列は UTC 解釈に
  * なり実行環境のタイムゾーン次第で月がずれるため、文字列から直接取り出す。
@@ -52,18 +66,18 @@ function walkSchedule(
   asset: FixedAsset,
   throughYear: number
 ): { depreciation: number; bookValue: number } {
+  // 補助金 (国庫補助金等) を受けた資産は、取得価額から補助金を引いた額を基に償却する
+  const cost = depreciableCost(asset);
   if (asset.depreciation_method === "none" || !asset.useful_life_years) {
-    return { depreciation: 0, bookValue: asset.acquisition_cost };
+    return { depreciation: 0, bookValue: cost };
   }
   const acq = parseYearMonth(asset.acquisition_date);
   if (throughYear < acq.year) {
-    return { depreciation: 0, bookValue: asset.acquisition_cost };
+    return { depreciation: 0, bookValue: cost };
   }
-  const annualLimit = Math.floor(
-    (asset.acquisition_cost * straightLineRateMilli(asset.useful_life_years)) / 1000
-  );
+  const annualLimit = Math.floor((cost * straightLineRateMilli(asset.useful_life_years)) / 1000);
   const minBook = Math.max(1, asset.residual_value || 0);
-  let book = asset.acquisition_cost;
+  let book = cost;
   let dep = 0;
   for (let y = acq.year; y <= throughYear; y++) {
     const limit =

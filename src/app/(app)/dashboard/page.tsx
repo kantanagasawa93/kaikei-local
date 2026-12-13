@@ -20,6 +20,7 @@ import {
   detectRecurringCandidates,
   createAutoRuleFromCandidate,
   listRuledMatchTexts,
+  recurringRuleKey,
   type RecurringCandidate,
 } from "@/lib/recurring";
 import { toast } from "@/lib/toast";
@@ -97,7 +98,7 @@ export default function DashboardPage() {
 
   // Round 28 ㊦: 定期取引候補をワンクリックで auto_rules に登録
   function candidateRuleKey(r: RecurringCandidate): string {
-    return `${(r.partnerName ?? r.description ?? "").trim().toLowerCase()}:${r.accountCode ?? ""}`;
+    return recurringRuleKey(r.matchText, r.accountCode);
   }
   async function handleMakeRule(r: RecurringCandidate) {
     try {
@@ -499,7 +500,7 @@ export default function DashboardPage() {
                   <div
                     key={r.key}
                     className="flex items-center gap-2 text-sm py-1 border-b border-purple-100 last:border-0"
-                    title={`過去 ${r.occurrences} 回 / 平均間隔 ${r.avgIntervalDays} 日 / 直近 ${r.lastSeen}`}
+                    title={`過去 ${r.occurrences} 回 / 平均間隔 ${r.avgIntervalDays} 日 / 直近 ${r.lastSeen} / ルールの文字「${r.matchText}」`}
                   >
                     <span className="text-[10px] text-purple-700 font-medium w-12">
                       {rhythmLabel}
@@ -510,8 +511,11 @@ export default function DashboardPage() {
                     <span className="text-xs text-muted-foreground w-20 truncate">
                       {r.accountName}
                     </span>
-                    <span className="text-sm tabular-nums w-24 text-right">
-                      ¥{fmt(r.amount)}
+                    <span
+                      className={`text-sm tabular-nums w-24 text-right ${r.isIncome ? "text-green-700" : ""}`}
+                      title={r.isIncome ? "入金" : "出金"}
+                    >
+                      {r.isIncome ? "+" : ""}¥{fmt(r.amount)}
                     </span>
                     <Badge variant="secondary" className="text-[10px] w-12 justify-center">
                       ×{r.occurrences}
