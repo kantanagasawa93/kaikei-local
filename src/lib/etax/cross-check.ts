@@ -19,7 +19,7 @@
  * 見つけても、ファイルは作る (止めない)。利用者に見せて、元のデータを直してもらう。
  */
 
-import type { IncomeReturnData } from "./koa020";
+import { needsLossForm, type IncomeReturnData } from "./koa020";
 import { INCOME_DETAIL_KIND } from "./mapping";
 import { INCOME_ADJUSTMENT_SALARY_THRESHOLD } from "@/lib/tax-calculator";
 import { type BlueReturnData, computeBlueProfitLoss } from "./koa210";
@@ -118,6 +118,12 @@ export function crossCheckShotoku(
     issues.push(
       `住宅借入金等特別控除 (${yen(income.jutaku_kojo ?? 0)}) を入れています。e-Tax で「住宅借入金等特別控除額の計算明細書」` +
         "(住み始めた年月日・控除の区分など) を作って付けてください。このファイルには明細書を入れていません。"
+    );
+  }
+  if (needsLossForm(income.sonshitsu) && (income.jouto_ichiji ?? []).length > 0) {
+    issues.push(
+      "総合課税の譲渡所得がある年の第四表 (損失申告用) は、譲渡所得を経常所得の欄に含めて書いています (「総合譲渡」の欄は空)。" +
+        "e-Tax で読み込んだ後、第四表の「総合譲渡」の欄を確かめて直してください。"
     );
   }
 

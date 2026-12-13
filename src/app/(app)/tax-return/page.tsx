@@ -33,6 +33,7 @@ import {
   INCOME_ADJUSTMENT_SALARY_THRESHOLD,
   LOSS_CARRYFORWARD_YEARS,
   parseLossDetail,
+  parseTransferDetail,
   taxReturnColumns,
   totalSlips,
   type CarriedLossInput,
@@ -40,9 +41,10 @@ import {
   type SlipTotals,
 } from "@/lib/income-tax-return";
 import { classifyAccountCode, loadAccountCategoryMap } from "@/lib/accounts";
+import { transferPartsForYear } from "@/lib/fixed-assets";
 import { toast } from "@/lib/toast";
 import { FileCheck, Calculator, FileDown } from "lucide-react";
-import type { TaxReturn, TaxReturnExpense, JournalLine, WithholdingSlip } from "@/types";
+import type { FixedAsset, TaxReturn, TaxReturnExpense, JournalLine, WithholdingSlip } from "@/types";
 import { exportTaxReturnPdf, downloadBlob } from "@/lib/pdf-export";
 
 export default function TaxReturnPage() {
@@ -233,6 +235,11 @@ export default function TaxReturnPage() {
       .eq("year", year);
     if (slipsError) throw slipsError;
 
+    // 固定資産台帳で手放した (売った・下取りに出した) 事業用の資産 → 総合課税の譲渡所得
+    const { data: assetRows, error: assetError } = await supabase.from("fixed_assets").select("*");
+    if (assetError) throw assetError;
+    const transfers = transferPartsForYear((assetRows ?? []) as FixedAsset[], year);
+
     const nextWarnings: string[] = [];
     if (unclassified.size > 0) {
       const total = [...unclassified.values()].reduce((a, v) => a + v.count, 0);
@@ -268,6 +275,8 @@ export default function TaxReturnPage() {
       carriedLosses: carriedYears
         .map((y) => ({ year: y, available: carriedLosses[y] ?? 0 }))
         .filter((l) => l.available > 0),
+      transfers: transfers.parts,
+      separateTransfers: transfers.separate,
     };
     const result = computeIncomeTaxReturn(input);
     nextWarnings.push(...result.notes);
@@ -326,6 +335,7 @@ export default function TaxReturnPage() {
     new Intl.NumberFormat("ja-JP", { style: "currency", currency: "JPY" }).format(amount);
 
   const bracketInfo = taxReturn ? getTaxBracketInfo(taxReturn.taxable_income) : null;
+  const transferDetail = taxReturn ? parseTransferDetail(taxReturn.transfer_detail) : null;
   const carriedDiffers = carriedYears.some(
     (y) => (carriedLosses[y] ?? 0) !== (carriedFromReturns.find((l) => l.year === y)?.available ?? 0),
   );
@@ -772,8 +782,45 @@ export default function TaxReturnPage() {
                     </div>
                   )}
 
+                  {transferDetail && (
+                    <div>
+                      <h3 className="font-semibold text-sm text-muted-foreground mb-2">
+                        譲渡所得（総合課税・固定資産台帳で手放した事業用の資産）
+                      </h3>
+                      <div className="space-y-2">
+                        {(transferDetail.shortRevenue > 0 || transferDetail.shortCost > 0) && (
+                          <div className="flex justify-between">
+                            <span>短期（取得から 5 年以内）: 収入 − 取得費</span>
+                            <span>
+                              {formatCurrency(transferDetail.shortRevenue)} − {formatCurrency(transferDetail.shortCost)}
+                            </span>
+                          </div>
+                        )}
+                        {(transferDetail.longRevenue > 0 || transferDetail.longCost > 0) && (
+                          <div className="flex justify-between">
+                            <span>長期（5 年超）: 収入 − 取得費</span>
+                            <span>
+                              {formatCurrency(transferDetail.longRevenue)} − {formatCurrency(transferDetail.longCost)}
+                            </span>
+                          </div>
+                        )}
+                        {transferDetail.specialDeduction > 0 && (
+                          <div className="flex justify-between">
+                            <span>特別控除</span>
+                            <span className="text-red-600">-{formatCurrency(transferDetail.specialDeduction)}</span>
+                          </div>
+                        )}
+                        <div className="flex justify-between font-bold">
+                          <span>総合譲渡（短期 + 長期 × 1/2）</span>
+                          <span>{formatCurrency(taxReturn.transfer_income ?? 0)}</span>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {((taxReturn.salary_revenue ?? 0) > 0 ||
                     (taxReturn.pension_revenue ?? 0) > 0 ||
+                    transferDetail ||
                     (taxReturn.net_loss ?? 0) > 0 ||
                     (taxReturn.loss_carryforward_used ?? 0) > 0) && (
                     <div className="space-y-2">

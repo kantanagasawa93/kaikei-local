@@ -13,7 +13,17 @@ export const TAX_CLASSES: TaxClass[] = [
   { code: "P10",  name: "課対仕入10%",    rate: 10, kind: "taxable_purchase", reduced: false, sort_order: 80 },
   { code: "P08R", name: "課対仕入8%(軽)", rate: 8,  kind: "taxable_purchase", reduced: true,  sort_order: 90 },
   { code: "P08",  name: "課対仕入8%",     rate: 8,  kind: "taxable_purchase", reduced: false, sort_order: 100 },
+  // インボイスの無い仕入 (免税事業者・登録していない事業者から)。本則課税では、経過措置の割合だけを控除する
+  // (migration v19 で税区分マスタにも足した)。1 万円未満の仕入は、少額特例でインボイスが無くても全額を控除できる
+  // (基準期間の課税売上高が 1 億円以下などの事業者。2029-09 まで) ので、この税区分にしない
+  { code: "P10N",  name: "課対仕入10%(インボイスなし)",     rate: 10, kind: "taxable_purchase", reduced: false, sort_order: 102, no_invoice: true },
+  { code: "P08RN", name: "課対仕入8%(軽)(インボイスなし)", rate: 8,  kind: "taxable_purchase", reduced: true,  sort_order: 104, no_invoice: true },
 ];
+
+/** インボイスのある課税仕入の税区分 → インボイスの無い同じ税率の税区分 (見直しの付け替え用) */
+export const NO_INVOICE_TAX_CODE: Readonly<Record<string, string>> = { P10: "P10N", P08R: "P08RN", P08: "P08RN" };
+/** インボイスの無い税区分 → インボイスのある同じ税率の税区分 */
+export const WITH_INVOICE_TAX_CODE: Readonly<Record<string, string>> = { P10N: "P10", P08RN: "P08R" };
 
 export function getTaxClass(code: string | null | undefined): TaxClass | undefined {
   if (!code) return undefined;
@@ -101,6 +111,7 @@ const NON_TAXABLE_ACCOUNT_TAX_CODE: Record<string, "OUT" | "EXM"> = {
   "613": "OUT", // 給料賃金 (不課税)
   "615": "EXM", // 利子割引料 (非課税)
   "617": "OUT", // 貸倒金
+  "625": "OUT", // 固定資産除却損 (取得時に課税済み)
 };
 
 /**

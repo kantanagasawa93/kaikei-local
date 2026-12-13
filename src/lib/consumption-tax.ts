@@ -13,6 +13,7 @@
  *   課税標準額            税率ごとに、税込の課税売上 × 100/110 (軽減は 100/108) → 千円未満切捨て
  *   消費税額 (国税)       課税標準額 × 7.8% (軽減は 6.24%)
  *   控除対象仕入税額      本則: 税率ごとに、税込の課税仕入 × 7.8/110 (軽減は 6.24/108)  [割戻し計算]
+ *                               インボイスの無い仕入は、さらに経過措置の割合 (80%・70%…) を掛ける
  *                         簡易: 消費税額 × みなし仕入率
  *                         2 割特例: 消費税額 × 80% / 3 割特例: 消費税額 × 70%
  *   差引税額 (国税)       消費税額 − 控除税額 → 百円未満切捨て (控除の方が多ければ還付)
@@ -21,15 +22,19 @@
  * 家事按分 (allocations.ts) を帳簿に反映した科目は、家事分を課税仕入から除く
  * (家事で使う分は課税仕入にならない。按分の仕訳は「対象外」で振り替えるので、税区分の集計だけでは除けない)。
  *
+ * インボイスの無い仕入 (免税事業者などからの仕入。税区分「課対仕入(インボイスなし)」) は、仕訳の日付で
+ * 経過措置の割合を決めて控除する (2023-10〜2026-09 は 80%・2026-10〜2028-09 は 70%・2028-10〜2030-09 は 50%・
+ * 2030-10〜2031-09 は 30%。令和 8 年度改正)。付表 2-3 の ⑪⑫ に書く金額。
+ *
+ * 中間納付をした年は、納付税額から差し引く (多く納めていた分は中間納付還付税額)。
+ *
  * 対応していないもの (画面に注意書きを出す):
  *   - 事業専用割合が 100% でない固定資産の購入のうち、固定資産台帳で買った時の仕訳と結び付けていないもの
  *     (結び付けたものは、事業で使う割合の分だけを課税仕入に数える)
- *   - インボイスの無い仕入 (免税事業者などからの仕入) の控除の制限
- *     (2023-10〜2026-09 は 80%・2026-10〜2028-09 は 70%・2028-10〜2030-09 は 50%・2030-10〜2031-09 は 30%)。
- *     税区分で区別していないので、全額を控除として計算する
  *   - 簡易課税で 2 種類以上の事業がある時 (事業区分ごとの売上が要る)
- *   - 貸倒れ・中間納付
+ *   - 貸倒れ
  *   - 課税売上割合が 95% 未満の時の個別対応方式 (一括比例配分方式で計算する)
+ *   - 一の免税事業者などからの仕入が年 1 億円を超える時の、経過措置の上限 (個人は 2027 年分から)
  *
  * 2 割特例は令和 8 年分 (2026 年) まで。令和 9・10 年分 (2027・2028 年) は、個人事業者に限り 3 割特例
  * (納付税額を売上税額の 3 割にできる)。国税庁「インボイス制度に関する令和 8 年度税制改正について」。
@@ -39,6 +44,8 @@ import { classifyAccountCode, loadAccountCategoryMap, type AccountCategoryMap } 
 import { getSettingStrict, setSetting } from "@/lib/app-settings";
 import { db } from "@/lib/localDb";
 import { TAX_CLASSES } from "@/lib/tax-classes";
+import { disposalYearMonth } from "@/lib/depreciation";
+import type { FixedAsset } from "@/types";
 
 /** 税率ごとの金額 (standard = 10% / reduced = 軽減 8%) */
 export interface RateAmounts {
@@ -87,12 +94,38 @@ export function specialRuleFor(year: number): SpecialRule | null {
   return null;
 }
 
+/**
+ * インボイス (適格請求書) の無い課税仕入を、何 % 控除できるか (経過措置。仕入をした日で決まる)。
+ *   〜2023-09-30: 100% (インボイス制度の前。区分記載請求書で全額)
+ *   2023-10-01〜2026-09-30: 80% / 2026-10-01〜2028-09-30: 70% / 2028-10-01〜2030-09-30: 50% /
+ *   2030-10-01〜2031-09-30: 30% / それ以後: 0% (令和 8 年度改正で 2 年延びた)
+ */
+export function noInvoiceCreditPercent(date: string): number {
+  if (date < "2023-10-01") return 100;
+  if (date < "2026-10-01") return 80;
+  if (date < "2028-10-01") return 70;
+  if (date < "2030-10-01") return 50;
+  if (date < "2031-10-01") return 30;
+  return 0;
+}
+
+/** インボイスの無い課税仕入 (税込)。控除できる割合ごとにまとめたもの */
+export interface NoInvoicePurchase {
+  /** 控除できる割合 (80・70・50・30・0) */
+  percent: number;
+  amounts: RateAmounts;
+}
+
 export interface ConsumptionInput {
   year: number;
   /** 課税売上 (税込)。値引き・返品を引いた後 */
   taxableSales: RateAmounts;
-  /** 課税仕入 (税込)。経費・固定資産の購入を含み、値引き・返品と家事分を引いた後 */
+  /** 課税仕入 (税込)。経費・固定資産の購入を含み、値引き・返品と家事分を引いた後。インボイスの無い仕入は含まない */
   taxablePurchases: RateAmounts;
+  /** インボイスの無い課税仕入 (税込・家事分を引いた後)。本則課税で、経過措置の割合だけを控除する */
+  noInvoicePurchases?: NoInvoicePurchase[];
+  /** 中間納付をした額 (国税の消費税・地方消費税)。納付税額から差し引く */
+  interim?: { national: number; local: number };
   /** 輸出免税の売上 (課税売上割合の計算にだけ使う) */
   exportSales?: number;
   /** 非課税の売上 (課税売上割合の計算にだけ使う) */
@@ -132,8 +165,30 @@ export interface ConsumptionTaxResult {
   localDue: number;
   /** 地方消費税の還付額 */
   localRefund: number;
-  /** 消費税及び地方消費税の合計。納付は正・還付は負 */
+  /** 中間納付税額 (国税) */
+  interimNational: number;
+  /** 中間納付譲渡割額 (地方消費税) */
+  interimLocal: number;
+  /** 納付税額 (国税) = 差引税額 − 中間納付税額 (0 未満は 0) */
+  nationalPayable: number;
+  /** 中間納付還付税額 (国税) = 中間納付税額 − 差引税額 (中間納付の方が多い時) */
+  nationalInterimRefund: number;
+  /** 納付譲渡割額 (地方消費税) */
+  localPayable: number;
+  /** 中間納付還付譲渡割額 (地方消費税) */
+  localInterimRefund: number;
+  /** 消費税及び地方消費税の合計 (申告の時に納める額)。納付は正・還付は負。中間納付を差し引いた後 */
   total: number;
+  /** 課税仕入 (インボイスのあるもの) の税込の額と、含まれる消費税額 (国税) → 付表 2-3 ⑨⑩ */
+  purchases: { included: RateAmounts & { total: number }; tax: RateAmounts & { total: number } };
+  /** インボイスの無い仕入の税込の額と、経過措置で控除できる消費税額 → 付表 2-3 ⑪⑫ */
+  transitional: { included: RateAmounts & { total: number }; tax: RateAmounts & { total: number } };
+  /** 課税仕入れ等の税額の合計額 (課税売上割合を掛ける前) → 付表 2-3 ⑰ */
+  purchaseTaxTotal: RateAmounts & { total: number };
+  /** 仕入税額を全額控除した (課税売上割合 95% 以上・課税売上高 5 億円以下)。本則課税の時だけ意味がある */
+  fullCredit: boolean;
+  /** 簡易課税のみなし仕入率 (%)。それ以外は null */
+  deemedRate: number | null;
   notes: ConsumptionNote[];
 }
 
@@ -186,6 +241,28 @@ const METHOD_NAME: Record<Exclude<ConsumptionMethod, "special">, string> = {
   simplified: "簡易課税",
 };
 
+/**
+ * インボイスの無い仕入のうち、経過措置で控除できる消費税額 (国税)。
+ * 税率ごとに、税込の額 × 7.8/110 (軽減は 6.24/108) × 控除できる割合。割合ごとに端数を切り捨てて足す
+ */
+export function transitionalCredit(groups: readonly NoInvoicePurchase[] | undefined): {
+  included: RateAmounts;
+  tax: RateAmounts;
+} {
+  const included = { standard: 0, reduced: 0 };
+  const tax = { standard: 0, reduced: 0 };
+  for (const g of groups ?? []) {
+    const pct = Math.min(100, Math.max(0, Math.round(Number(g.percent) || 0)));
+    const standard = nonNegative(g.amounts.standard);
+    const reduced = nonNegative(g.amounts.reduced);
+    included.standard += standard;
+    included.reduced += reduced;
+    tax.standard += Math.floor((standard * 78 * pct) / 110000);
+    tax.reduced += Math.floor((reduced * 624 * pct) / 1080000);
+  }
+  return { included, tax };
+}
+
 /** 納付税額を計算する。 */
 export function computeConsumptionTax(method: ConsumptionMethod, input: ConsumptionInput): ConsumptionTaxResult {
   const notes: ConsumptionNote[] = [];
@@ -195,6 +272,20 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
   const salesExcluded = excludeTax(input.taxableSales);
   const taxBase = taxBaseOf(salesExcluded);
   const salesTax = nationalTaxOnBase(taxBase);
+
+  // 仕入の内訳 (付表 2-3)。本則課税の控除に使う。ほかの方式でも画面に出すために計算しておく
+  const purchasesIncluded = {
+    standard: nonNegative(input.taxablePurchases.standard),
+    reduced: nonNegative(input.taxablePurchases.reduced),
+  };
+  const purchasesTax = nationalTaxInPurchases(purchasesIncluded);
+  const transitional = transitionalCredit(input.noInvoicePurchases);
+  const purchaseTaxTotal = {
+    standard: purchasesTax.standard + transitional.tax.standard,
+    reduced: purchasesTax.reduced + transitional.tax.reduced,
+  };
+  let fullCredit = true;
+  let deemedRate: number | null = null;
 
   // 課税売上割合 = (課税売上 (税抜) + 輸出免税) ÷ (課税売上 (税抜) + 輸出免税 + 非課税売上)
   const exportSales = nonNegative(input.exportSales);
@@ -209,10 +300,10 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
   let unavailable = false;
 
   if (method === "standard") {
-    const raw = nationalTaxInPurchases(input.taxablePurchases);
+    const raw = purchaseTaxTotal;
     // 課税売上高が 5 億円以下で、課税売上割合が 95% 以上なら全額を控除できる。
     // それ以外は一括比例配分方式 (控除する税額 × 課税売上割合)
-    const fullCredit = taxableSalesRatio >= 0.95 && ratioNumerator <= 500_000_000;
+    fullCredit = taxableSalesRatio >= 0.95 && ratioNumerator <= 500_000_000;
     if (fullCredit) {
       credit = raw;
     } else {
@@ -233,6 +324,7 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
     const type = businessTypeOf(input.businessType);
     credit = percentOf(salesTax, type.deemedRate);
     creditBasis = `みなし仕入率 ${type.deemedRate}% (${type.label})`;
+    deemedRate = type.deemedRate;
   } else if (special) {
     credit = percentOf(salesTax, special.creditPercent);
     creditBasis = `売上の消費税額の ${special.creditPercent}% (${special.name})`;
@@ -243,6 +335,14 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
       text: `${input.year} 年分は、2 割特例・3 割特例のどちらも使えません (2 割特例は 2026 年分まで・3 割特例は 2027〜2028 年分)。`,
     });
   }
+
+  const breakdown = {
+    purchases: { included: withTotal(purchasesIncluded), tax: withTotal(purchasesTax) },
+    transitional: { included: withTotal(transitional.included), tax: withTotal(transitional.tax) },
+    purchaseTaxTotal: withTotal(purchaseTaxTotal),
+    fullCredit,
+    deemedRate,
+  };
 
   if (unavailable) {
     const zero = { standard: 0, reduced: 0, total: 0 };
@@ -260,7 +360,14 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
       nationalRefund: 0,
       localDue: 0,
       localRefund: 0,
+      interimNational: 0,
+      interimLocal: 0,
+      nationalPayable: 0,
+      nationalInterimRefund: 0,
+      localPayable: 0,
+      localInterimRefund: 0,
       total: 0,
+      ...breakdown,
       notes,
     };
   }
@@ -274,6 +381,14 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
   // 地方消費税 = 国税 × 22/78。納税額は百円未満切捨て、還付額は 1 円未満切捨て
   const localDue = Math.floor(Math.floor((nationalDue * 22) / 78) / 100) * 100;
   const localRefund = Math.floor((nationalRefund * 22) / 78);
+
+  // 中間納付: 差引税額から差し引いて納付税額にする。中間納付の方が多ければ、その差額は中間納付還付税額
+  const interimNational = nonNegative(input.interim?.national);
+  const interimLocal = nonNegative(input.interim?.local);
+  const nationalPayable = Math.max(0, nationalDue - interimNational);
+  const nationalInterimRefund = Math.max(0, interimNational - nationalDue);
+  const localPayable = Math.max(0, localDue - interimLocal);
+  const localInterimRefund = Math.max(0, interimLocal - localDue);
 
   return {
     method,
@@ -289,7 +404,15 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
     nationalRefund,
     localDue,
     localRefund,
-    total: nationalDue + localDue - nationalRefund - localRefund,
+    interimNational,
+    interimLocal,
+    nationalPayable,
+    nationalInterimRefund,
+    localPayable,
+    localInterimRefund,
+    // 第一表 ㉖ = (納付税額 + 納付譲渡割額) − (控除不足還付税額 + 中間納付還付税額 + 譲渡割額の還付額 + 中間納付還付譲渡割額)
+    total: nationalPayable + localPayable - nationalRefund - nationalInterimRefund - localRefund - localInterimRefund,
+    ...breakdown,
     notes,
   };
 }
@@ -315,8 +438,10 @@ export interface ConsumptionAggregate {
   byCode: TaxCodeTotal[];
   /** 課税売上 (税込)。旧税率 8% の税区分は軽減 8% に含める */
   taxableSales: RateAmounts;
-  /** 課税仕入 (税込) */
+  /** 課税仕入 (税込)。インボイスの無い仕入は含まない */
   taxablePurchases: RateAmounts;
+  /** インボイスの無い課税仕入 (税込・家事分を引いた後)。控除できる割合ごと */
+  noInvoicePurchases: NoInvoicePurchase[];
   /** 輸出免税の売上 */
   exportSales: number;
   /** 非課税の売上 (収益の科目に付いた「非課税」) */
@@ -338,6 +463,22 @@ export interface ConsumptionAggregate {
   salesOnNonRevenueLines: number;
   /** 集計した仕訳の数 */
   journalCount: number;
+  /**
+   * 固定資産台帳で手放した (売った・下取りに出した) 資産。代金のうち事業で使う割合の分を、課税売上 (標準税率) に
+   * 入れてある (土地は非課税の売上に)。手放した時の仕訳は税区分を「対象外」で作るので、仕訳からは数えない
+   */
+  assetSales: AssetSale[];
+}
+
+export interface AssetSale {
+  name: string;
+  /** 売った額・下取りの額 (税込・家事の分も含む全体) */
+  price: number;
+  businessRatio: number;
+  /** 売上に入れた額 (事業で使う割合の分) */
+  amount: number;
+  /** 土地 (非課税の売上) */
+  exempt: boolean;
 }
 
 export interface PartialUseAsset {
@@ -363,6 +504,8 @@ const TAX_EXCLUDED_ACCOUNT_CODES: ReadonlySet<string> = new Set(["151", "251"]);
 
 interface AggregateLine {
   journal_id?: string | null;
+  /** 仕訳の日付 (インボイスの無い仕入の、経過措置の割合を決める) */
+  date?: string | null;
   account_code: string;
   debit_amount: number | null;
   credit_amount: number | null;
@@ -386,15 +529,30 @@ export function aggregateLines(
   assetPurchases: ReadonlyMap<string, AssetPurchase> = new Map(),
 ): ConsumptionAggregate {
   const totals = new Map<string, TaxCodeTotal>();
-  /** 家事按分のある科目の課税仕入 (科目ごと・税率ごと) */
-  const shared = new Map<string, RateAmounts>();
-  /** 家事でも使う固定資産を買った時の課税仕入 (仕訳ごと・税率ごと) */
-  const assetShared = new Map<string, RateAmounts>();
+  // 課税仕入は「控除できる割合」ごとに分けて持つ (100 = インボイスのある仕入。それ以外はインボイスの無い仕入)
+  const purchases = new Map<number, RateAmounts>();
+  const purchaseBucket = (percent: number) => {
+    let b = purchases.get(percent);
+    if (!b) purchases.set(percent, (b = { standard: 0, reduced: 0 }));
+    return b;
+  };
+  /** 家事按分のある科目の課税仕入 (科目ごと・割合ごと・税率ごと) */
+  const shared = new Map<string, Map<number, RateAmounts>>();
+  /** 家事でも使う固定資産を買った時の課税仕入 (仕訳ごと・割合ごと・税率ごと) */
+  const assetShared = new Map<string, Map<number, RateAmounts>>();
+  const addShared = (map: Map<string, Map<number, RateAmounts>>, key: string, percent: number, rate: keyof RateAmounts, net: number) => {
+    let byPercent = map.get(key);
+    if (!byPercent) map.set(key, (byPercent = new Map()));
+    let a = byPercent.get(percent);
+    if (!a) byPercent.set(percent, (a = { standard: 0, reduced: 0 }));
+    a[rate] += net;
+  };
   const agg: ConsumptionAggregate = {
     year,
     byCode: [],
     taxableSales: { standard: 0, reduced: 0 },
     taxablePurchases: { standard: 0, reduced: 0 },
+    noInvoicePurchases: [],
     exportSales: 0,
     exemptSales: 0,
     legacy8: { sales: 0, purchases: 0 },
@@ -404,6 +562,7 @@ export function aggregateLines(
     taxExcludedLines: 0,
     salesOnNonRevenueLines: 0,
     journalCount,
+    assetSales: [],
   };
 
   const bucket = (code: string, name: string, sortOrder: number) => {
@@ -437,17 +596,15 @@ export function aggregateLines(
     } else if (tc.kind === "taxable_purchase") {
       const net = debit - credit;
       bucket(code, tc.name, tc.sort_order).purchases += net;
-      agg.taxablePurchases[rate] += net;
+      // インボイスの無い仕入は、仕訳の日付で控除できる割合が決まる (日付が無い時は、その年の末の割合)
+      const percent = tc.no_invoice ? noInvoiceCreditPercent(line.date || `${year}-12-31`) : 100;
+      purchaseBucket(percent)[rate] += net;
       if (tc.rate === 8 && !tc.reduced) agg.legacy8.purchases += net;
       const purchase = line.journal_id ? assetPurchases.get(line.journal_id) : undefined;
       if (purchase && purchase.accountCode === line.account_code) {
-        let a = assetShared.get(line.journal_id as string);
-        if (!a) assetShared.set(line.journal_id as string, (a = { standard: 0, reduced: 0 }));
-        a[rate] += net;
+        addShared(assetShared, line.journal_id as string, percent, rate, net);
       } else if (businessRatios.has(line.account_code)) {
-        let a = shared.get(line.account_code);
-        if (!a) shared.set(line.account_code, (a = { standard: 0, reduced: 0 }));
-        a[rate] += net;
+        addShared(shared, line.account_code, percent, rate, net);
       }
     } else if (tc.kind === "exempt") {
       // 非課税は、売上 (受取利息・住宅の家賃収入など) と経費 (保険料・利子など) の両方に付く。
@@ -463,31 +620,39 @@ export function aggregateLines(
     }
   }
 
-  // 家事按分のある科目は、事業の分だけを課税仕入にする (科目ごと・税率ごとに 1 回だけ端数処理)
-  for (const [account, amounts] of shared) {
-    const ratio = Math.min(100, Math.max(0, Math.round(businessRatios.get(account) ?? 100)));
-    for (const rate of ["standard", "reduced"] as const) {
-      if (amounts[rate] <= 0) continue;
-      const excluded = amounts[rate] - Math.floor((amounts[rate] * ratio) / 100);
-      agg.taxablePurchases[rate] -= excluded;
-      agg.privateUseExcluded[rate] += excluded;
+  /** 家事で使う分を課税仕入から除く (割合ごと・税率ごとに 1 回だけ端数処理)。除いた額を返す */
+  const excludePrivate = (byPercent: Map<number, RateAmounts>, ratio: number): number => {
+    let excludedTotal = 0;
+    for (const [percent, amounts] of byPercent) {
+      for (const rate of ["standard", "reduced"] as const) {
+        if (amounts[rate] <= 0) continue;
+        const excluded = amounts[rate] - Math.floor((amounts[rate] * ratio) / 100);
+        purchaseBucket(percent)[rate] -= excluded;
+        agg.privateUseExcluded[rate] += excluded;
+        excludedTotal += excluded;
+      }
     }
+    return excludedTotal;
+  };
+
+  // 家事按分のある科目は、事業の分だけを課税仕入にする
+  for (const [account, byPercent] of shared) {
+    excludePrivate(byPercent, Math.min(100, Math.max(0, Math.round(businessRatios.get(account) ?? 100))));
   }
 
   // 家事でも使う固定資産は、買った時の課税仕入のうち事業で使う割合の分だけを数える
-  for (const [journalId, amounts] of assetShared) {
+  for (const [journalId, byPercent] of assetShared) {
     const p = assetPurchases.get(journalId) as AssetPurchase;
     const ratio = Math.min(100, Math.max(0, Math.round(p.businessRatio)));
-    let excludedTotal = 0;
-    for (const rate of ["standard", "reduced"] as const) {
-      if (amounts[rate] <= 0) continue;
-      const excluded = amounts[rate] - Math.floor((amounts[rate] * ratio) / 100);
-      agg.taxablePurchases[rate] -= excluded;
-      agg.privateUseExcluded[rate] += excluded;
-      excludedTotal += excluded;
-    }
+    const excludedTotal = excludePrivate(byPercent, ratio);
     agg.partialUseAssets.push({ name: p.name, businessRatio: ratio, cost: p.cost, linked: true, excluded: excludedTotal });
   }
+
+  agg.taxablePurchases = purchases.get(100) ?? { standard: 0, reduced: 0 };
+  agg.noInvoicePurchases = [...purchases.entries()]
+    .filter(([percent, a]) => percent !== 100 && (a.standard !== 0 || a.reduced !== 0))
+    .sort((a, b) => b[0] - a[0])
+    .map(([percent, amounts]) => ({ percent, amounts }));
 
   agg.byCode = [...totals.values()]
     .filter((t) => t.sales !== 0 || t.purchases !== 0)
@@ -497,15 +662,47 @@ export function aggregateLines(
 
 const CHUNK = 400;
 
+/**
+ * 固定資産台帳で手放した資産の代金を、集計に足す (純関数。agg を書き換える)。
+ * 事業用の資産の譲渡は課税売上 (標準税率)、土地は非課税の売上。家事で使っていた割合の分は事業の取引ではないので数えない
+ */
+export function addAssetSales(agg: ConsumptionAggregate, assets: FixedAsset[]): void {
+  for (const a of assets) {
+    const disposal = disposalYearMonth(a);
+    if (!disposal || disposal.year !== agg.year) continue;
+    if (a.disposal_kind !== "sale" && a.disposal_kind !== "trade_in") continue;
+    const price = Math.max(0, Math.round(Number(a.disposal_price) || 0));
+    if (price === 0) continue;
+    const ratio = Math.min(100, Math.max(0, Math.round(Number(a.business_ratio ?? 100))));
+    const amount = Math.floor((price * ratio) / 100);
+    const exempt = a.asset_account_code === "164";
+    agg.assetSales.push({ name: a.name, price, businessRatio: ratio, amount, exempt });
+    if (amount === 0) continue;
+    if (exempt) agg.exemptSales += amount;
+    else agg.taxableSales.standard += amount;
+  }
+  const taxable = agg.assetSales.filter((s) => !s.exempt).reduce((t, s) => t + s.amount, 0);
+  const exempt = agg.assetSales.filter((s) => s.exempt).reduce((t, s) => t + s.amount, 0);
+  if (taxable > 0) {
+    agg.byCode.push({ code: "ASSET_SALE", name: "固定資産の売却 (固定資産台帳から・10%)", sales: taxable, purchases: 0, sortOrder: 11 });
+  }
+  if (exempt > 0) {
+    agg.byCode.push({ code: "ASSET_SALE_EXM", name: "土地の売却 (固定資産台帳から・非課税)", sales: exempt, purchases: 0, sortOrder: 31 });
+  }
+  agg.byCode.sort((a, b) => a.sortOrder - b.sortOrder);
+}
+
 /** その年の仕訳を、税区分ごとに集計する。 */
 export async function aggregateConsumption(year: number): Promise<ConsumptionAggregate> {
   const { data: journalData, error: journalError } = await db
     .from("journals")
-    .select("id")
+    .select("id, date")
     .gte("date", `${year}-01-01`)
     .lte("date", `${year}-12-31`);
   if (journalError) throw journalError;
-  const journalIds = ((journalData as { id: string }[] | null) ?? []).map((j) => j.id);
+  const journalRows = (journalData as { id: string; date: string }[] | null) ?? [];
+  const journalIds = journalRows.map((j) => j.id);
+  const journalDate = new Map(journalRows.map((j) => [j.id, j.date]));
 
   const lines: AggregateLine[] = [];
   for (let i = 0; i < journalIds.length; i += CHUNK) {
@@ -514,7 +711,9 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
       .select("journal_id, account_code, debit_amount, credit_amount, tax_code")
       .in("journal_id", journalIds.slice(i, i + CHUNK));
     if (error) throw error;
-    lines.push(...((data as AggregateLine[] | null) ?? []));
+    for (const l of (data as AggregateLine[] | null) ?? []) {
+      lines.push({ ...l, date: l.journal_id ? (journalDate.get(l.journal_id) ?? null) : null });
+    }
   }
 
   // 家事按分: 帳簿に反映済み (按分の仕訳がある) の科目だけ。未反映の按分は、所得の計算にもまだ効いていない
@@ -531,20 +730,11 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
   }
 
   // 家事でも使う固定資産: 買った時の仕訳 (この年のもの) と結び付いていれば、事業で使う割合の分だけを数える
-  const { data: assetData, error: assetError } = await db
-    .from("fixed_assets")
-    .select("name, asset_account_code, business_ratio, acquisition_cost, acquisition_date, purchase_journal_id");
+  const { data: assetData, error: assetError } = await db.from("fixed_assets").select("*");
   if (assetError) throw assetError;
-  type AssetRow = {
-    name: string;
-    asset_account_code: string;
-    business_ratio: number | null;
-    acquisition_cost: number;
-    acquisition_date: string;
-    purchase_journal_id: string | null;
-  };
+  const allAssets = (assetData as FixedAsset[] | null) ?? [];
   const yearJournals = new Set(journalIds);
-  const partial = ((assetData as AssetRow[] | null) ?? []).filter(
+  const partial = allAssets.filter(
     (a) => a.business_ratio !== null && Number(a.business_ratio) < 100,
   );
   const assetPurchases = new Map<string, AssetPurchase>();
@@ -572,18 +762,25 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
       excluded: 0,
     });
   }
+  addAssetSales(agg, allAssets);
   return agg;
 }
 
 /** 集計から、計算の入力を作る。 */
-export function inputFromAggregate(agg: ConsumptionAggregate, businessType?: string | null): ConsumptionInput {
+export function inputFromAggregate(
+  agg: ConsumptionAggregate,
+  businessType?: string | null,
+  interim?: { national: number; local: number },
+): ConsumptionInput {
   return {
     year: agg.year,
     taxableSales: agg.taxableSales,
     taxablePurchases: agg.taxablePurchases,
+    noInvoicePurchases: agg.noInvoicePurchases,
     exportSales: agg.exportSales,
     exemptSales: agg.exemptSales,
     businessType,
+    interim,
   };
 }
 
@@ -669,10 +866,41 @@ export function aggregateNotes(agg: ConsumptionAggregate, method?: ConsumptionMe
         "固定資産台帳の「直す」で、買った時の仕訳を選んでください。",
     });
   }
+  const noInvoice = agg.noInvoicePurchases.filter((g) => g.amounts.standard + g.amounts.reduced > 0);
+  if (purchasesMatter && noInvoice.length > 0) {
+    const parts = noInvoice
+      .map((g) => `税込 ${(g.amounts.standard + g.amounts.reduced).toLocaleString("ja-JP")} 円の ${g.percent}%`)
+      .join("・");
+    notes.push({
+      level: "info",
+      text:
+        `インボイスの無い仕入 (税区分「インボイスなし」) は、経過措置で控除できる分だけを計算しています (${parts})。` +
+        "本則課税の時だけ効きます (簡易課税・2 割特例は、仕入の額を使わない)。",
+    });
+  }
   if (purchasesMatter && (agg.taxablePurchases.standard < 0 || agg.taxablePurchases.reduced < 0)) {
     notes.push({
       level: "warn",
       text: "課税仕入の合計がマイナスです。0 円として計算しました。",
+    });
+  }
+  const assetSales = agg.assetSales.filter((s) => s.amount > 0);
+  if (assetSales.length > 0) {
+    const names = assetSales
+      .map(
+        (s) =>
+          `「${s.name}」${s.amount.toLocaleString("ja-JP")} 円${s.businessRatio < 100 ? ` (代金 ${s.price.toLocaleString("ja-JP")} 円の ${s.businessRatio}%)` : ""}${s.exempt ? "・非課税" : ""}`,
+      )
+      .join("・");
+    notes.push({
+      level: "info",
+      text:
+        `固定資産台帳で手放した事業用の資産の代金 ${names} を、売上に入れています (下取りも売上です)。` +
+        "家事で使っていた割合の分は入れていません。手放した時に、別に売上の税区分で仕訳をしていたら、二重になるので直してください。" +
+        (method === "simplified"
+          ? " 簡易課税では、事業用の資産の売却は第四種事業 (みなし仕入率 60%) です。この計算は、選んだ事業区分 1 つで計算しているので、" +
+            "ほかの区分の事業と合わせて 2 種類以上になる時は、税務署か税理士に確かめてください。"
+          : ""),
     });
   }
   if (agg.year === 2023) {
@@ -797,6 +1025,59 @@ export async function saveConsumptionChoice(
     .update({ consumption_tax_type: TO_LEGACY_TYPE[choice.type] })
     .eq("year", year);
   if (error) throw error;
+}
+
+// ---------------------------------------------------------------------------
+// 中間納付 (年分ごとに覚える)
+// ---------------------------------------------------------------------------
+
+/** その年分に中間申告で納めた消費税 (国税) と地方消費税 */
+export interface ConsumptionInterim {
+  national: number;
+  local: number;
+}
+
+const INTERIM_SETTING_ID = "consumption_tax_interim";
+
+function parseInterims(raw: string | null): Record<string, ConsumptionInterim> {
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, ConsumptionInterim> = {};
+  for (const [year, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!/^\d{4}$/.test(year) || !value || typeof value !== "object") continue;
+    const v = value as { national?: unknown; local?: unknown };
+    out[year] = { national: nonNegative(Number(v.national)), local: nonNegative(Number(v.local)) };
+  }
+  return out;
+}
+
+/** その年分の中間納付額。入れていない年は 0 円。読めなかった時は投げる (0 円として申告書を作らないように) */
+export async function loadConsumptionInterim(year: number): Promise<ConsumptionInterim> {
+  const all = parseInterims(await getSettingStrict(INTERIM_SETTING_ID));
+  return all[String(year)] ?? { national: 0, local: 0 };
+}
+
+/** その年分の中間納付額を保存する (両方 0 円なら消す) */
+export async function saveConsumptionInterim(year: number, value: ConsumptionInterim): Promise<void> {
+  const all = parseInterims(await getSettingStrict(INTERIM_SETTING_ID));
+  const v = { national: nonNegative(value.national), local: nonNegative(value.local) };
+  if (v.national === 0 && v.local === 0) delete all[String(year)];
+  else all[String(year)] = v;
+  await setSetting(INTERIM_SETTING_ID, JSON.stringify(all));
+}
+
+/**
+ * 中間納付の地方消費税 (中間納付譲渡割額) の目安 = 国税 × 22/78 (百円未満切捨て)。
+ * 中間申告の通知書に両方の額が書いてあるので、入れる時の既定にだけ使う
+ */
+export function interimLocalOf(national: number): number {
+  return Math.floor((nonNegative(national) * 22) / 78 / 100) * 100;
 }
 
 /** 利用者が選ぶ方式 → 計算の方式。免税・未選択は null */

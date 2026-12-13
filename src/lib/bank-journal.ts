@@ -320,7 +320,21 @@ export interface JournalizeOptions {
   fixedAsset?: FixedAssetAction | null;
   /** 固定資産の科目で入金を仕訳する時: 台帳の資産の補助金として記録する */
   subsidy?: { assetId: string; name?: string | null; grantor?: string | null } | null;
+  /**
+   * 固定資産を買った時の、明細の金額のほかの支払い (資産の取得価額に足す):
+   *   tradeIn — 下取りに出した資産の額 (手放した時に立てた未収入金 122 から払う)
+   *   loan    — ローンで払った額 (長期借入金 241。頭金だけが口座から出た時)
+   */
+  assetPayments?: { tradeIn?: number; loan?: number } | null;
+  /** 長期借入金 (ローン) の返済の出金: うち利息 (利子割引料 615。非課税) */
+  loanInterest?: number | null;
 }
+
+/** 長期借入金 (ローン) */
+export const LOAN_ACCOUNT = { code: "241", name: "長期借入金" } as const;
+/** 下取りの代金 (手放した資産の未収入金) */
+export const TRADE_IN_ACCOUNT = { code: "122", name: "未収入金" } as const;
+const INTEREST_ACCOUNT = { code: "615", name: "利子割引料" } as const;
 
 export class BankTxAlreadyHandledError extends Error {
   constructor() {
@@ -407,32 +421,61 @@ export async function journalizeBankTransaction(
     if (opts.subsidy && (!isIncome || !isFixedAssetAccount(code))) {
       throw new Error("補助金として記録できるのは、固定資産の科目で仕訳する入金だけです");
     }
-    const taxAmount = extractTaxFromIncluded(amount, taxCode);
+    const tradeIn = Math.max(0, Math.round(Number(opts.assetPayments?.tradeIn) || 0));
+    const loan = Math.max(0, Math.round(Number(opts.assetPayments?.loan) || 0));
+    if ((tradeIn > 0 || loan > 0) && (isIncome || !isFixedAssetAccount(code))) {
+      throw new Error("下取り・ローンの額を足せるのは、固定資産の科目で仕訳する出金だけです");
+    }
+    const interest = Math.max(0, Math.round(Number(opts.loanInterest) || 0));
+    if (interest > 0 && (isIncome || code !== LOAN_ACCOUNT.code)) {
+      throw new Error("利息を分けられるのは、長期借入金 (ローン) の返済の出金だけです");
+    }
+    if (interest >= amount && interest > 0) throw new Error("利息が、返済した額以上になっています");
+
+    // 借方 (出金の時): 買った物の額 = 明細の金額 + 下取り + ローン。ローンの返済は 元本 + 利息 に分ける
+    const mainAmount = code === LOAN_ACCOUNT.code && interest > 0 ? amount - interest : amount + tradeIn + loan;
+    const taxAmount = extractTaxFromIncluded(mainAmount, taxCode);
+    const line = (
+      accountCode: string,
+      accountName: string,
+      debit: number,
+      credit: number,
+      tax: { code: string; amount: number } = { code: "OUT", amount: 0 },
+    ) => ({
+      account_code: accountCode,
+      account_name: accountName,
+      debit_amount: debit,
+      credit_amount: credit,
+      tax_code: tax.code,
+      tax_amount: tax.amount,
+      partner_id: null as string | null,
+      memo: null,
+    });
 
     const main = {
-      account_code: code,
-      account_name: name,
-      debit_amount: isIncome ? 0 : amount,
-      credit_amount: isIncome ? amount : 0,
-      tax_code: taxCode,
-      tax_amount: taxAmount,
+      ...line(code, name, isIncome ? 0 : mainAmount, isIncome ? mainAmount : 0, { code: taxCode, amount: taxAmount }),
       partner_id: matched?.partner_id ?? suggestedRule?.partnerId ?? null,
-      memo: null,
     };
-    const other = {
-      account_code: counter.code,
-      account_name: counter.name,
-      debit_amount: isIncome ? amount : 0,
-      credit_amount: isIncome ? 0 : amount,
-      tax_code: "OUT",
-      tax_amount: 0,
-      partner_id: null,
-      memo: null,
-    };
+    const other = line(counter.code, counter.name, isIncome ? amount : 0, isIncome ? 0 : amount);
+    const extras = [
+      ...(interest > 0
+        ? [
+            line(
+              INTEREST_ACCOUNT.code,
+              getAccountByCode(INTEREST_ACCOUNT.code)?.name ?? INTEREST_ACCOUNT.name,
+              interest,
+              0,
+              { code: "EXM", amount: 0 },
+            ),
+          ]
+        : []),
+      ...(tradeIn > 0 ? [line(TRADE_IN_ACCOUNT.code, getAccountByCode(TRADE_IN_ACCOUNT.code)?.name ?? TRADE_IN_ACCOUNT.name, 0, tradeIn)] : []),
+      ...(loan > 0 ? [line(LOAN_ACCOUNT.code, getAccountByCode(LOAN_ACCOUNT.code)?.name ?? LOAN_ACCOUNT.name, 0, loan)] : []),
+    ];
     const journalId = await createJournal({
       date: tx.date,
       description: (opts.choice?.description ?? "").trim() || tx.description,
-      lines: isIncome ? [other, main] : [main, other],
+      lines: isIncome ? [other, main] : [main, ...extras.filter((l) => l.debit_amount > 0), other, ...extras.filter((l) => l.credit_amount > 0)],
     });
 
     const { error: linkError } = await db
@@ -454,7 +497,8 @@ export async function journalizeBankTransaction(
           ...opts.fixedAsset.input,
           asset_account_code: code,
           acquisition_date: tx.date,
-          acquisition_cost: amount,
+          // 取得価額は、明細の金額 (頭金など) に下取り・ローンの分を足した、買った物の額
+          acquisition_cost: mainAmount,
           purchase_journal_id: journalId,
         });
       }

@@ -46,6 +46,7 @@ export {
   aggregateBlueReturnData,
   consumptionResultToStandardData,
   consumptionResultToSimplifiedData,
+  consumptionResultToSpecialData,
   withholdingSlipsToIncomeDetails,
   applyWithholdingSlips,
   INCOME_DETAIL_KIND,

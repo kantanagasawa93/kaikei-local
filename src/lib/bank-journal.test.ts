@@ -387,3 +387,84 @@ describe("ruleTextFromDescription — 摘要からルールの文字の候補", 
     expect(ruleTextFromDescription("振込 A")).toBe("振込A");
   });
 });
+
+describe("車を買い替えた時: 下取り・ローン・ローンの返済 (DB)", () => {
+  let t: TestDb;
+  beforeEach(() => {
+    t = installTestDb();
+    t.raw.exec(
+      `INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES ('bank', '事業用口座', 'サンプル銀行', 'bank')`,
+    );
+  });
+  afterEach(() => t.close());
+
+  const txRows = () => t.all<BankTransaction>("SELECT * FROM bank_transactions ORDER BY date, description");
+  const lines = (journalId: string) =>
+    t.all<{ account_code: string; debit_amount: number; credit_amount: number; tax_code: string; tax_amount: number }>(
+      "SELECT account_code, debit_amount, credit_amount, tax_code, tax_amount FROM journal_lines WHERE journal_id = ? ORDER BY rowid",
+      journalId,
+    );
+
+  it("頭金だけを払った: 借方 車両運搬具 (頭金 + 下取り + ローン・課税仕入) / 貸方 普通預金・未収入金・長期借入金", async () => {
+    await importBankTransactions("bank", [parsed("2026-07-01", "ﾌﾘｺﾐ ｼﾞﾄﾞｳｼﾔﾊﾝﾊﾞｲ(ｶ", 500_000)]);
+    const journalId = await journalizeBankTransaction(txRows()[0], { account_type: "bank" }, {
+      choice: { accountCode: "162", accountName: "車両運搬具", taxCode: "P10", description: "乗用車の購入" },
+      assetPayments: { tradeIn: 1_000_000, loan: 2_800_000 },
+      fixedAsset: {
+        kind: "create",
+        input: { name: "乗用車 (架空)", useful_life_years: 6, depreciation_method: "straight_line", business_ratio: 80 },
+      },
+    });
+    expect(lines(journalId)).toEqual([
+      { account_code: "162", debit_amount: 4_300_000, credit_amount: 0, tax_code: "P10", tax_amount: 390_909 },
+      { account_code: "110", debit_amount: 0, credit_amount: 500_000, tax_code: "OUT", tax_amount: 0 },
+      { account_code: "122", debit_amount: 0, credit_amount: 1_000_000, tax_code: "OUT", tax_amount: 0 },
+      { account_code: "241", debit_amount: 0, credit_amount: 2_800_000, tax_code: "OUT", tax_amount: 0 },
+    ]);
+    // 台帳の取得価額は、買った物の額 (明細の金額ではない)
+    expect(t.all("SELECT acquisition_cost, purchase_journal_id FROM fixed_assets")).toEqual([
+      { acquisition_cost: 4_300_000, purchase_journal_id: journalId },
+    ]);
+  });
+
+  it("ローンの返済: 借方 長期借入金 (元本) + 利子割引料 (利息・非課税) / 貸方 普通預金", async () => {
+    await importBankTransactions("bank", [parsed("2026-08-27", "ｼﾞﾄﾞｳｼﾔﾛ-ﾝ", 50_000)]);
+    const journalId = await journalizeBankTransaction(txRows()[0], { account_type: "bank" }, {
+      choice: { accountCode: "241", accountName: "長期借入金", taxCode: "OUT" },
+      loanInterest: 3_200,
+    });
+    expect(lines(journalId)).toEqual([
+      { account_code: "241", debit_amount: 46_800, credit_amount: 0, tax_code: "OUT", tax_amount: 0 },
+      { account_code: "615", debit_amount: 3_200, credit_amount: 0, tax_code: "EXM", tax_amount: 0 },
+      { account_code: "110", debit_amount: 0, credit_amount: 50_000, tax_code: "OUT", tax_amount: 0 },
+    ]);
+  });
+
+  it("下取り・ローン・利息を付けられない明細は断る (仕訳も明細の状態も変えない)", async () => {
+    await importBankTransactions("bank", [
+      parsed("2026-07-01", "ｶﾞｿﾘﾝ", 5_000),
+      parsed("2026-07-02", "ｼﾞﾄﾞｳｼﾔﾛ-ﾝ", 50_000),
+    ]);
+    const [gas, loan] = txRows();
+    await expect(
+      journalizeBankTransaction(gas, { account_type: "bank" }, {
+        choice: { accountCode: "623", accountName: "車両費", taxCode: "P10" },
+        assetPayments: { tradeIn: 1_000 },
+      }),
+    ).rejects.toThrow(/固定資産の科目/);
+    await expect(
+      journalizeBankTransaction(gas, { account_type: "bank" }, {
+        choice: { accountCode: "623", accountName: "車両費", taxCode: "P10" },
+        loanInterest: 100,
+      }),
+    ).rejects.toThrow(/長期借入金/);
+    await expect(
+      journalizeBankTransaction(loan, { account_type: "bank" }, {
+        choice: { accountCode: "241", accountName: "長期借入金", taxCode: "OUT" },
+        loanInterest: 50_000,
+      }),
+    ).rejects.toThrow(/利息が/);
+    expect(t.all("SELECT id FROM journals")).toEqual([]);
+    expect(txRows().map((r) => r.status)).toEqual(["unmatched", "unmatched"]);
+  });
+});

@@ -31,11 +31,15 @@ import { Plus, Trash2, Calculator, Home } from "lucide-react";
 import { DEFAULT_ACCOUNTS, getAccountByCode } from "@/lib/accounts";
 import {
   NON_ALLOCATABLE_ACCOUNT_CODES,
+  VEHICLE_EXPENSE_ACCOUNT,
   addAllocation,
   deleteAllocation,
   loadAllocationRows,
+  loadSharedVehicles,
   recalculateAllocations,
+  vehicleRatioOf,
   type AllocationRow,
+  type SharedVehicle,
 } from "@/lib/allocations";
 import { confirmDialog } from "@/lib/confirm";
 import { toast } from "@/lib/toast";
@@ -50,6 +54,8 @@ function errText(e: unknown): string {
 export default function AllocationsPage() {
   const [year, setYear] = useState(new Date().getFullYear());
   const [rows, setRows] = useState<Row[]>([]);
+  /** 家事でも使う車 (固定資産台帳から)。車の維持費の按分の割合を揃えるための案内に使う */
+  const [vehicles, setVehicles] = useState<SharedVehicle[]>([]);
   const [open, setOpen] = useState(false);
   const [form, setForm] = useState({ account_code: "", business_ratio: 50 });
   const [loading, setLoading] = useState(false);
@@ -63,8 +69,11 @@ export default function AllocationsPage() {
     const seq = ++loadSeq.current;
     setLoading(true);
     try {
-      const next = await loadAllocationRows(year);
-      if (seq === loadSeq.current) setRows(next);
+      const [next, shared] = await Promise.all([loadAllocationRows(year), loadSharedVehicles(year).catch(() => [])]);
+      if (seq === loadSeq.current) {
+        setRows(next);
+        setVehicles(shared);
+      }
     } catch (e) {
       if (seq === loadSeq.current) {
         setRows([]);
@@ -81,13 +90,13 @@ export default function AllocationsPage() {
     })();
   }, [year]);
 
-  async function handleAdd() {
-    if (!form.account_code || busyRef.current) return;
+  async function handleAdd(input: { account_code: string; business_ratio: number } = form) {
+    if (!input.account_code || busyRef.current) return;
     busyRef.current = true;
     try {
       await addAllocation({
-        account_code: form.account_code,
-        business_ratio: form.business_ratio,
+        account_code: input.account_code,
+        business_ratio: input.business_ratio,
         fiscal_year: year,
       });
       setForm({ account_code: "", business_ratio: 50 });
@@ -153,6 +162,8 @@ export default function AllocationsPage() {
   );
   const registered = new Set(rows.map((r) => r.account_code));
   const outOfSync = rows.some((r) => !r.in_sync);
+  const vehicleRatio = vehicleRatioOf(vehicles);
+  const vehicleRow = rows.find((r) => r.account_code === VEHICLE_EXPENSE_ACCOUNT);
 
   return (
     <div className="space-y-6">
@@ -189,6 +200,37 @@ export default function AllocationsPage() {
           </CardTitle>
         </CardHeader>
       </Card>
+
+      {vehicles.length > 0 && (
+        <Card>
+          <CardContent className="space-y-2 py-4 text-sm">
+            <p className="font-medium">
+              家事でも使う車:{" "}
+              {vehicles.map((v) => `「${v.name}」(事業で使う割合 ${v.businessRatio}%)`).join("・")}
+            </p>
+            <p className="text-muted-foreground">
+              ガソリン・車検・駐車場・自動車税・自動車保険などの車の維持費も、事業で使う割合の分だけが経費です。
+              割合は、固定資産台帳 (減価償却) と同じにします。ここでの按分は科目の全部に同じ割合を掛けるので、
+              車の維持費を「車両費」で仕訳しておくと、まとめて按分できます (租税公課・保険料には、車以外の支払いも入るため)。
+            </p>
+            {vehicleRow && vehicleRatio !== null && vehicleRow.business_ratio !== vehicleRatio && (
+              <p className="text-amber-700">
+                車両費の按分 ({vehicleRow.business_ratio}%) が、固定資産台帳の車の割合 ({vehicleRatio}%) と違います。
+                どちらかを直してください。
+              </p>
+            )}
+            {!vehicleRow && vehicleRatio !== null && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => handleAdd({ account_code: VEHICLE_EXPENSE_ACCOUNT, business_ratio: vehicleRatio })}
+              >
+                車両費を {vehicleRatio}% で按分に追加
+              </Button>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {loading ? (
         <p className="text-muted-foreground text-sm">読込中...</p>
@@ -284,7 +326,16 @@ export default function AllocationsPage() {
               <Label>勘定科目</Label>
               <Select
                 value={form.account_code}
-                onValueChange={(v) => v && setForm({ ...form, account_code: v })}
+                onValueChange={(v) =>
+                  v &&
+                  setForm({
+                    ...form,
+                    account_code: v,
+                    // 車両費は、固定資産台帳の車と同じ割合を最初から入れておく
+                    business_ratio:
+                      v === VEHICLE_EXPENSE_ACCOUNT && vehicleRatio !== null ? vehicleRatio : form.business_ratio,
+                  })
+                }
               >
                 <SelectTrigger>
                   <SelectValue placeholder="科目を選択">
@@ -321,7 +372,7 @@ export default function AllocationsPage() {
             <Button variant="outline" onClick={() => setOpen(false)}>
               キャンセル
             </Button>
-            <Button onClick={handleAdd} disabled={!form.account_code}>
+            <Button onClick={() => handleAdd()} disabled={!form.account_code}>
               追加
             </Button>
           </DialogFooter>

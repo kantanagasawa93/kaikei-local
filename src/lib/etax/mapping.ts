@@ -23,18 +23,27 @@ import type {
 } from "./index";
 import { BS_EXTRA_ROWS_MAX, type BalanceSheetExtraRow } from "./koa210";
 import type { SubsidyStatement } from "./kob210";
-import { DEFAULT_SHUMOKU, parseLossDetail, slipKind, totalSlips } from "@/lib/income-tax-return";
+import {
+  DEFAULT_SHUMOKU,
+  combineWithTransfer,
+  parseLossDetail,
+  parseTransferDetail,
+  slipKind,
+  totalSlips,
+  transferIncomeForReturn,
+} from "@/lib/income-tax-return";
 import { calculateSalaryIncome, incomeAdjustmentForPension } from "@/lib/tax-calculator";
 import type { ShohiCommonData } from "./shohi-common";
-import { settleThirdPeriod, type LossReturnData } from "./koa020";
-import type { ConsumptionTaxResult } from "@/lib/consumption-tax";
+import type { ShohiPurchaseTableData, ShohiRateTableData, ShohiSpecialTableData } from "./shohi-fuhyo";
+import { settleThirdPeriod, type LossReturnData, type TransferIncomeRow } from "./koa020";
+import { specialRuleFor, type ConsumptionTaxResult } from "@/lib/consumption-tax";
 import type {
   TaxReturn,
   WithholdingSlip,
   FixedAsset,
   FixedAssetDepreciation,
 } from "@/types";
-import { straightLineRate, monthsInService, depreciableCost, subsidyOf } from "@/lib/depreciation";
+import { straightLineRate, monthsInService, depreciableCost, subsidyOf, disposalYearMonth } from "@/lib/depreciation";
 import {
   classifyAccountCode,
   DEFAULT_ACCOUNT_DIRECTORY,
@@ -155,10 +164,18 @@ export function taxReturnToIncomeReturnData(
   const salaryIncome = salaryRevenue > 0 ? Math.max(0, Math.round(tr.salary_income ?? 0)) : 0;
   const pensionRevenue = Math.max(0, Math.round(tr.pension_revenue ?? 0));
   const pensionIncome = pensionRevenue > 0 ? Math.max(0, Math.round(tr.pension_income ?? 0)) : 0;
-  // 合計 (⑫)。事業の赤字は給与・年金の所得から差し引く (損益通算)。引き切れない赤字はマイナスのまま書く
-  // (第四表 (一) の「損失額又は所得金額の合計額」と同じ額)
-  const goukei = businessIncome + salaryIncome + pensionIncome;
+  // 総合課税の譲渡所得 (固定資産台帳で手放した資産。確定申告ページで計算した内訳)
+  const transfer = parseTransferDetail(tr.transfer_detail);
+  // 合計 (⑫)。事業の赤字は給与・年金の所得・総合譲渡から差し引く (損益通算)。引き切れない赤字はマイナスのまま書く
+  // (第四表 (一) の「損失額又は所得金額の合計額」と同じ額)。長期の譲渡所得は損益通算の後に 1/2
+  const goukei = combineWithTransfer(businessIncome + salaryIncome + pensionIncome, transfer).total;
   const totalIncome = tr.total_income ?? Math.max(0, goukei);
+  const transferRows: TransferIncomeRow[] = transfer
+    ? [
+        { kind: "譲渡（短期）", income: transfer.shortRevenue, expense: transfer.shortCost },
+        { kind: "譲渡（長期）", income: transfer.longRevenue, expense: transfer.longCost },
+      ].filter((r) => r.income > 0 || r.expense > 0)
+    : [];
 
   // 公的年金等以外の合計所得金額 (公的年金等控除の区分を決めた額)。給与所得は、給与と年金の両方がある時の
   // 所得金額調整控除を差し引く前の額で数える (income-tax-return.ts と同じ)
@@ -166,7 +183,7 @@ export function taxReturnToIncomeReturnData(
     pensionRevenue > 0 && salaryRevenue > 0
       ? incomeAdjustmentForPension(calculateSalaryIncome(salaryRevenue, tr.year), pensionIncome)
       : 0;
-  const kotekiIgai = Math.max(0, businessIncome + salaryIncome + pensionAdjustment);
+  const kotekiIgai = Math.max(0, combineWithTransfer(businessIncome + salaryIncome + pensionAdjustment, transfer).total);
 
   // 住宅借入金等特別控除: 申告書の欄 (ABB00650) には計算明細書の控除額を書き、差引所得税額は 0 を下回らない
   const jutaku = Math.max(0, Math.round(tr.housing_loan_credit_input ?? 0));
@@ -202,6 +219,8 @@ export function taxReturnToIncomeReturnData(
     eigyo_income: tr.revenue_total,
     kyuyo_income: salaryRevenue > 0 ? salaryRevenue : undefined,
     koteki_nenkin: pensionRevenue > 0 ? pensionRevenue : undefined,
+    soku_jouto_tanki: transfer && transfer.shortRevenue > 0 ? transfer.shortRevenue : undefined,
+    soku_jouto_choki: transfer && transfer.longRevenue > 0 ? transfer.longRevenue : undefined,
 
     // 所得金額等。tax_returns.income_total は「売上 − 経費」(青色申告特別控除前) なので、
     // 申告書の所得金額 (①・⑫) には控除後の金額を入れる。控除前のままだと
@@ -210,6 +229,8 @@ export function taxReturnToIncomeReturnData(
     kyuyo_shotoku: salaryRevenue > 0 ? salaryIncome : undefined,
     koteki_nenkin_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
     zatsu_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
+    // 総合譲渡・一時 (⑪) = 短期 + 長期 × 1/2 (特別控除の後・経常所得との損益通算の前)
+    soku_jouto_ichiji: transfer ? transferIncomeForReturn(transfer) : undefined,
     goukei_shotoku: goukei,
 
     // 所得控除
@@ -242,6 +263,8 @@ export function taxReturnToIncomeReturnData(
     shotoku_kingaku_chosei: Math.max(0, Math.round(tr.income_adjustment ?? 0)) || undefined,
 
     sonshitsu,
+
+    jouto_ichiji: transferRows.length > 0 ? transferRows : undefined,
   };
 }
 
@@ -414,6 +437,17 @@ export function slipsMissingPayer(slips: WithholdingSlip[]): number {
  * 残高を計算する (ナイーブ実装: depr_amount は year 指定で取る)。
  */
 /** 減価償却の欄の摘要 (15 文字まで)。桁区切りを入れると収まらない時は外す */
+/** 摘要 (15 文字まで) に、入るだけ「・」でつなぐ */
+function fitNote(parts: string[]): string {
+  let out = "";
+  for (const p of parts) {
+    const next = out ? `${out}・${p}` : p;
+    if (next.length > 15) break;
+    out = next;
+  }
+  return out || parts[0].slice(0, 15);
+}
+
 function subsidyNote(amount: number): string {
   const withComma = `補助金${amount.toLocaleString("ja-JP")}円控除`;
   return withComma.length <= 15 ? withComma : `補助金${amount}円控除`;
@@ -433,28 +467,39 @@ export function fixedAssetsToDepreciationItems(
 
   const items: DepreciationItem[] = [];
   for (const a of assets) {
-    if (a.status !== "active") continue;
+    // 手放した資産は、手放した年まで (その年は手放した月までの償却。期末の未償却残高は 0)
+    const disposal = disposalYearMonth(a);
+    if (a.status !== "active" && !(disposal && disposal.year === year) && a.expense_rule !== "lump_sum") continue;
     const d = deprByAsset.get(a.id);
     if (!d) continue; // 当年減価償却の実績なし
 
-    const months = monthsInService(a, year);
+    // 一括償却資産 (12/36)・少額減価償却資産の特例は、償却期間・耐用年数・償却率を書かない (摘要に特例を書く)
+    const months = a.expense_rule ? 0 : monthsInService(a, year);
     const useful = a.useful_life_years || 1;
     const rate =
-      a.depreciation_method === "straight_line" ? straightLineRate(useful) : 0;
+      a.expense_rule ? 0 : a.depreciation_method === "straight_line" ? straightLineRate(useful) : 0;
 
     // 補助金 (国庫補助金等の総収入金額不算入額) を受けた資産は、取得価額から差し引いた額を書く
     // (所得税法施行令 90 条)。いくら差し引いたかは摘要に書く
     const cost = depreciableCost(a);
     const subsidy = subsidyOf(a);
+    const disposalNote =
+      disposal && disposal.year === year
+        ? `${disposal.month}月${a.disposal_kind === "trade_in" ? "下取り" : a.disposal_kind === "scrap" ? "除却" : "売却"}`
+        : undefined;
+    const ruleNote = a.expense_rule === "lump_sum" ? "一括償却資産" : a.expense_rule === "small_business" ? "措法28の2" : undefined;
+    const notes = [ruleNote, disposalNote, subsidy > 0 ? subsidyNote(subsidy) : undefined].filter(Boolean) as string[];
     items.push({
       name: a.name,
       acquired: a.acquisition_date.slice(0, 7),
       acquired_price: cost,
       // 平成 19 年 4 月以後に取得した資産の定額法は、取得価額がそのまま償却の基礎になる
       depreciation_base: cost,
-      note: subsidy > 0 ? subsidyNote(subsidy) : undefined,
-      method: a.depreciation_method === "straight_line" ? "定額" : "定率",
-      useful_years: useful,
+      // 摘要は 15 文字まで。入りきらない分は落とす (補助金の額は国庫補助金等の明細書にある)
+      note: notes.length > 0 ? fitNote(notes) : undefined,
+      // 一括償却資産・少額減価償却資産の特例は、償却方法を書かない (摘要に特例を書く)
+      method: a.expense_rule ? "" : a.depreciation_method === "straight_line" ? "定額" : "定率",
+      useful_years: a.expense_rule ? 0 : useful,
       rate,
       months,
       depreciation_year: d.depreciation_amount,
@@ -463,7 +508,8 @@ export function fixedAssetsToDepreciationItems(
       expense_amount: Math.floor(
         (d.depreciation_amount * (a.business_ratio ?? 100)) / 100
       ),
-      book_value_kimatsu: d.book_value_after,
+      // 手放した資産は、帳簿から外したので期末の未償却残高は 0 (手放した月は摘要に書く)
+      book_value_kimatsu: disposalNote ? 0 : d.book_value_after,
     });
   }
 
@@ -491,6 +537,7 @@ export function fixedAssetsToSubsidyStatements(assets: FixedAsset[], year: numbe
       const excluded = subsidyOf(a);
       return {
         name: (a.subsidy_name ?? "").trim() || "補助金",
+        grantorKind: [1, 2, 3].includes(Number(a.subsidy_grantor_kind)) ? (Number(a.subsidy_grantor_kind) as 1 | 2 | 3) : undefined,
         grantor: (a.subsidy_grantor ?? "").trim() || undefined,
         purpose: `${a.name}の取得`,
         amount: Math.round(Number(a.subsidy_amount) || 0),
@@ -498,6 +545,7 @@ export function fixedAssetsToSubsidyStatements(assets: FixedAsset[], year: numbe
         receivedOn: a.subsidy_received_on || undefined,
         assetKind: getAccountByCode(a.asset_account_code)?.name,
         assetDetail: a.name,
+        fixedOn: a.subsidy_fixed_on || undefined,
       };
     });
 }
@@ -785,12 +833,14 @@ const nonNegative = (n: number | undefined): number => Math.max(0, Math.round(n 
  * 税率ごとの金額 (軽減 6.24% / 標準 7.8%) をそのまま移す。以前は標準税率 (7.8%) だけで計算し直していて、
  * 軽減税率の売上がある年は、消費税ページの金額と申告書の金額が合わなかった。
  *
- * 中間納付は扱っていない (納付税額 = 差引税額)。中間納付をした年は、この XTX は使えない。
+ * 中間納付は、消費税ページで入れた額 (計算結果の interimNational・interimLocal) を ⑩㉑ に書き、
+ * 納付税額 ⑪㉒・中間納付還付税額 ⑫㉓ を計算結果から移す。
  */
 function shohiCommonFromResult(result: ConsumptionTaxResult, year: number): ShohiCommonData {
   if (result.unavailable) {
     throw new Error(`${year} 年分は「${result.methodName}」を使えないので、申告書を作れません。`);
   }
+  const interim = result.interimNational > 0 || result.interimLocal > 0;
   return {
     kazei_from: `${year}-01-01`,
     kazei_to: `${year}-12-31`,
@@ -805,21 +855,42 @@ function shohiCommonFromResult(result: ConsumptionTaxResult, year: number): Shoh
     kojo_zeigaku: result.credit.total,
     // 控除不足還付税額 (控除の方が多い時) → 第一表 ⑧⑰
     kojo_fusoku_kanpu: result.nationalRefund > 0 ? result.nationalRefund : undefined,
-    // 差引税額 → 第一表 ⑨⑱。中間納付が無いので、納付税額 ⑪ も同じ
+    // 差引税額 → 第一表 ⑨⑱
     sashihiki_zeigaku: result.nationalDue,
-    nofu_zeigaku: result.nationalDue,
+    // 中間納付税額 ⑩ / 納付税額 ⑪ (= ⑨ − ⑩) / 中間納付還付税額 ⑫ (= ⑩ − ⑨)
+    chukan_nofu: interim ? result.interimNational : undefined,
+    nofu_zeigaku: result.nationalPayable,
+    chukan_kanpu: result.nationalInterimRefund > 0 ? result.nationalInterimRefund : undefined,
     chihou_kazei_hyojun: result.nationalDue,
-    // 地方消費税 (譲渡割額) → 第一表 ⑲⑳㉒
+    // 地方消費税 (譲渡割額) → 第一表 ⑲⑳ / 中間納付譲渡割額 ㉑ / 納付譲渡割額 ㉒ / 中間納付還付譲渡割額 ㉓
     jouto_wari_gaku: result.localDue,
     jouto_wari_kanpu: result.localRefund > 0 ? result.localRefund : undefined,
-    nofu_jouto_wari: result.localDue,
+    chukan_jouto_wari: interim ? result.interimLocal : undefined,
+    nofu_jouto_wari: result.localPayable,
+    chukan_jouto_wari_kanpu: result.localInterimRefund > 0 ? result.localInterimRefund : undefined,
     // 消費税及び地方消費税の合計 (納付は正・還付は負) → 第一表 ㉖
     total_nofu: result.total,
   };
 }
 
+const rateAmounts = (a: { reduced: number; standard: number }) => ({ reduced: a.reduced, standard: a.standard });
+
+/** 付表 1-3 / 付表 4-3 (税率別消費税額計算表) の金額。第一表と同じ計算結果から作る */
+function rateTableFromResult(result: ConsumptionTaxResult): ShohiRateTableData {
+  return {
+    taxBase: rateAmounts(result.taxBase),
+    taika: rateAmounts(result.salesExcluded),
+    salesTax: rateAmounts(result.salesTax),
+    credit: rateAmounts(result.credit),
+    refund: result.nationalRefund > 0 ? result.nationalRefund : undefined,
+    due: result.nationalDue,
+    localRefund: result.localRefund > 0 ? result.localRefund : undefined,
+    localDue: result.localDue,
+  };
+}
+
 /**
- * 本則課税の計算結果 → 消費税の申告書 (一般用)。
+ * 本則課税の計算結果 → 消費税の申告書 (一般用) + 付表 1-3・付表 2-3。
  */
 export function consumptionResultToStandardData(
   result: ConsumptionTaxResult,
@@ -830,13 +901,60 @@ export function consumptionResultToStandardData(
   }
   // 課税売上割合の分子 (第一表 ⑮) = 課税売上 (税抜) + 免税売上 / 分母 (⑯) = 分子 + 非課税売上
   const kazeiShisan = result.salesExcluded.total + nonNegative(c.exportSales);
+  const fuhyo23: ShohiPurchaseTableData = {
+    salesExcluded: rateAmounts(result.salesExcluded),
+    exportSales: nonNegative(c.exportSales),
+    exemptSales: nonNegative(c.exemptSales),
+    purchasesIncluded: rateAmounts(result.purchases.included),
+    purchasesTax: rateAmounts(result.purchases.tax),
+    transitionalIncluded: rateAmounts(result.transitional.included),
+    transitionalTax: rateAmounts(result.transitional.tax),
+    purchaseTaxTotal: rateAmounts(result.purchaseTaxTotal),
+    fullCredit: result.fullCredit,
+    credit: rateAmounts(result.credit),
+  };
   return {
     ...shohiCommonFromResult(result, c.year),
-    // 控除税額の計算方法 (参考事項)。計算結果は、全額を控除した時だけ creditBasis が null
-    // (それ以外は一括比例配分方式。個別対応方式は、このアプリでは計算していない)
-    kojo_keisan_hoho: result.creditBasis === null ? "zengaku" : "ikkatsu",
+    // 控除税額の計算方法 (参考事項)。全額控除か、一括比例配分方式
+    // (個別対応方式は、このアプリでは計算していない)
+    kojo_keisan_hoho: result.fullCredit ? "zengaku" : "ikkatsu",
     kazei_shisan_taika: kazeiShisan,
     shisan_taika: kazeiShisan + nonNegative(c.exemptSales),
+    fuhyo13: rateTableFromResult(result),
+    fuhyo23,
+  };
+}
+
+/**
+ * 2 割特例の計算結果 → 消費税の申告書 (一般用) + 付表 6。
+ *
+ * 3 割特例 (2027・2028 年分) は、申告書・付表の様式がまだ e-Tax の XML スキーマに無いので作らない。
+ */
+export function consumptionResultToSpecialData(
+  result: ConsumptionTaxResult,
+  c: ShohiMappingContext
+): ConsumptionTaxStandardData {
+  if (result.method !== "special") {
+    throw new Error("2 割特例の計算結果ではありません。");
+  }
+  const rule = specialRuleFor(c.year);
+  if (!rule || rule.name !== "2割特例") {
+    throw new Error(
+      rule
+        ? `${c.year} 年分の${rule.name}の申告書は、まだ e-Tax の様式 (XML スキーマ) が公開されていないので作れません。`
+        : `${c.year} 年分は 2 割特例を使えません。`,
+    );
+  }
+  return {
+    ...shohiCommonFromResult(result, c.year),
+    // 2 割特例は、課税売上割合 (第一表 ⑮⑯) を書かない
+    kojo_keisan_hoho: "niwari",
+    fuhyo6: {
+      taika: rateAmounts(result.salesExcluded),
+      taxBase: rateAmounts(result.taxBase),
+      salesTax: rateAmounts(result.salesTax),
+      credit: rateAmounts(result.credit),
+    },
   };
 }
 
@@ -858,5 +976,8 @@ export function consumptionResultToSimplifiedData(
     jigyo_kubun: c.jigyoKubun,
     // この課税期間の課税売上高 (第一表 ⑮) = 課税売上 (税抜) + 免税売上
     kazei_uriage: result.salesExcluded.total + nonNegative(c.exportSales),
+    fuhyo43: rateTableFromResult(result),
+    // 付表 5-3: 1 種類の事業の専業者 (控除対象仕入税額の計算の基礎となる消費税額 × みなし仕入率)
+    fuhyo53: { salesTax: rateAmounts(result.salesTax), credit: rateAmounts(result.credit) },
   };
 }

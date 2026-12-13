@@ -41,26 +41,60 @@ function parseYearMonth(dateStr: string): { year: number; month: number } {
   return { year: d.getFullYear(), month: d.getMonth() + 1 };
 }
 
-/** fiscalYear 中にその資産を事業に使った月数 (取得年は取得月を含む月割り)。 */
+type DisposalFields = Pick<FixedAsset, "status" | "disposed_at"> & Partial<Pick<FixedAsset, "expense_rule">>;
+
+/**
+ * 手放した年・月 (売却・下取り・廃車)。持っている間は null。
+ * 一括償却資産は、手放しても残りを 3 年間で経費にし続ける (所得税法施行令 139 条) ので、手放した扱いにしない
+ */
+export function disposalYearMonth(asset: Partial<DisposalFields>): { year: number; month: number } | null {
+  if (asset.expense_rule === "lump_sum") return null;
+  if (asset.status !== "sold" && asset.status !== "disposed") return null;
+  if (!asset.disposed_at || !/^\d{4}-\d{2}/.test(asset.disposed_at)) return null;
+  return parseYearMonth(asset.disposed_at);
+}
+
+/**
+ * fiscalYear 中にその資産を事業に使った月数。取得した年は取得した月から、手放した年は手放した月まで (どちらも含む)。
+ */
 export function monthsInService(
-  asset: Pick<FixedAsset, "acquisition_date">,
+  asset: Pick<FixedAsset, "acquisition_date"> & Partial<DisposalFields>,
   fiscalYear: number
 ): number {
   const acq = parseYearMonth(asset.acquisition_date);
   if (fiscalYear < acq.year) return 0;
-  return fiscalYear === acq.year ? 13 - acq.month : 12;
+  const disposal = disposalYearMonth(asset);
+  if (disposal && fiscalYear > disposal.year) return 0;
+  const start = fiscalYear === acq.year ? acq.month : 1;
+  const end = disposal && fiscalYear === disposal.year ? disposal.month : 12;
+  return Math.max(0, end - start + 1);
+}
+
+/** 一括償却資産: 取得価額 (補助金を差し引いた後) を 3 年で均等に。端数は 3 年目に寄せる */
+function lumpSumYear(cost: number, acqYear: number, year: number): { depreciation: number; bookValue: number } {
+  const third = Math.floor(cost / 3);
+  const index = year - acqYear;
+  if (index < 0) return { depreciation: 0, bookValue: cost };
+  if (index > 2) return { depreciation: 0, bookValue: 0 };
+  const depreciation = index < 2 ? third : cost - third * 2;
+  const bookValue = index < 2 ? cost - third * (index + 1) : 0;
+  return { depreciation, bookValue };
 }
 
 /**
  * 償却スケジュールを取得年から throughYear まで歩いて、throughYear の償却費と
- * 年末帳簿価額を返す。
+ * その年の償却の後の帳簿価額を返す (手放した年は、手放した時の帳簿価額。その後の年は 0)。
  *
  * 税法上のルール:
- *   - 各年の償却費は「取得価額 × 償却率」(取得年は月割り) が限度
+ *   - 各年の償却費は「取得価額 × 償却率」(取得年・手放した年は月割り) が限度
  *   - 帳簿価額は備忘価額 1円 (residual_value 指定時はその額) を下回れない
  *   - 端数は円未満切り捨てで継続適用
  * このため年の途中で取得した資産は耐用年数 + 1 年目に残りを償却し切る。
  * (旧実装は耐用年数の最終年に残額を一括計上しており、償却限度額を超えていた)
+ *
+ * 償却のしかたの特例 (expense_rule):
+ *   - 一括償却資産 (lump_sum): 3 年で均等 (月割りしない・手放しても続ける・備忘価額なし)
+ *   - 少額減価償却資産の特例 (small_business): 取得した年に全額 (備忘価額なし)
  */
 function walkSchedule(
   asset: FixedAsset,
@@ -68,11 +102,17 @@ function walkSchedule(
 ): { depreciation: number; bookValue: number } {
   // 補助金 (国庫補助金等) を受けた資産は、取得価額から補助金を引いた額を基に償却する
   const cost = depreciableCost(asset);
-  if (asset.depreciation_method === "none" || !asset.useful_life_years) {
-    return { depreciation: 0, bookValue: cost };
-  }
   const acq = parseYearMonth(asset.acquisition_date);
   if (throughYear < acq.year) {
+    return { depreciation: 0, bookValue: cost };
+  }
+  if (asset.expense_rule === "lump_sum") return lumpSumYear(cost, acq.year, throughYear);
+  const disposal = disposalYearMonth(asset);
+  if (disposal && throughYear > disposal.year) return { depreciation: 0, bookValue: 0 };
+  if (asset.expense_rule === "small_business") {
+    return throughYear === acq.year ? { depreciation: cost, bookValue: 0 } : { depreciation: 0, bookValue: 0 };
+  }
+  if (asset.depreciation_method === "none" || !asset.useful_life_years) {
     return { depreciation: 0, bookValue: cost };
   }
   const annualLimit = Math.floor((cost * straightLineRateMilli(asset.useful_life_years)) / 1000);
@@ -80,8 +120,8 @@ function walkSchedule(
   let book = cost;
   let dep = 0;
   for (let y = acq.year; y <= throughYear; y++) {
-    const limit =
-      y === acq.year ? Math.floor((annualLimit * (13 - acq.month)) / 12) : annualLimit;
+    const months = monthsInService(asset, y);
+    const limit = months >= 12 ? annualLimit : Math.floor((annualLimit * months) / 12);
     dep = Math.min(limit, Math.max(0, book - minBook));
     book -= dep;
   }
@@ -93,7 +133,16 @@ export function straightLineYear(asset: FixedAsset, fiscalYear: number): number 
   return walkSchedule(asset, fiscalYear).depreciation;
 }
 
-/** fiscalYear 年末時点の帳簿価額 (未償却残高)。 */
+/** fiscalYear 年末時点の帳簿価額 (未償却残高)。手放した年の末からは 0 (帳簿から外れている) */
 export function bookValueAtYearEnd(asset: FixedAsset, fiscalYear: number): number {
+  const disposal = disposalYearMonth(asset);
+  if (disposal && fiscalYear >= disposal.year) return 0;
   return walkSchedule(asset, fiscalYear).bookValue;
+}
+
+/** 手放した時の帳簿価額 (手放した年の、手放した月までの償却を差し引いた後)。持っている間は null */
+export function bookValueAtDisposal(asset: FixedAsset): number | null {
+  const disposal = disposalYearMonth(asset);
+  if (!disposal) return null;
+  return walkSchedule(asset, disposal.year).bookValue;
 }

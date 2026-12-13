@@ -221,3 +221,59 @@ describe("DB マイグレーション v18 (固定資産の補助金・公的年�
     raw.close();
   });
 });
+
+describe("DB マイグレーション v19 (インボイスの無い仕入・固定資産を手放す・譲渡所得)", () => {
+  it("税区分「インボイスなし」を足し、固定資産・確定申告の行はそのまま新しい列を持つ", () => {
+    const raw = new DatabaseSync(":memory:");
+    raw.exec("PRAGMA foreign_keys = ON;");
+    const migs = loadMigrations();
+    for (const m of migs.filter((x) => x.version <= 18)) raw.exec(m.sql);
+    raw.exec(`
+      INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years, subsidy_amount)
+      VALUES ('car', '乗用車', '162', '2026-06-17', 3300000, 6, 1000000);
+      INSERT INTO tax_returns (id, year, return_type, income_total) VALUES ('tr', 2025, 'blue', 2000000);
+      INSERT INTO journals (id, date, description) VALUES ('j1', '2026-06-30', '売却 乗用車');
+    `);
+    raw.exec(migs.find((x) => x.version === 19)!.sql);
+
+    expect(
+      raw.prepare("SELECT code, rate, kind, reduced FROM tax_classes WHERE code IN ('P10N', 'P08RN') ORDER BY code").all(),
+    ).toEqual([
+      { code: "P08RN", rate: 8, kind: "taxable_purchase", reduced: 1 },
+      { code: "P10N", rate: 10, kind: "taxable_purchase", reduced: 0 },
+    ]);
+    expect(
+      raw
+        .prepare(
+          "SELECT subsidy_amount, disposal_kind, disposal_price, disposal_journal_id, expense_rule, subsidy_grantor_kind, subsidy_fixed_on FROM fixed_assets",
+        )
+        .all(),
+    ).toEqual([
+      {
+        subsidy_amount: 1000000,
+        disposal_kind: null,
+        disposal_price: 0,
+        disposal_journal_id: null,
+        expense_rule: null,
+        subsidy_grantor_kind: null,
+        subsidy_fixed_on: null,
+      },
+    ]);
+    expect(raw.prepare("SELECT income_total, transfer_income, transfer_detail FROM tax_returns").all()).toEqual([
+      { income_total: 2000000, transfer_income: 0, transfer_detail: null },
+    ]);
+    // 手放した時の仕訳を仕訳帳で消しても、台帳の行は残る (結び付きだけ外れる)
+    raw.exec("UPDATE fixed_assets SET status = 'sold', disposal_journal_id = 'j1' WHERE id = 'car'");
+    raw.exec("DELETE FROM journals WHERE id = 'j1'");
+    expect(raw.prepare("SELECT status, disposal_journal_id FROM fixed_assets").all()).toEqual([
+      { status: "sold", disposal_journal_id: null },
+    ]);
+    // インボイスなしの税区分を仕訳に付けられる (税区分マスタの外部キー)
+    raw.exec(`
+      INSERT INTO journals (id, date, description) VALUES ('j2', '2026-07-01', '修繕');
+      INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, tax_code) VALUES ('l1', 'j2', '612', '修繕費', 33000, 'P10N');
+    `);
+    expect(raw.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+    raw.close();
+  });
+});

@@ -794,3 +794,38 @@ UPDATE tax_returns SET
     -(income_total - MIN(MAX(0, blue_special_deduction), MAX(0, income_total)) + COALESCE(salary_income, 0)))
     ELSE 0 END;
 "#;
+
+/// v19 (Round 39): インボイスの無い仕入の税区分 / 固定資産を手放した時・一括償却資産・少額減価償却資産の特例 /
+/// 国庫補助金等の明細書の欄 / 総合課税の譲渡所得
+///
+/// tax_classes: P10N・P08RN (課対仕入 (インボイスなし))。本則課税で、経過措置の割合 (80%・70%…) だけを控除する
+///
+/// fixed_assets:
+///   disposal_kind        — 手放し方: 'sale' (売却) / 'trade_in' (下取り) / 'scrap' (廃車・除却)。持っている間は NULL
+///                          (status は 'sold' / 'disposed'、手放した日は disposed_at。どちらも v1 からある列)
+///   disposal_price       — 売った額・下取りの額 (税込)
+///   disposal_journal_id  — 手放した時の仕訳
+///   expense_rule         — 償却のしかたの特例: NULL (定額法) / 'lump_sum' (一括償却資産: 20 万円未満を 3 年で均等) /
+///                          'small_business' (少額減価償却資産の特例: 青色申告・30 万円未満 (2026-04 以後に取得した物は
+///                          40 万円未満) を取得した年に全額。年 300 万円まで)
+///   subsidy_grantor_kind — 国庫補助金等を交付した者の区分: 1 国 / 2 地方公共団体 / 3 その他
+///   subsidy_fixed_on     — 国庫補助金等の返還を要しないことが確定した日
+///
+/// tax_returns:
+///   transfer_income — 総合課税の譲渡所得 (特別控除・長期の 2 分の 1 の後。第一表の「総合譲渡・一時」の所得)
+///   transfer_detail — 内訳 (JSON: [{ "term": "short", "revenue": 600000, "cost": 400000, "name": "…" }])
+pub const SCHEMA_V19_SQL: &str = r#"
+INSERT OR IGNORE INTO tax_classes (code, name, rate, kind, reduced, sort_order) VALUES
+  ('P10N',  '課対仕入10%(インボイスなし)',    10, 'taxable_purchase', 0, 102),
+  ('P08RN', '課対仕入8%(軽)(インボイスなし)',  8, 'taxable_purchase', 1, 104);
+
+ALTER TABLE fixed_assets ADD COLUMN disposal_kind TEXT;
+ALTER TABLE fixed_assets ADD COLUMN disposal_price INTEGER DEFAULT 0;
+ALTER TABLE fixed_assets ADD COLUMN disposal_journal_id TEXT REFERENCES journals(id) ON DELETE SET NULL;
+ALTER TABLE fixed_assets ADD COLUMN expense_rule TEXT;
+ALTER TABLE fixed_assets ADD COLUMN subsidy_grantor_kind INTEGER;
+ALTER TABLE fixed_assets ADD COLUMN subsidy_fixed_on TEXT;
+
+ALTER TABLE tax_returns ADD COLUMN transfer_income INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN transfer_detail TEXT;
+"#;

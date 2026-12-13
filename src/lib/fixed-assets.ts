@@ -12,13 +12,27 @@
  *   4. 年末に「N年分を仕訳化」で、その年の償却費を 12/31 付で仕訳にする
  *      (借方 減価償却費 (事業分) + 事業主貸 (家事分) / 貸方 資産の科目)。
  *      仕訳化した後で取得価額・補助金・割合を直した時は、その年の償却の仕訳を作り直す
+ *   5. 売った・下取りに出した・廃車にした時は「手放す」(disposeFixedAsset)。手放した月までの償却と、
+ *      帳簿から外す仕訳を、手放した日付で作る。売った時の損益は事業の所得ではなく譲渡所得 (総合課税) なので、
+ *      事業主借・事業主貸で受け、事業で使う割合の分を確定申告の「総合譲渡」に入れる (transferPartsOf)
+ *
+ * 10 万円以上 20 万円未満の物は「一括償却資産」(3 年で均等)、青色申告で 30 万円未満 (2026-04-01 以後に取得した物は
+ * 40 万円未満) の物は「少額減価償却資産の特例」(取得した年に全額。年 300 万円まで) を選べる (expense_rule)。
  */
 import { db } from "@/lib/localDb";
 import { getAccountByCode } from "@/lib/accounts";
-import { straightLineYear, bookValueAtYearEnd } from "@/lib/depreciation";
+import {
+  straightLineYear,
+  bookValueAtYearEnd,
+  bookValueAtDisposal,
+  depreciableCost,
+  disposalYearMonth,
+} from "@/lib/depreciation";
+import { todayLocal } from "@/lib/date-utils";
+import type { TransferPart } from "@/lib/income-tax-return";
 
 export { subsidyOf, depreciableCost } from "@/lib/depreciation";
-import { createJournal } from "@/lib/journal-save";
+import { createJournal, type JournalLineDraft } from "@/lib/journal-save";
 import type { FixedAsset, FixedAssetDepreciation } from "@/types";
 
 /** 固定資産の科目 (台帳に載せる科目) */
@@ -92,17 +106,23 @@ export interface DepreciationPlan {
   bookValue: number;
 }
 
-/** その年の償却の内訳 (純関数) */
+/** 事業で使う割合 (0〜100 の整数) */
+export function businessRatioOf(asset: Pick<FixedAsset, "business_ratio">): number {
+  return Math.min(100, Math.max(0, Math.round(Number(asset.business_ratio ?? 100))));
+}
+
+/** その年の償却の内訳 (純関数)。手放した年の bookValue は、手放した時の帳簿価額 */
 export function depreciationPlan(asset: FixedAsset, year: number): DepreciationPlan {
   const depreciation = straightLineYear(asset, year);
-  const ratio = Math.min(100, Math.max(0, Math.round(Number(asset.business_ratio ?? 100))));
+  const ratio = businessRatioOf(asset);
   const business = Math.floor((depreciation * ratio) / 100);
+  const disposal = disposalYearMonth(asset);
   return {
     asset,
     depreciation,
     business,
     privatePart: depreciation - business,
-    bookValue: bookValueAtYearEnd(asset, year),
+    bookValue: disposal && disposal.year === year ? (bookValueAtDisposal(asset) ?? 0) : bookValueAtYearEnd(asset, year),
   };
 }
 
@@ -134,7 +154,7 @@ export function compareLedgerWithBooks(
   const end = `${year}-12-31`;
   const ledger = new Map<string, number>();
   for (const a of assets) {
-    if (a.status && a.status !== "active") continue;
+    // 手放した資産は、手放した年の末から 0 (bookValueAtYearEnd)。前の年までは持っていた額で比べる
     if (!a.acquisition_date || a.acquisition_date > end) continue;
     const value =
       postedThisYear && !postedThisYear.has(a.id) ? bookValueAtYearEnd(a, year - 1) : bookValueAtYearEnd(a, year);
@@ -180,6 +200,12 @@ export function findStalePostings(asset: FixedAsset, records: FixedAssetDeprecia
     .sort((a, b) => a.record.fiscal_year - b.record.fiscal_year);
 }
 
+/** 償却の仕訳の日付: 手放した年は手放した日、それ以外は 12/31 */
+function depreciationDate(asset: FixedAsset, year: number): string {
+  const disposal = disposalYearMonth(asset);
+  return disposal && disposal.year === year && asset.disposed_at ? asset.disposed_at : `${year}-12-31`;
+}
+
 async function insertDepreciationJournal(plan: DepreciationPlan, year: number): Promise<string> {
   const a = plan.asset;
   const assetName = getAccountByCode(a.asset_account_code)?.name ?? a.asset_account_code;
@@ -191,8 +217,8 @@ async function insertDepreciationJournal(plan: DepreciationPlan, year: number): 
     .filter((l) => l.debit_amount > 0 || l.credit_amount > 0)
     .map((l) => ({ ...l, tax_code: null, tax_amount: 0, partner_id: null, memo: null }));
   const journalId = await createJournal({
-    date: `${year}-12-31`,
-    description: `減価償却費 ${a.name} (${year}年分)`,
+    date: depreciationDate(a, year),
+    description: `減価償却費 ${a.name} (${year}年分${a.expense_rule === "small_business" ? "・措法28の2" : a.expense_rule === "lump_sum" ? "・一括償却資産" : ""})`,
     lines,
     is_adjustment: true,
   });
@@ -220,8 +246,14 @@ export async function postDepreciation(year: number, assets: FixedAsset[]): Prom
   const { data, error } = await db.from("fixed_asset_depreciations").select("fixed_asset_id").eq("fiscal_year", year);
   if (error) throw error;
   const done = new Set(((data as { fixed_asset_id: string }[] | null) ?? []).map((d) => d.fixed_asset_id));
+  // 持っている資産と、その年に手放した資産 (手放した月までの分。ふつうは手放した時に仕訳化済み)。
+  // 一括償却資産は、手放しても 3 年間は続ける
   const plans = assets
-    .filter((a) => a.status === "active" && !done.has(a.id))
+    .filter((a) => {
+      if (done.has(a.id)) return false;
+      if (a.status === "active" || a.expense_rule === "lump_sum") return true;
+      return disposalYearMonth(a)?.year === year;
+    })
     .map((a) => depreciationPlan(a, year))
     .filter((p) => p.depreciation > 0);
   const posted: DepreciationPlan[] = [];
@@ -283,8 +315,32 @@ export interface FixedAssetInput {
   subsidy_name?: string | null;
   subsidy_grantor?: string | null;
   subsidy_received_on?: string | null;
+  /** 国庫補助金等を交付した者の区分: 1 国 / 2 地方公共団体 / 3 その他 */
+  subsidy_grantor_kind?: 1 | 2 | 3 | null;
+  /** 国庫補助金等の返還を要しないことが確定した日 */
+  subsidy_fixed_on?: string | null;
   purchase_journal_id?: string | null;
+  /** 償却のしかたの特例 (一括償却資産・少額減価償却資産の特例)。null = 定額法 */
+  expense_rule?: "lump_sum" | "small_business" | null;
 }
+
+/** 一括償却資産にできる取得価額の上限 (未満) */
+export const LUMP_SUM_LIMIT = 200_000;
+/** 1 年に少額減価償却資産の特例で経費にできる取得価額の合計の上限 */
+export const SMALL_BUSINESS_ANNUAL_CAP = 3_000_000;
+
+/**
+ * 少額減価償却資産の特例 (措法 28 条の 2) にできる取得価額の上限 (未満)。
+ * 令和 8 年度改正で、2026-04-01 以後に取得した物は 40 万円未満 (それより前は 30 万円未満)
+ */
+export function smallBusinessLimit(acquisitionDate: string): number {
+  return acquisitionDate >= "2026-04-01" ? 400_000 : 300_000;
+}
+
+export const EXPENSE_RULE_LABEL: Record<"lump_sum" | "small_business", string> = {
+  lump_sum: "一括償却資産 (3 年で均等)",
+  small_business: "少額減価償却資産の特例 (取得した年に全額)",
+};
 
 /** 入力の誤り (null = 問題なし)。画面と保存の両方で使う */
 export function fixedAssetInputProblem(input: FixedAssetInput): string | null {
@@ -293,7 +349,8 @@ export function fixedAssetInputProblem(input: FixedAssetInput): string | null {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.acquisition_date)) return "取得日を YYYY-MM-DD で入れてください";
   const cost = Math.round(Number(input.acquisition_cost) || 0);
   if (cost <= 0) return "取得価額を入れてください";
-  if (input.depreciation_method === "straight_line") {
+  // 一括償却資産・少額減価償却資産の特例は、耐用年数を使わない
+  if (input.depreciation_method === "straight_line" && !input.expense_rule) {
     const years = Math.round(Number(input.useful_life_years) || 0);
     if (years < 2 || years > 100) return "耐用年数は 2〜100 年で入れてください";
   }
@@ -305,7 +362,33 @@ export function fixedAssetInputProblem(input: FixedAssetInput): string | null {
   if (subsidy > 0 && input.subsidy_received_on && !/^\d{4}-\d{2}-\d{2}$/.test(input.subsidy_received_on)) {
     return "補助金を受けた日を YYYY-MM-DD で入れてください";
   }
+  if (subsidy > 0 && input.subsidy_fixed_on && !/^\d{4}-\d{2}-\d{2}$/.test(input.subsidy_fixed_on)) {
+    return "補助金の返還が要らないと決まった日を YYYY-MM-DD で入れてください";
+  }
+  if (input.expense_rule) {
+    if (!DEPRECIABLE_ACCOUNT_CODES.has(input.asset_account_code)) return "土地は一括償却・少額特例にできません";
+    // 取得価額の判定は、補助金を差し引いた後の額 (所得税法 42 条 5 項で、その額が取得価額になる)
+    const base = cost - Math.max(0, subsidy);
+    if (input.expense_rule === "lump_sum" && base >= LUMP_SUM_LIMIT) {
+      return `一括償却資産にできるのは、取得価額が ${LUMP_SUM_LIMIT.toLocaleString("ja-JP")} 円未満の物です`;
+    }
+    const limit = smallBusinessLimit(input.acquisition_date);
+    if (input.expense_rule === "small_business" && base >= limit) {
+      return `少額減価償却資産の特例にできるのは、取得価額が ${limit.toLocaleString("ja-JP")} 円未満の物です (${input.acquisition_date < "2026-04-01" ? "2026 年 3 月までに取得した物" : "2026 年 4 月以後に取得した物"})`;
+    }
+  }
   return null;
+}
+
+/**
+ * その年に少額減価償却資産の特例で経費にした取得価額の合計と、上限 (300 万円) を超えた額。
+ * 超えた分は特例を使えない (通常の償却にする資産を選び直してもらう)
+ */
+export function smallBusinessTotal(assets: FixedAsset[], year: number): { total: number; over: number } {
+  const total = assets
+    .filter((a) => a.expense_rule === "small_business" && Number(a.acquisition_date.slice(0, 4)) === year)
+    .reduce((sum, a) => sum + depreciableCost(a), 0);
+  return { total, over: Math.max(0, total - SMALL_BUSINESS_ANNUAL_CAP) };
 }
 
 function toRow(input: FixedAssetInput) {
@@ -315,7 +398,8 @@ function toRow(input: FixedAssetInput) {
     asset_account_code: input.asset_account_code,
     acquisition_date: input.acquisition_date,
     acquisition_cost: Math.round(Number(input.acquisition_cost) || 0),
-    useful_life_years: input.depreciation_method === "none" ? null : Math.round(Number(input.useful_life_years) || 0),
+    useful_life_years:
+      input.depreciation_method === "none" ? null : Math.round(Number(input.useful_life_years) || 0) || null,
     depreciation_method: input.depreciation_method,
     business_ratio: Math.round(Number(input.business_ratio)),
     residual_value: Math.max(0, Math.round(Number(input.residual_value) || 0)),
@@ -323,7 +407,11 @@ function toRow(input: FixedAssetInput) {
     subsidy_name: subsidy > 0 ? (input.subsidy_name ?? "").trim() || null : null,
     subsidy_grantor: subsidy > 0 ? (input.subsidy_grantor ?? "").trim() || null : null,
     subsidy_received_on: subsidy > 0 ? input.subsidy_received_on || null : null,
+    subsidy_grantor_kind:
+      subsidy > 0 && [1, 2, 3].includes(Number(input.subsidy_grantor_kind)) ? Number(input.subsidy_grantor_kind) : null,
+    subsidy_fixed_on: subsidy > 0 ? input.subsidy_fixed_on || null : null,
     purchase_journal_id: input.purchase_journal_id ?? null,
+    expense_rule: input.expense_rule ?? null,
   };
 }
 
@@ -385,6 +473,341 @@ export async function createSubsidyJournal(
       },
     ],
   });
+}
+
+// ---------------------------------------------------------------------------
+// 手放す (売った・下取りに出した・廃車にした)
+// ---------------------------------------------------------------------------
+
+export type DisposalKind = "sale" | "trade_in" | "scrap";
+
+export const DISPOSAL_KIND_LABEL: Record<DisposalKind, string> = {
+  sale: "売った",
+  trade_in: "下取りに出した",
+  scrap: "廃車にした・捨てた (除却)",
+};
+
+/** 売った代金を受け取った所 */
+export type DisposalReceiveTo = "110" | "100" | "190";
+
+export const DISPOSAL_RECEIVE_LABEL: Record<DisposalReceiveTo, string> = {
+  "110": "事業用の口座 (普通預金)",
+  "100": "現金",
+  "190": "個人の口座 (事業主貸)",
+};
+
+export interface DisposalInput {
+  kind: DisposalKind;
+  /** 手放した日 (YYYY-MM-DD) */
+  date: string;
+  /** 売った額・下取りの額 (税込・家事の分も含む全体)。廃車は使わない */
+  price: number;
+  /** 売った代金を受け取った所 (下取りは未収入金) */
+  receiveTo?: DisposalReceiveTo;
+}
+
+/** 下取りの代金 (次の資産を買った時に、代金の一部として使う) */
+export const TRADE_IN_RECEIVABLE = { code: "122", name: "未収入金" } as const;
+/** 廃車・除却で、帳簿に残っていた額のうち事業の分 */
+export const DISPOSAL_LOSS_ACCOUNT = { code: "625", name: "固定資産除却損" } as const;
+
+/** 土地・建物 (分離課税の譲渡所得。総合課税の譲渡所得に入れない) */
+const SEPARATE_TAX_ACCOUNT_CODES: ReadonlySet<string> = new Set(["160", "161", "164"]);
+
+export interface DisposalPlan {
+  /** 手放した後の台帳の行 (状態・手放した日などを入れたもの) */
+  after: FixedAsset;
+  /** 手放した年の償却 (手放した月まで) */
+  depreciation: DepreciationPlan;
+  /** 手放した時の帳簿価額 (手放した年の償却の後) */
+  bookValue: number;
+  /** 帳簿から外す仕訳の行 (どの行も消費税は対象外。課税売上は消費税の計算で台帳から数える) */
+  lines: JournalLineDraft[];
+  /** 売った額 − 帳簿価額 (家事の分も含む全体。事業主借・事業主貸で受ける) */
+  difference: number;
+  /** 確定申告の総合課税の譲渡所得 (事業で使う割合の分)。廃車・土地・建物は null */
+  transfer: TransferPart | null;
+  /** 消費税の課税売上になる額 (事業で使う割合の分の代金・税込)。廃車・土地は 0 */
+  taxableSale: number;
+  /** 廃車の時に経費 (固定資産除却損) にする額 */
+  disposalLoss: number;
+}
+
+/** 手放す時の入力の誤り (null = 問題なし) */
+export function disposalProblem(asset: FixedAsset, input: DisposalInput): string | null {
+  if (asset.status && asset.status !== "active") return "この資産は手放し済みです";
+  if (asset.expense_rule === "lump_sum") {
+    return "一括償却資産は、手放しても 3 年間で経費にし続けます (台帳はこのまま)。売った代金は事業の収入 (雑収入・課税売上) として仕訳してください";
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(input.date)) return "手放した日を YYYY-MM-DD で入れてください";
+  if (input.date < asset.acquisition_date) return "手放した日が取得日より前です";
+  if (input.date > todayLocal()) return "手放した日が今日より後です";
+  if (input.kind !== "scrap") {
+    const price = Number(input.price);
+    if (!Number.isFinite(price) || price < 0 || !Number.isInteger(price)) return "売った額・下取りの額を 0 以上の整数で入れてください";
+  }
+  return null;
+}
+
+/** 総合課税の譲渡所得で長期になるか: 取得した日から 5 年を超えて持っていた (所得税法 33 条 3 項) */
+export function isLongTermTransfer(acquisitionDate: string, disposalDate: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(acquisitionDate);
+  if (!m) return false;
+  return disposalDate >= `${Number(m[1]) + 5}-${m[2]}-${m[3]}`;
+}
+
+function draftLine(code: string, name: string, debit: number, credit: number): JournalLineDraft {
+  return {
+    account_code: code,
+    account_name: getAccountByCode(code)?.name ?? name,
+    debit_amount: debit,
+    credit_amount: credit,
+    tax_code: "OUT",
+    tax_amount: 0,
+    partner_id: null,
+    memo: null,
+  };
+}
+
+/** 同じ科目・同じ側の行をまとめ、0 円の行を除く */
+function mergeLines(lines: JournalLineDraft[]): JournalLineDraft[] {
+  const out: JournalLineDraft[] = [];
+  for (const l of lines) {
+    if (l.debit_amount === 0 && l.credit_amount === 0) continue;
+    const side = l.debit_amount > 0 ? "debit" : "credit";
+    const same = out.find(
+      (o) => o.account_code === l.account_code && (side === "debit" ? o.debit_amount > 0 : o.credit_amount > 0),
+    );
+    if (same) {
+      same.debit_amount += l.debit_amount;
+      same.credit_amount += l.credit_amount;
+    } else {
+      out.push({ ...l });
+    }
+  }
+  return out;
+}
+
+/** 手放した資産の、確定申告の総合課税の譲渡所得 (事業で使う割合の分)。持っている・廃車・土地建物は null */
+export function transferPartOf(asset: FixedAsset): TransferPart | null {
+  const disposal = disposalYearMonth(asset);
+  if (!disposal || !asset.disposed_at) return null;
+  if (asset.disposal_kind !== "sale" && asset.disposal_kind !== "trade_in") return null;
+  if (SEPARATE_TAX_ACCOUNT_CODES.has(asset.asset_account_code)) return null;
+  const ratio = businessRatioOf(asset);
+  if (ratio === 0) return null;
+  const price = Math.max(0, Math.round(Number(asset.disposal_price) || 0));
+  const bookValue = bookValueAtDisposal(asset) ?? 0;
+  return {
+    name: asset.name,
+    term: isLongTermTransfer(asset.acquisition_date, asset.disposed_at) ? "long" : "short",
+    // 家事で使っていた分は、生活に通常必要な動産の譲渡 (所得税法 9 条 1 項 9 号) なので税金がかからない
+    revenue: Math.floor((price * ratio) / 100),
+    cost: Math.floor((bookValue * ratio) / 100),
+    disposedAt: asset.disposed_at,
+  };
+}
+
+/** その年に手放した資産の消費税の課税売上 (事業で使う割合の分の代金・税込)。土地は非課税なので 0 */
+export function taxableSaleOf(asset: FixedAsset): number {
+  if (!disposalYearMonth(asset)) return 0;
+  if (asset.disposal_kind !== "sale" && asset.disposal_kind !== "trade_in") return 0;
+  if (asset.asset_account_code === "164") return 0;
+  const price = Math.max(0, Math.round(Number(asset.disposal_price) || 0));
+  return Math.floor((price * businessRatioOf(asset)) / 100);
+}
+
+/** 手放した時の仕訳・償却・譲渡所得の見込み (純関数) */
+export function planDisposal(asset: FixedAsset, input: DisposalInput): DisposalPlan {
+  const after: FixedAsset = {
+    ...asset,
+    status: input.kind === "scrap" ? "disposed" : "sold",
+    disposed_at: input.date,
+    disposal_kind: input.kind,
+    disposal_price: input.kind === "scrap" ? 0 : Math.max(0, Math.round(Number(input.price) || 0)),
+  };
+  const year = Number(input.date.slice(0, 4));
+  const depreciation = depreciationPlan(after, year);
+  const bookValue = bookValueAtDisposal(after) ?? 0;
+  const ratio = businessRatioOf(after);
+  const code = after.asset_account_code;
+  const assetName = getAccountByCode(code)?.name ?? code;
+  const price = Math.round(Number(after.disposal_price) || 0);
+
+  let lines: JournalLineDraft[];
+  let difference = 0;
+  let disposalLoss = 0;
+  if (input.kind === "scrap") {
+    // 帳簿に残っていた額のうち、事業の分は経費 (資産損失)、家事の分は事業主貸
+    disposalLoss = Math.floor((bookValue * ratio) / 100);
+    lines = [
+      draftLine(DISPOSAL_LOSS_ACCOUNT.code, DISPOSAL_LOSS_ACCOUNT.name, disposalLoss, 0),
+      draftLine("190", "事業主貸", bookValue - disposalLoss, 0),
+      draftLine(code, assetName, 0, bookValue),
+    ];
+  } else {
+    // 売った代金 − 帳簿価額 は、事業の所得ではなく譲渡所得なので、事業主借 (益) / 事業主貸 (損) で受ける
+    const counter =
+      input.kind === "trade_in"
+        ? { code: TRADE_IN_RECEIVABLE.code, name: TRADE_IN_RECEIVABLE.name }
+        : { code: input.receiveTo ?? "110", name: DISPOSAL_RECEIVE_LABEL[input.receiveTo ?? "110"] };
+    difference = price - bookValue;
+    lines = [
+      draftLine(counter.code, counter.name, price, 0),
+      draftLine("190", "事業主貸", difference < 0 ? -difference : 0, 0),
+      draftLine(code, assetName, 0, bookValue),
+      draftLine("290", "事業主借", 0, difference > 0 ? difference : 0),
+    ];
+  }
+  return {
+    after,
+    depreciation,
+    bookValue,
+    lines: mergeLines(lines),
+    difference,
+    transfer: transferPartOf(after),
+    taxableSale: taxableSaleOf(after),
+    disposalLoss,
+  };
+}
+
+/**
+ * year 年分の確定申告に入れる、手放した資産の譲渡所得。
+ * separate: 土地・建物 (分離課税で、この計算には入れない) の名前
+ */
+export function transferPartsForYear(assets: FixedAsset[], year: number): { parts: TransferPart[]; separate: string[] } {
+  const parts: TransferPart[] = [];
+  const separate: string[] = [];
+  for (const a of assets) {
+    if (disposalYearMonth(a)?.year !== year) continue;
+    if (a.disposal_kind !== "sale" && a.disposal_kind !== "trade_in") continue;
+    if (SEPARATE_TAX_ACCOUNT_CODES.has(a.asset_account_code)) {
+      separate.push(a.name);
+      continue;
+    }
+    const part = transferPartOf(a);
+    if (part) parts.push(part);
+  }
+  return { parts, separate };
+}
+
+async function loadAsset(id: string): Promise<FixedAsset> {
+  const { data, error } = await db.from("fixed_assets").select("*").eq("id", id).single();
+  if (error) throw error;
+  const asset = data as FixedAsset | null;
+  if (!asset) throw new Error("資産が見つかりません (削除されたかもしれません)");
+  return asset;
+}
+
+const DISPOSAL_COLUMNS = ["status", "disposed_at", "disposal_kind", "disposal_price", "disposal_journal_id"] as const;
+
+function disposalColumnsOf(a: FixedAsset) {
+  return {
+    status: a.status,
+    disposed_at: a.disposed_at ?? null,
+    disposal_kind: a.disposal_kind ?? null,
+    disposal_price: Math.round(Number(a.disposal_price) || 0),
+    disposal_journal_id: a.disposal_journal_id ?? null,
+  } satisfies Record<(typeof DISPOSAL_COLUMNS)[number], unknown>;
+}
+
+/**
+ * 資産を手放す。順番: 帳簿から外す仕訳 → 台帳の状態 → 手放した年の償却 (手放した日付で作る・作り直す)。
+ * 途中で失敗したら、それまでにしたことを戻す (localDb にトランザクションは無い)。
+ */
+export async function disposeFixedAsset(assetId: string, input: DisposalInput): Promise<DisposalPlan> {
+  const asset = await loadAsset(assetId);
+  const problem = disposalProblem(asset, input);
+  if (problem) throw new Error(problem);
+  const year = Number(input.date.slice(0, 4));
+
+  // 手放した年より後の償却を仕訳化していたら、先に消してもらう (持っていない年の経費になる)
+  const { data: recData, error: recError } = await db
+    .from("fixed_asset_depreciations")
+    .select("*")
+    .eq("fixed_asset_id", asset.id);
+  if (recError) throw recError;
+  const records = (recData as FixedAssetDepreciation[] | null) ?? [];
+  const later = records.filter((r) => r.fiscal_year > year).map((r) => r.fiscal_year);
+  if (later.length > 0) {
+    throw new Error(
+      `${[...new Set(later)].sort().join("・")}年分の償却を仕訳化しています。手放した後の年の分なので、先に仕訳帳でその仕訳を消してください`,
+    );
+  }
+
+  const plan = planDisposal(asset, input);
+  const label = { sale: "売却", trade_in: "下取り", scrap: "除却" }[input.kind];
+  let journalId: string | null = null;
+  if (plan.lines.length > 0) {
+    journalId = await createJournal({
+      date: input.date,
+      description: `${label} ${asset.name}`,
+      lines: plan.lines,
+    });
+  }
+  const after = { ...plan.after, disposal_journal_id: journalId };
+  const { error: updateError } = await db.from("fixed_assets").update(disposalColumnsOf(after)).eq("id", asset.id);
+  if (updateError) {
+    if (journalId) await db.from("journals").delete().eq("id", journalId);
+    throw updateError;
+  }
+
+  // 手放した年の償却: 手放した月までの分を、手放した日付で。年末に仕訳化した分があれば作り直す
+  try {
+    if (records.some((r) => r.fiscal_year === year)) {
+      await repostDepreciation(after, year);
+    } else if (plan.depreciation.depreciation > 0) {
+      await insertDepreciationJournal({ ...plan.depreciation, asset: after }, year);
+    }
+  } catch (e) {
+    await db.from("fixed_assets").update(disposalColumnsOf(asset)).eq("id", asset.id);
+    if (journalId) await db.from("journals").delete().eq("id", journalId);
+    throw e;
+  }
+  return { ...plan, after };
+}
+
+/**
+ * 手放したのを取り消す (入れ間違いを直す)。帳簿から外した仕訳と、手放した年の償却 (手放した月までの分) を消して、
+ * 台帳を「持っている」に戻す。その年の償却は、年末に「N年分を仕訳化」で作り直す。
+ */
+export async function cancelDisposal(assetId: string): Promise<void> {
+  const asset = await loadAsset(assetId);
+  const disposal = disposalYearMonth(asset);
+  if (asset.status === "active" || !asset.disposed_at) throw new Error("この資産は手放していません");
+  const { data, error } = await db
+    .from("fixed_asset_depreciations")
+    .select("*")
+    .eq("fixed_asset_id", asset.id);
+  if (error) throw error;
+  const records = ((data as FixedAssetDepreciation[] | null) ?? []).filter(
+    (r) => disposal && r.fiscal_year === disposal.year,
+  );
+
+  // 先に台帳を戻す (仕訳を消した後で失敗すると、手放したのに帳簿から外す仕訳が無い資産が残る)
+  const { error: updateError } = await db
+    .from("fixed_assets")
+    .update({ status: "active", disposed_at: null, disposal_kind: null, disposal_price: 0, disposal_journal_id: null })
+    .eq("id", asset.id);
+  if (updateError) throw updateError;
+  try {
+    for (const r of records) {
+      const { error: delRecError } = await db.from("fixed_asset_depreciations").delete().eq("id", r.id);
+      if (delRecError) throw delRecError;
+      if (r.posted_journal_id) {
+        const { error: delJournalError } = await db.from("journals").delete().eq("id", r.posted_journal_id);
+        if (delJournalError) throw delJournalError;
+      }
+    }
+    if (asset.disposal_journal_id) {
+      const { error: delError } = await db.from("journals").delete().eq("id", asset.disposal_journal_id);
+      if (delError) throw delError;
+    }
+  } catch (e) {
+    // 仕訳が残っている間は、台帳も手放したままにしておく (帳簿と台帳を食い違わせない)
+    await db.from("fixed_assets").update(disposalColumnsOf(asset)).eq("id", asset.id);
+    throw e;
+  }
 }
 
 // ---------------------------------------------------------------------------

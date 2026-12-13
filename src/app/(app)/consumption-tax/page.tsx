@@ -7,7 +7,7 @@
  * 以前は、確定申告データがある年は「売上の合計・経費の合計」をそのまま課税売上・課税仕入として
  * 計算していて、税率も 10% だけ・2 割特例は本則課税と同じ計算だった。
  *
- * 課税方式は年ごとに覚える (選ぶとすぐ保存)。金額を手で変えた時は「試算」として扱い、保存しない。
+ * 課税方式・中間納付は年ごとに覚える (課税方式は選ぶとすぐ保存)。金額を手で変えた時は「試算」として扱い、保存しない。
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -31,10 +31,14 @@ import {
   businessTypeOf,
   computeConsumptionTax,
   inputFromAggregate,
+  interimLocalOf,
   loadConsumptionChoice,
+  loadConsumptionInterim,
   methodOfChoice,
   saveConsumptionChoice,
+  saveConsumptionInterim,
   specialRuleFor,
+  type ConsumptionInterim,
   type ConsumptionAggregate,
   type ConsumptionChoice,
   type ConsumptionChoiceType,
@@ -44,12 +48,17 @@ import {
   type RateAmounts,
 } from "@/lib/consumption-tax";
 import { todayLocal } from "@/lib/date-utils";
+import { listInvoiceReviewRows } from "@/lib/invoice-review";
 import { toast } from "@/lib/toast";
 
 interface Loaded {
   year: number;
   agg: ConsumptionAggregate;
   choice: ConsumptionChoice;
+  /** 中間納付額。読めなかった時は null (0 円として計算し、保存はさせない) */
+  interim: ConsumptionInterim | null;
+  /** 登録番号が見当たらない 1 万円以上の領収書の仕訳 (帳簿の見直し → インボイス)。数えられない時は null */
+  invoiceReview: { count: number; total: number } | null;
 }
 
 /** 手で入れた金額 (税込)。試算用で、保存しない */
@@ -85,14 +94,25 @@ export default function ConsumptionTaxPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [manual, setManual] = useState<ManualAmounts | null>(null);
   const [saving, setSaving] = useState(false);
+  // 中間納付の、入力中の値 (保存した値は loaded.interim)
+  const [interimDraft, setInterimDraft] = useState<{ year: number; national: string; local: string } | null>(null);
+  const [savingInterim, setSavingInterim] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       try {
-        const [agg, choice] = await Promise.all([aggregateConsumption(year), loadConsumptionChoice(year)]);
+        const [agg, choice, interim, invoiceRows] = await Promise.all([
+          aggregateConsumption(year),
+          loadConsumptionChoice(year),
+          loadConsumptionInterim(year).catch(() => null),
+          listInvoiceReviewRows(year).catch(() => null),
+        ]);
         if (cancelled) return;
-        setLoaded({ year, agg, choice });
+        const invoiceReview = invoiceRows
+          ? { count: invoiceRows.length, total: invoiceRows.reduce((t, r) => t + r.amount, 0) }
+          : null;
+        setLoaded({ year, agg, choice, interim, invoiceReview });
         setManual(null);
         setLoadError(null);
       } catch (e) {
@@ -111,7 +131,7 @@ export default function ConsumptionTaxPage() {
 
   const results = useMemo(() => {
     if (!data) return null;
-    const base = inputFromAggregate(data.agg, data.choice.businessType);
+    const base = inputFromAggregate(data.agg, data.choice.businessType, data.interim ?? undefined);
     const input = manual ? { ...base, taxableSales: manual.sales, taxablePurchases: manual.purchases } : base;
     return {
       standard: computeConsumptionTax("standard", input),
@@ -170,11 +190,46 @@ export default function ConsumptionTaxPage() {
   // 集計についての注意は集計の表の下に、計算についての注意は計算結果の下に出す
   const aggNotes: ConsumptionNote[] = data && data.choice.type !== "exempt" ? aggregateNotes(data.agg, method) : [];
   const notCovered = [
-    "中間納付した税額",
     "貸倒れ",
-    ...(method === "standard" ? ["インボイスの無い仕入 (免税事業者などからの仕入) の控除の制限"] : []),
+    ...(method === "standard"
+      ? [
+          "個別対応方式",
+          ...(data && data.agg.noInvoicePurchases.length > 0
+            ? ["一の免税事業者などからの仕入が年 1 億円を超える時の、経過措置の上限"]
+            : []),
+        ]
+      : []),
     ...(method === "simplified" ? ["事業が 2 種類以上ある時の、事業ごとの計算"] : []),
   ];
+
+  // ── 中間納付 ──
+  const savedInterim = data?.interim ?? null;
+  const interimShown =
+    interimDraft && interimDraft.year === year
+      ? interimDraft
+      : { year, national: savedInterim?.national ? String(savedInterim.national) : "", local: savedInterim?.local ? String(savedInterim.local) : "" };
+  const interimValue = {
+    national: Math.max(0, Math.floor(Number(interimShown.national) || 0)),
+    local: Math.max(0, Math.floor(Number(interimShown.local) || 0)),
+  };
+  const interimChanged =
+    !!savedInterim && (interimValue.national !== savedInterim.national || interimValue.local !== savedInterim.local);
+
+  async function saveInterim() {
+    if (!data || !savedInterim || savingInterim) return;
+    const target = data.year;
+    setSavingInterim(true);
+    try {
+      await saveConsumptionInterim(target, interimValue);
+      setLoaded((p) => (p && p.year === target ? { ...p, interim: interimValue } : p));
+      setInterimDraft(null);
+      toast.success(`${target} 年分の中間納付額を保存しました`);
+    } catch (e) {
+      toast.error(`中間納付額を保存できませんでした: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSavingInterim(false);
+    }
+  }
 
   const bookAmounts: ManualAmounts | null = data
     ? { sales: data.agg.taxableSales, purchases: data.agg.taxablePurchases }
@@ -325,7 +380,11 @@ export default function ConsumptionTaxPage() {
                         result.method === "standard"
                           ? `課税仕入 (税込) ${yen(
                               Math.max(0, shown?.purchases.standard ?? 0) + Math.max(0, shown?.purchases.reduced ?? 0),
-                            )} に含まれる消費税 (国税分)${result.creditBasis ? ` × ${result.creditBasis}` : ""}`
+                            )} に含まれる消費税 (国税分)` +
+                            (result.transitional.included.total > 0
+                              ? ` + インボイスの無い仕入 (税込) ${yen(result.transitional.included.total)} のうち経過措置で控除できる ${yen(result.transitional.tax.total)}`
+                              : "") +
+                            (result.creditBasis ? ` × ${result.creditBasis}` : "")
                           : (result.creditBasis ?? undefined)
                       }
                       value={yen(-result.credit.total)}
@@ -340,8 +399,18 @@ export default function ConsumptionTaxPage() {
                       detail="国税の 22/78"
                       value={yen(result.nationalRefund > 0 ? -result.localRefund : result.localDue)}
                     />
+                    {(result.interimNational > 0 || result.interimLocal > 0) && (
+                      <ResultRow
+                        label="中間納付した税額"
+                        detail={`国税 ${yen(result.interimNational)}・地方消費税 ${yen(result.interimLocal)}`}
+                        value={yen(-(result.interimNational + result.interimLocal))}
+                      />
+                    )}
                     <div className="flex items-baseline justify-between gap-3 border-t pt-3 text-base font-bold">
-                      <dt>{totalLabel(result)} (国税 + 地方消費税)</dt>
+                      <dt>
+                        {totalLabel(result)} (国税 + 地方消費税
+                        {result.interimNational > 0 || result.interimLocal > 0 ? "・中間納付を差し引いた後" : ""})
+                      </dt>
                       <dd className={`tabular-nums ${result.total < 0 ? "text-emerald-700" : "text-red-600"}`}>
                         {yen(Math.abs(result.total))}
                       </dd>
@@ -350,6 +419,63 @@ export default function ConsumptionTaxPage() {
                 )}
 
                 <Notes notes={result.notes} />
+
+                {!result.unavailable && (
+                  <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                    <p className="font-medium">中間納付</p>
+                    <p className="text-xs text-muted-foreground">
+                      前の年分の消費税 (国税) が 48 万円を超えた人は、年の途中で中間申告・納付をしています。
+                      納めた額を入れると、申告の時に納める額から差し引きます (多く納めていた分は還付)。
+                    </p>
+                    {!savedInterim ? (
+                      <p className="text-xs text-amber-800">中間納付額を読み込めませんでした。0 円として計算しています。</p>
+                    ) : (
+                      <div className="flex flex-wrap items-end gap-3">
+                        <div className="space-y-1">
+                          <Label htmlFor="consumption-interim-national">消費税 (国税)</Label>
+                          <Input
+                            id="consumption-interim-national"
+                            className="w-36"
+                            type="number"
+                            min={0}
+                            inputMode="numeric"
+                            placeholder="0"
+                            value={interimShown.national}
+                            onChange={(e) => {
+                              const national = e.target.value;
+                              // 地方消費税を入れていない時は、国税の 22/78 を目安に入れる
+                              const local =
+                                interimShown.local === "" || Number(interimShown.local) === interimLocalOf(Number(interimShown.national) || 0)
+                                  ? String(interimLocalOf(Number(national) || 0) || "")
+                                  : interimShown.local;
+                              setInterimDraft({ year, national, local });
+                            }}
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <Label htmlFor="consumption-interim-local">地方消費税</Label>
+                          <Input
+                            id="consumption-interim-local"
+                            className="w-36"
+                            type="number"
+                            min={0}
+                            inputMode="numeric"
+                            placeholder="0"
+                            value={interimShown.local}
+                            onChange={(e) => setInterimDraft({ year, national: interimShown.national, local: e.target.value })}
+                          />
+                        </div>
+                        <Button size="sm" variant="outline" disabled={!interimChanged || savingInterim} onClick={() => void saveInterim()}>
+                          保存
+                        </Button>
+                      </div>
+                    )}
+                    {interimChanged && (
+                      <p className="text-xs text-amber-800">まだ保存していません。保存すると、上の金額と e-Tax の申告書に入ります。</p>
+                    )}
+                  </div>
+                )}
+
                 {!result.unavailable && (
                   <p className="text-xs text-muted-foreground">
                     この計算に入っていないもの: {notCovered.join("・")}。申告の前に、申告書の金額と見比べてください。
@@ -441,6 +567,20 @@ export default function ConsumptionTaxPage() {
                 </table>
               )}
               <Notes notes={aggNotes} />
+              {/* 仕入の額を使うのは本則課税だけ。方式を決めていない年も、本則になるかもしれないので出す */}
+              {data.choice.type !== "exempt" &&
+                (method === "standard" || method === null) &&
+                data.invoiceReview &&
+                data.invoiceReview.count > 0 && (
+                  <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                    登録番号 (T + 13 桁) が見当たらない 1 万円以上の領収書が {data.invoiceReview.count} 件
+                    (合計 {yen(data.invoiceReview.total)}) あります。いまはインボイスありとして全額を控除しています。
+                    インボイスをもらえなかった仕入なら、控除できるのは経過措置の割合だけです。{" "}
+                    <Link href="/review?tab=invoice" className="font-medium underline">
+                      帳簿の見直し (インボイス) で確かめる
+                    </Link>
+                  </p>
+                )}
               <p className="text-xs text-muted-foreground">
                 対象外・不課税の仕訳は出していません。税区分は、仕訳ごとに直せます (
                 <Link href={`/journals?from=${year}-01-01&to=${year}-12-31`} className="underline">

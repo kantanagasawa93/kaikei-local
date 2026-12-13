@@ -37,6 +37,7 @@ import {
   aggregateBalanceSheet,
   aggregateBlueReturnData,
   consumptionResultToSimplifiedData,
+  consumptionResultToSpecialData,
   consumptionResultToStandardData,
   fixedAssetsToDepreciationItems,
   fixedAssetsToSubsidyStatements,
@@ -45,6 +46,8 @@ import {
   withholdingSlipsToIncomeDetails,
 } from "./mapping";
 import { computeIncomeTaxReturn } from "@/lib/income-tax-return";
+import { transferPartsForYear } from "@/lib/fixed-assets";
+import type { FixedAsset, FixedAssetDepreciation } from "@/types";
 import { SIMPLIFIED_BUSINESS_TYPES, computeConsumptionTax } from "@/lib/consumption-tax";
 import type { EtaxContext } from "./types";
 import type { XmlNode } from "./xml-builder";
@@ -250,6 +253,29 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       ]);
       expect(validate(xml, "RKO0010", "KOB210-long")).toEqual([]);
     });
+
+    it("交付した者の区分 (BUM00000) と、返還を要しないことが確定した日 (BUJ00020)", () => {
+      const ctx = fixtureContext(TAXPAYER_MINIMAL);
+      const xml = shotokuDocument(ctx, [
+        buildKOB210Part(ctx, {
+          name: "架空の次世代自動車導入補助金",
+          grantor: "架空の自動車振興センター",
+          grantorKind: 3,
+          amount: 650_000,
+          excluded: 650_000,
+          receivedOn: "2025-10-01",
+          fixedOn: "2025-12-01",
+          assetKind: "車両運搬具",
+          assetDetail: "普通自動車",
+        }),
+      ]);
+      expect(xml).toContain("<BUM00000><kubun_CD>3</kubun_CD></BUM00000>");
+      // BUM00000 は BUC00000 (補助金等の名称) の後ろ、BUD00000 (交付した者) の前
+      expect(xml.indexOf("<BUM00000>")).toBeGreaterThan(xml.indexOf("<BUC00000"));
+      expect(xml.indexOf("<BUM00000>")).toBeLessThan(xml.indexOf("<BUD00000"));
+      expect(xml).toContain("<BUJ00020>");
+      expect(validate(xml, "RKO0010", "KOB210-kind-fixed")).toEqual([]);
+    });
   });
 
   describe("RSH0010 消費税の申告・一般用 (XTX まるごと・shohi/RSH0010-232.xsd)", () => {
@@ -342,6 +368,95 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
     ])("所得税: %s", (label, yotei) => {
       const xtx = shotokuFromApp(yotei);
       expect(validate(xtx.xml, "RKO0010", `RKO0010-app-${label}`)).toEqual([]);
+    });
+
+    it("所得税: 車などを手放した年 (総合譲渡の欄・第二表の譲渡所得の内訳・減価償却の明細の摘要)", () => {
+      // 2022-01-10 に買った車を 2025-06-15 に下取りに出した (短期) / 2019-04-01 に買った機械を売った (長期)
+      const tradedCar: FixedAsset = {
+        ...APP_ASSET,
+        id: "fa-old-car",
+        name: "前の車 (架空)",
+        acquisition_date: "2022-01-10",
+        acquisition_cost: 3_000_000,
+        status: "sold",
+        disposed_at: "2025-06-15",
+        disposal_kind: "trade_in",
+        disposal_price: 2_500_000,
+      };
+      const machine: FixedAsset = {
+        ...APP_ASSET,
+        id: "fa-machine",
+        name: "印刷機 (架空)",
+        asset_account_code: "163",
+        acquisition_date: "2019-04-01",
+        acquisition_cost: 1_000_000,
+        useful_life_years: 5,
+        business_ratio: 100,
+        status: "sold",
+        disposed_at: "2025-09-01",
+        disposal_kind: "sale",
+        disposal_price: 300_000,
+      };
+      const lumpSum: FixedAsset = {
+        ...APP_ASSET,
+        id: "fa-pc",
+        name: "パソコン (架空)",
+        asset_account_code: "163",
+        acquisition_date: "2025-05-01",
+        acquisition_cost: 180_000,
+        useful_life_years: null,
+        business_ratio: 100,
+        expense_rule: "lump_sum",
+      };
+      const { parts } = transferPartsForYear([tradedCar, machine, APP_ASSET], 2025);
+      expect(parts.map((p) => [p.name, p.term, p.revenue, p.cost])).toEqual([
+        ["前の車 (架空)", "short", 2_000_000, 997_200],
+        ["印刷機 (架空)", "long", 300_000, 1],
+      ]);
+      const input = { ...APP_RETURN_INPUT, transfers: parts };
+      const taxReturn = appTaxReturn(input);
+      // 短期 1,002,800 − 特別控除 500,000 = 502,800 / 長期 299,999 × 1/2 = 149,999
+      expect(taxReturn.transfer_income).toBe(652_799);
+
+      const income = taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: 0 });
+      expect(income.soku_jouto_ichiji).toBe(652_799);
+      expect(income.jouto_ichiji).toEqual([
+        { kind: "譲渡（短期）", income: 2_000_000, expense: 997_200 },
+        { kind: "譲渡（長期）", income: 300_000, expense: 1 },
+      ]);
+      const blue = aggregateBlueReturnData(taxReturn, APP_JOURNALS);
+      blue.bs = aggregateBalanceSheet(taxReturn.year, APP_JOURNALS, { aoiroMae: computeBlueProfitLoss(blue).aoiro_mae });
+      // 仕訳化した償却 (手放した車は手放した月まで・一括償却資産は 1/3)。印刷機は前の年までに償却し終えている
+      const records: FixedAssetDepreciation[] = [
+        APP_DEPRECIATION,
+        { ...APP_DEPRECIATION, id: "d-old-car", fixed_asset_id: "fa-old-car", depreciation_amount: 250_500, book_value_after: 1_246_500 },
+        { ...APP_DEPRECIATION, id: "d-pc", fixed_asset_id: "fa-pc", depreciation_amount: 60_000, book_value_after: 120_000 },
+      ];
+      blue.depreciation = fixedAssetsToDepreciationItems([APP_ASSET, tradedCar, machine, lumpSum], records, 2025);
+      expect(
+        blue.depreciation.map((d) => [d.name, d.note ?? null, d.months, d.useful_years, d.method, d.book_value_kimatsu]),
+      ).toEqual([
+        ["普通自動車", null, 7, 6, "定額", 5_415_500],
+        ["前の車 (架空)", "6月下取り", 6, 6, "定額", 0],
+        ["パソコン (架空)", "一括償却資産", 0, 0, "", 120_000],
+      ]);
+
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income, blue });
+      expect(xtx.xml).toContain("<ABX00250>譲渡（短期）</ABX00250>");
+      // 第二表の譲渡所得の内訳 (ABX) は、所得の内訳 (ABD) の後ろ・事業専従者 (ABE) の前
+      expect(xtx.xml.indexOf("<ABX00000>")).toBeGreaterThan(xtx.xml.indexOf("<ABD00000>"));
+      expect(validate(xtx.xml, "RKO0010", "RKO0010-app-transfer")).toEqual([]);
+
+      // 前の年の赤字を差し引く年は第四表を付ける。第四表の譲渡の欄は作っていないので、e-Tax の画面で直すよう案内する
+      expect(crossCheckShotoku(income).some((m) => m.includes("第四表"))).toBe(false);
+      const withLoss = taxReturnToIncomeReturnData(
+        appTaxReturn({ ...input, carriedLosses: [{ year: 2024, available: 100_000 }] }),
+        { yoteiNouzei: 0 },
+      );
+      expect(crossCheckShotoku(withLoss).some((m) => m.includes("第四表の「総合譲渡」の欄"))).toBe(true);
+      const lossXtx = buildShotokuShinkokuXtx(fixtureContext(), { income: withLoss });
+      expect(lossXtx.xml).toContain("<KOA020-4");
+      expect(validate(lossXtx.xml, "RKO0010", "RKO0010-app-transfer-loss")).toEqual([]);
     });
 
     it("所得税: 源泉徴収税額の方が多い (申告納税額がマイナス)", () => {
@@ -502,8 +617,94 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
         });
         const data = consumptionResultToSimplifiedData(result, { year: 2025, jigyoKubun: type.kubun });
         const xtx = buildConsumptionTaxSimplifiedXtx(fixtureContext(), data);
+        // 付表 4-3・付表 5-3 が、第一表・第二表の後に入る
+        expect(xtx.xml.indexOf("<SHB047")).toBeGreaterThan(xtx.xml.indexOf("</SHA020>"));
+        expect(xtx.xml.indexOf("<SHB067")).toBeGreaterThan(xtx.xml.indexOf("</SHB047>"));
+        expect(xtx.xml).toContain(`<DVC00010><kubun_CD>${type.kubun}</kubun_CD></DVC00010>`);
         expect(validate(xtx.xml, "RSH0030", `RSH0030-app-${type.value}`)).toEqual([]);
       }
+    });
+
+    it("消費税 一般用: 付表 1-3・付表 2-3 の金額が、第一表と同じ計算結果から入る", () => {
+      const result = computeConsumptionTax("standard", { year: 2025, taxableSales: SALES, taxablePurchases: PURCHASES });
+      const data = consumptionResultToStandardData(result, { year: 2025 });
+      const xtx = buildConsumptionTaxStandardXtx(fixtureContext(), data);
+      // 付表 1-3 ④ = 付表 2-3 ㉖ = 第一表 ④ (全額控除)
+      expect(xtx.xml).toContain(
+        `<DSF00010><DSF00020>${result.credit.reduced}</DSF00020><DSF00030>${result.credit.standard}</DSF00030><DSF00040>${result.credit.total}</DSF00040></DSF00010>`,
+      );
+      expect(xtx.xml).toContain(`<AAJ00050>${result.credit.total}</AAJ00050>`);
+      expect(xtx.xml).toContain("<DTD00000>100</DTD00000>");
+      expect(xtx.xml).toContain("<DTF00000>");
+      expect(xtx.xml).not.toContain("<DTG00000>");
+      expect(xtx.xml).not.toContain("<DTE00270>");
+      expect(xtx.xml).toContain("<AAM00020><kubun_CD>3</kubun_CD></AAM00020>");
+    });
+
+    it("消費税 一般用: インボイスの無い仕入 (経過措置 80%・70%) と中間納付", () => {
+      const result = computeConsumptionTax("standard", {
+        year: 2026,
+        taxableSales: SALES,
+        taxablePurchases: PURCHASES,
+        noInvoicePurchases: [
+          { percent: 80, amounts: { standard: 110_000, reduced: 10_800 } },
+          { percent: 70, amounts: { standard: 220_000, reduced: 0 } },
+        ],
+        interim: { national: 100_000, local: 28_200 },
+      });
+      // ⑫ 経過措置で課税仕入れに係る消費税額とみなされる額 = 110,000×7.8/110×80% + 220,000×7.8/110×70% / 10,800×6.24/108×80%
+      expect(result.transitional.tax).toEqual({ standard: 6_240 + 10_920, reduced: 499, total: 17_659 });
+      const data = consumptionResultToStandardData(result, { year: 2026 });
+      const xtx = buildConsumptionTaxStandardXtx(fixtureContext(), data);
+      expect(xtx.xml).toContain(
+        "<DTE00270><DTE00280>10800</DTE00280><DTE00290>330000</DTE00290><DTE00300>340800</DTE00300></DTE00270>",
+      );
+      expect(xtx.xml).toContain(
+        "<DTE00310><DTE00320>499</DTE00320><DTE00330>17160</DTE00330><DTE00340>17659</DTE00340></DTE00310>",
+      );
+      expect(xtx.xml).toContain("<AAJ00110>100000</AAJ00110>");
+      expect(xtx.xml).toContain(`<AAJ00120>${result.nationalDue - 100_000}</AAJ00120>`);
+      expect(xtx.xml).toContain("<AAK00070>28200</AAK00070>");
+      expect(validate(xtx.xml, "RSH0010", "RSH0010-app-transitional-interim")).toEqual([]);
+    });
+
+    it("消費税 一般用: 中間納付の方が多い (中間納付還付税額)", () => {
+      const result = computeConsumptionTax("standard", {
+        year: 2025,
+        taxableSales: { standard: 1_100_000, reduced: 0 },
+        taxablePurchases: { standard: 550_000, reduced: 0 },
+        interim: { national: 100_000, local: 28_200 },
+      });
+      expect(result.nationalDue).toBe(39_000);
+      expect(result.nationalPayable).toBe(0);
+      expect(result.nationalInterimRefund).toBe(61_000);
+      const data = consumptionResultToStandardData(result, { year: 2025 });
+      const xtx = buildConsumptionTaxStandardXtx(fixtureContext(), data);
+      expect(xtx.xml).toContain("<AAJ00130>61000</AAJ00130>");
+      expect(xtx.xml).toContain(`<AAK00090>${28_200 - result.localDue}</AAK00090>`);
+      expect(xtx.xml).toContain(`<AAK00130>${result.total}</AAK00130>`);
+      expect(result.total).toBeLessThan(0);
+      expect(validate(xtx.xml, "RSH0010", "RSH0010-app-interim-refund")).toEqual([]);
+    });
+
+    it.each([2023, 2025, 2026])("消費税 2 割特例 (%i 年分): 一般用 + 付表 6", (year) => {
+      const result = computeConsumptionTax("special", { year, taxableSales: SALES, taxablePurchases: PURCHASES });
+      const data = consumptionResultToSpecialData(result, { year });
+      const xtx = buildConsumptionTaxStandardXtx(fixtureContext(), data);
+      expect(xtx.xml).toContain("<AAM00020><kubun_CD>8</kubun_CD></AAM00020>");
+      expect(xtx.xml).toContain("<SHB070 ");
+      expect(xtx.xml).not.toContain("<SHB017");
+      expect(xtx.xml).not.toContain("<SHB033");
+      // 課税売上割合 (第一表 ⑮⑯) は書かない
+      expect(xtx.xml).not.toContain("<AAJ00170>");
+      // 特別控除税額 = 消費税額の 80%
+      expect(xtx.xml).toContain(`<AYC00040>${Math.floor(result.salesTax.reduced * 0.8) + Math.floor(result.salesTax.standard * 0.8)}</AYC00040>`);
+      expect(validate(xtx.xml, "RSH0010", `RSH0010-app-niwari-${year}`)).toEqual([]);
+    });
+
+    it("消費税 3 割特例 (2027 年分) は、様式が無いので作らない", () => {
+      const result = computeConsumptionTax("special", { year: 2027, taxableSales: SALES, taxablePurchases: PURCHASES });
+      expect(() => consumptionResultToSpecialData(result, { year: 2027 })).toThrow(/3割特例/);
     });
   });
 });

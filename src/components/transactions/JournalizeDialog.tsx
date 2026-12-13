@@ -11,6 +11,7 @@ import { DEFAULT_CATEGORY_MAP, classifyAccountCode, getAccountByCode } from "@/l
 import { TAX_CLASSES } from "@/lib/tax-classes";
 import {
   BankTxAlreadyHandledError,
+  LOAN_ACCOUNT,
   createRuleFromChoice,
   journalizeBankTransaction,
   ruleTextFromDescription,
@@ -73,6 +74,10 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
   /** 補助金の入金: "" (記録しない) / 資産の id */
   const [subsidyAssetId, setSubsidyAssetId] = useState("");
   const [subsidyName, setSubsidyName] = useState("");
+  /** 固定資産を買った時の、明細のほかの支払い (下取り・ローン) と、ローンの返済のうち利息 */
+  const [tradeIn, setTradeIn] = useState("");
+  const [loan, setLoan] = useState("");
+  const [interest, setInterest] = useState("");
   const [makeRule, setMakeRule] = useState(false);
   const [ruleText, setRuleText] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -93,6 +98,9 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
     setAssetRatio("100");
     setSubsidyAssetId("");
     setSubsidyName("");
+    setTradeIn("");
+    setLoan("");
+    setInterest("");
     setSource(null);
     void (async () => {
       const [choice, { data }] = await Promise.all([
@@ -122,19 +130,23 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
   const kind = accountCode ? classifyAccountCode(accountCode, DEFAULT_CATEGORY_MAP) : null;
   const settlementLike = tx ? looksLikeCardSettlement(tx, account) : false;
 
-  // 同じ科目の資産のうち、まだ買った時の仕訳と結び付いていないもの (取得日が近い順)
+  // 同じ科目の資産のうち、まだ買った時の仕訳と結び付いていないもの (取得日が近い順)。
+  // 手放した資産は候補にしない (売った車の代金を、新しい車の支払いと取り違えない)
   const linkableAssets = useMemo(() => {
     if (!tx) return [];
     const t = new Date(`${tx.date}T00:00:00`).getTime();
     return assets
-      .filter((a) => a.asset_account_code === accountCode && !a.purchase_journal_id)
+      .filter((a) => a.asset_account_code === accountCode && !a.purchase_journal_id && (a.status ?? "active") === "active")
       .sort(
         (a, b) =>
           Math.abs(new Date(`${a.acquisition_date}T00:00:00`).getTime() - t) -
           Math.abs(new Date(`${b.acquisition_date}T00:00:00`).getTime() - t),
       );
   }, [assets, accountCode, tx]);
-  const subsidyAssets = useMemo(() => assets.filter((a) => a.asset_account_code === accountCode), [assets, accountCode]);
+  const subsidyAssets = useMemo(
+    () => assets.filter((a) => a.asset_account_code === accountCode && (a.status ?? "active") === "active"),
+    [assets, accountCode],
+  );
 
   // 科目を変えたら、資産の選び方の既定を決め直す (結び付けられる資産が金額まで同じなら、それを選ぶ)
   useEffect(() => {
@@ -153,6 +165,12 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
 
   const linkedAsset =
     assetMode.startsWith("link:") ? assets.find((a) => a.id === assetMode.slice(5)) ?? null : null;
+  const toYen = (v: string) => Math.max(0, Math.round(Number(v) || 0));
+  const tradeInAmount = isAssetAccount && !isIncome ? toYen(tradeIn) : 0;
+  const loanAmount = isAssetAccount && !isIncome ? toYen(loan) : 0;
+  const interestAmount = accountCode === LOAN_ACCOUNT.code && !isIncome ? toYen(interest) : 0;
+  /** 買った物の額 (= 台帳の取得価額) */
+  const purchaseTotal = amount + tradeInAmount + loanAmount;
   const subsidyAsset = subsidyAssetId ? assets.find((a) => a.id === subsidyAssetId) ?? null : null;
 
   async function submit() {
@@ -181,6 +199,8 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
         choice: { accountCode, accountName, taxCode, description, ruleId: source?.ruleId ?? null },
         fixedAsset,
         subsidy: isAssetAccount && isIncome && subsidyAsset ? { assetId: subsidyAsset.id, name: subsidyName } : null,
+        assetPayments: tradeInAmount > 0 || loanAmount > 0 ? { tradeIn: tradeInAmount, loan: loanAmount } : null,
+        loanInterest: interestAmount > 0 ? interestAmount : null,
       });
       let ruleNote = "";
       if (makeRule && ruleText.trim()) {
@@ -211,7 +231,9 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
 
   const expenseLike = kind === "expense" || kind === "cogs";
   const assetProblem =
-    isAssetAccount && !isIncome && assetMode === "create"
+    interestAmount > 0 && interestAmount >= amount
+      ? "利息が、返済した額以上になっています"
+      : isAssetAccount && !isIncome && assetMode === "create"
       ? assetName.trim() === ""
         ? "資産の名前を入れてください (決算書の減価償却の欄に載ります)"
         : !(Number(assetRatio) >= 0 && Number(assetRatio) <= 100) || assetRatio.trim() === ""
@@ -358,14 +380,38 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
                       />
                     </div>
                     <p className="col-span-2 text-xs text-muted-foreground">
-                      取得日は明細の日付 ({tx.date})、取得価額は {yen(amount)} 円で登録します。中古・補助金などは、登録した後に固定資産台帳の「直す」で入れられます。
+                      取得日は明細の日付 ({tx.date})、取得価額は {yen(purchaseTotal)} 円で登録します。中古・補助金・一括償却などは、登録した後に固定資産台帳の「直す」で入れられます。
                     </p>
                   </div>
                 )}
-                {linkedAsset && Math.round(Number(linkedAsset.acquisition_cost)) !== amount && (
+                <details className="rounded-md bg-muted/30 px-2 py-1 text-xs">
+                  <summary className="cursor-pointer">下取り・ローンで払った分がある</summary>
+                  <div className="mt-2 grid grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <Label htmlFor="jz-trade-in">下取りに出した額</Label>
+                      <Input id="jz-trade-in" inputMode="numeric" placeholder="0" value={tradeIn} onChange={(e) => setTradeIn(e.target.value)} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="jz-loan">ローンで払った額</Label>
+                      <Input id="jz-loan" inputMode="numeric" placeholder="0" value={loan} onChange={(e) => setLoan(e.target.value)} />
+                    </div>
+                    <p className="col-span-2 text-muted-foreground">
+                      口座から出たのが頭金だけの時に入れます。下取りの額は、前の車を固定資産台帳で「下取り」にした時の未収入金から、
+                      ローンの額は長期借入金として仕訳します。ローンの返済は、毎月の出金を「長期借入金」で仕訳し、利息を分けます。
+                    </p>
+                  </div>
+                </details>
+                {(tradeInAmount > 0 || loanAmount > 0) && (
+                  <p className="text-xs">
+                    買った物の額 (取得価額): <b>{yen(purchaseTotal)} 円</b> = 口座から {yen(amount)} 円
+                    {tradeInAmount > 0 ? ` + 下取り ${yen(tradeInAmount)} 円` : ""}
+                    {loanAmount > 0 ? ` + ローン ${yen(loanAmount)} 円` : ""}
+                  </p>
+                )}
+                {linkedAsset && Math.round(Number(linkedAsset.acquisition_cost)) !== purchaseTotal && (
                   <p className="text-xs text-amber-800">
-                    台帳の取得価額 ({yen(Number(linkedAsset.acquisition_cost))} 円) と、この明細の金額 ({yen(amount)} 円) が違います。
-                    頭金・分割の一部なら、台帳の取得価額は買った物の全額のままにします。
+                    台帳の取得価額 ({yen(Number(linkedAsset.acquisition_cost))} 円) と、この仕訳の額 ({yen(purchaseTotal)} 円) が違います。
+                    頭金・分割の一部なら、上の「下取り・ローンで払った分」に入れるか、台帳の取得価額は買った物の全額のままにします。
                   </p>
                 )}
                 {assetMode === "none" && (
@@ -373,6 +419,24 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
                     台帳に登録しないと、減価償却費が計算されません。後で固定資産台帳から登録し、「買った時の仕訳」でこの仕訳を選んでください。
                   </p>
                 )}
+              </div>
+            )}
+
+            {accountCode === LOAN_ACCOUNT.code && !isIncome && (
+              <div className="rounded-md border px-3 py-2 space-y-2">
+                <p className="text-sm font-medium">ローンの返済</p>
+                <div className="grid grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <Label htmlFor="jz-interest">うち利息</Label>
+                    <Input id="jz-interest" inputMode="numeric" placeholder="0" value={interest} onChange={(e) => setInterest(e.target.value)} />
+                  </div>
+                  <p className="self-end text-xs text-muted-foreground">
+                    元本 {yen(Math.max(0, amount - interestAmount))} 円は長期借入金を減らし、利息は利子割引料 (経費・消費税は非課税) にします。
+                  </p>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  利息は、ローン会社の返済予定表で確かめてください。家事でも使う車のローンの利息は、家事按分で事業の分だけを経費にします。
+                </p>
               </div>
             )}
 

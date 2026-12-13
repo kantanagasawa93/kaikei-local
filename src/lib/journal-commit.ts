@@ -22,7 +22,7 @@ export function normalizeTaxCode(raw: string | null | undefined): string | null 
   const t = raw.normalize("NFKC").replace(/\s/g, "");
   if (!t) return null;
   // 既に正式コードの場合はそのまま（P10, OUT, S10 等）
-  if (/^(OUT|NT|EXM|EXP|S(08|08R|10)|P(08|08R|10))$/.test(t)) return t;
+  if (/^(OUT|NT|EXM|EXP|S(08|08R|10)|P(08|08R|10)|P10N|P08RN)$/.test(t)) return t;
 
   if (/対象外/.test(t)) return "OUT";
   if (/不課税/.test(t)) return "NT";
@@ -43,6 +43,9 @@ export function normalizeTaxCode(raw: string | null | undefined): string | null 
 
   const reduced = /軽/.test(t);
   if (isSales) return rate === 10 ? "S10" : reduced ? "S08R" : "S08";
+  // インボイスの無い仕入の経過措置 (freee「課対仕入(控80)10%」・MF「課仕 10% 控80」など)。
+  // 旧税率 8% と経過措置が重なることは無いので、8% は軽減税率として扱う
+  if (/控\d{2}|経過措置|インボイスなし|適格外/.test(t)) return rate === 10 ? "P10N" : "P08RN";
   return rate === 10 ? "P10" : reduced ? "P08R" : "P08";
 }
 

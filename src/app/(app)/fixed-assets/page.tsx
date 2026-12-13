@@ -8,28 +8,44 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { Plus, Trash2, Package, Calculator, Pencil, RefreshCw } from "lucide-react";
+import { Plus, Trash2, Package, Calculator, Pencil, RefreshCw, PackageMinus, Undo2 } from "lucide-react";
 import { db } from "@/lib/localDb";
 import { DEFAULT_ACCOUNTS, getAccountByCode } from "@/lib/accounts";
-import { bookValueAtYearEnd } from "@/lib/depreciation";
+import { bookValueAtDisposal, bookValueAtYearEnd, disposalYearMonth, monthsInService } from "@/lib/depreciation";
 import {
   ASSET_ACCOUNT_CODES,
+  DISPOSAL_KIND_LABEL,
+  DISPOSAL_RECEIVE_LABEL,
+  EXPENSE_RULE_LABEL,
+  LUMP_SUM_LIMIT,
+  SMALL_BUSINESS_ANNUAL_CAP,
   USEFUL_LIFE_PRESETS,
+  businessRatioOf,
+  cancelDisposal,
   compareLedgerWithBooks,
   createFixedAsset,
   createSubsidyJournal,
   depreciableCost,
   depreciationPlan,
+  disposalProblem,
+  disposeFixedAsset,
   findPurchaseJournalCandidates,
   findStalePostings,
   fixedAssetInputProblem,
+  planDisposal,
   postDepreciation,
   purchaseTaxCodeForAssetAccount,
   repostDepreciation,
+  smallBusinessLimit,
+  smallBusinessTotal,
   subsidyOf,
   subsidyReceivedLater,
+  transferPartOf,
   updateFixedAsset,
   usedAssetUsefulLife,
+  type DisposalInput,
+  type DisposalKind,
+  type DisposalReceiveTo,
   type FixedAssetInput,
   type PurchaseJournalCandidate,
 } from "@/lib/fixed-assets";
@@ -51,12 +67,17 @@ const PURCHASE_SOURCES = [
   { code: "210", name: "未払金", label: "カード・ローンで払った (未払金)" },
 ] as const;
 
+/** 償却のしかた (定額法・特例・償却しない) */
+type DepreciationChoice = "straight_line" | "lump_sum" | "small_business" | "none";
+
 interface AssetForm {
   name: string;
   asset_account_code: string;
   acquisition_date: string;
   acquisition_cost: string;
   depreciation_method: "straight_line" | "none";
+  /** 一括償却資産・少額減価償却資産の特例 ("" = 使わない) */
+  expense_rule: "" | "lump_sum" | "small_business";
   useful_life_years: string;
   business_ratio: string;
   used: boolean;
@@ -67,6 +88,10 @@ interface AssetForm {
   subsidy_name: string;
   subsidy_grantor: string;
   subsidy_received_on: string;
+  /** 国庫補助金等を交付した者の区分 (KOB210): "" / 1 国 / 2 地方公共団体 / 3 その他 */
+  subsidy_grantor_kind: "" | "1" | "2" | "3";
+  /** 補助金の返還が要らないと決まった日 */
+  subsidy_fixed_on: string;
   /** "" = 結び付けない / 仕訳の id / "new:<支払元の科目>" */
   purchase: string;
   /** 補助金の入金の仕訳: none = 作らない */
@@ -81,6 +106,7 @@ function emptyForm(): AssetForm {
     acquisition_date: todayLocal(),
     acquisition_cost: "",
     depreciation_method: "straight_line",
+    expense_rule: "",
     useful_life_years: "4",
     business_ratio: "100",
     used: false,
@@ -90,6 +116,8 @@ function emptyForm(): AssetForm {
     subsidy_name: "",
     subsidy_grantor: "",
     subsidy_received_on: "",
+    subsidy_grantor_kind: "",
+    subsidy_fixed_on: "",
     purchase: "",
     subsidy_journal: "none",
   };
@@ -102,6 +130,7 @@ function formFromAsset(a: FixedAsset): AssetForm {
     acquisition_date: a.acquisition_date,
     acquisition_cost: String(a.acquisition_cost ?? ""),
     depreciation_method: a.depreciation_method === "none" ? "none" : "straight_line",
+    expense_rule: a.expense_rule === "lump_sum" || a.expense_rule === "small_business" ? a.expense_rule : "",
     useful_life_years: String(a.useful_life_years ?? ""),
     business_ratio: String(a.business_ratio ?? 100),
     used: false,
@@ -111,6 +140,10 @@ function formFromAsset(a: FixedAsset): AssetForm {
     subsidy_name: a.subsidy_name ?? "",
     subsidy_grantor: a.subsidy_grantor ?? "",
     subsidy_received_on: a.subsidy_received_on ?? "",
+    subsidy_grantor_kind: [1, 2, 3].includes(Number(a.subsidy_grantor_kind))
+      ? (String(a.subsidy_grantor_kind) as AssetForm["subsidy_grantor_kind"])
+      : "",
+    subsidy_fixed_on: a.subsidy_fixed_on ?? "",
     purchase: a.purchase_journal_id ?? "",
     subsidy_journal: "none",
   };
@@ -133,8 +166,18 @@ function toInput(f: AssetForm): FixedAssetInput {
     subsidy_name: f.subsidy_name,
     subsidy_grantor: f.subsidy_grantor,
     subsidy_received_on: f.subsidy_received_on,
+    subsidy_grantor_kind: f.subsidy_grantor_kind ? (Number(f.subsidy_grantor_kind) as 1 | 2 | 3) : null,
+    subsidy_fixed_on: f.subsidy_fixed_on,
     purchase_journal_id: f.purchase && !f.purchase.startsWith("new:") ? f.purchase : null,
+    expense_rule: f.depreciation_method === "none" ? null : f.expense_rule || null,
   };
+}
+
+interface DisposalForm {
+  kind: DisposalKind;
+  date: string;
+  price: string;
+  receiveTo: DisposalReceiveTo;
 }
 
 const yen = (v: number) => v.toLocaleString("ja-JP");
@@ -154,6 +197,15 @@ export default function FixedAssetsPage() {
   const [saving, setSaving] = useState(false);
   const [posting, setPosting] = useState(false);
   const [postMsg, setPostMsg] = useState<string | null>(null);
+  /** 手放す資産と、その入力 */
+  const [disposing, setDisposing] = useState<FixedAsset | null>(null);
+  const [disposalForm, setDisposalForm] = useState<DisposalForm>({
+    kind: "sale",
+    date: todayLocal(),
+    price: "",
+    receiveTo: "110",
+  });
+  const [disposingBusy, setDisposingBusy] = useState(false);
 
   const load = useCallback(async () => {
     const [{ data: assetRows }, { data: recordRows }] = await Promise.all([
@@ -340,17 +392,73 @@ export default function FixedAssetsPage() {
     }
   }
 
-  // その年の末までに買った資産だけを出す (後の年に買った資産を「償却済み」として数えない)
+  function openDispose(a: FixedAsset) {
+    setDisposalForm({ kind: "sale", date: todayLocal(), price: "", receiveTo: "110" });
+    setDisposing(a);
+  }
+
+  const disposalInput: DisposalInput = {
+    kind: disposalForm.kind,
+    date: disposalForm.date,
+    price: disposalForm.kind === "scrap" ? 0 : disposalForm.price.trim() === "" ? NaN : num(disposalForm.price),
+    receiveTo: disposalForm.receiveTo,
+  };
+  const disposalError = disposing ? disposalProblem(disposing, disposalInput) : null;
+  const disposalPreview = disposing && !disposalError ? planDisposal(disposing, disposalInput) : null;
+
+  async function handleDispose() {
+    if (!disposing || disposalError || disposingBusy) return;
+    setDisposingBusy(true);
+    try {
+      await disposeFixedAsset(disposing.id, disposalInput);
+      toast.success(`「${disposing.name}」を${DISPOSAL_KIND_LABEL[disposalInput.kind].replace(/ \(.*\)$/, "")}ことにしました`);
+      setDisposing(null);
+    } catch (e) {
+      toast.error(`手放せませんでした: ${(e as Error)?.message ?? String(e)}`);
+    } finally {
+      setDisposingBusy(false);
+      await load();
+    }
+  }
+
+  async function handleCancelDisposal(a: FixedAsset) {
+    const ok = await confirmDialog(
+      `「${a.name}」を手放したのを取り消して、持っている資産に戻します。\n\n` +
+        "帳簿から外した仕訳と、手放した年の償却 (手放した月までの分) の仕訳を削除します。" +
+        "その年の償却は、年末に「仕訳化」で作り直してください。",
+      "手放したのを取り消す",
+    );
+    if (!ok) return;
+    try {
+      await cancelDisposal(a.id);
+      toast.success(`「${a.name}」を持っている資産に戻しました`);
+    } catch (e) {
+      toast.error(`取り消せませんでした: ${(e as Error)?.message ?? String(e)}`);
+    } finally {
+      await load();
+    }
+  }
+
+  // その年の末までに買った資産だけを出す (後の年に買った資産を「償却済み」として数えない)。
+  // 前の年までに手放した資産は出さない (一括償却資産は、手放しても 3 年間は続ける)
   const yearEnd = `${year}-12-31`;
-  const rows = assets.filter((a) => a.acquisition_date <= yearEnd).map((a) => {
-    const plan = depreciationPlan(a, year);
-    return {
-      a,
-      plan,
-      bookValueBefore: bookValueAtYearEnd(a, year - 1),
-      stale: findStalePostings(a, records),
-    };
-  });
+  const rows = assets
+    .filter((a) => a.acquisition_date <= yearEnd)
+    .filter((a) => {
+      const d = disposalYearMonth(a);
+      return !d || d.year >= year;
+    })
+    .map((a) => {
+      const plan = depreciationPlan(a, year);
+      return {
+        a,
+        plan,
+        bookValueBefore: bookValueAtYearEnd(a, year - 1),
+        bookValueEnd: bookValueAtYearEnd(a, year),
+        stale: findStalePostings(a, records),
+      };
+    });
+  const smallBusiness = smallBusinessTotal(assets, year);
 
   // 台帳と帳簿の年末の残高 (その年の償却をまだ仕訳化していない資産は、償却の前の額で比べる)
   const mismatches = useMemo(() => {
@@ -365,13 +473,14 @@ export default function FixedAssetsPage() {
       bookValueBefore: acc.bookValueBefore + r.bookValueBefore,
       depreciation: acc.depreciation + r.plan.depreciation,
       business: acc.business + r.plan.business,
+      bookValueEnd: acc.bookValueEnd + r.bookValueEnd,
     }),
-    { acquisition: 0, bookValueBefore: 0, depreciation: 0, business: 0 },
+    { acquisition: 0, bookValueBefore: 0, depreciation: 0, business: 0, bookValueEnd: 0 },
   );
 
   async function handlePostDepreciation() {
     if (posting) return;
-    const targets = rows.filter((r) => r.a.status === "active" && r.plan.depreciation > 0);
+    const targets = rows.filter((r) => r.plan.depreciation > 0);
     const done = new Set(records.filter((r) => r.fiscal_year === year).map((r) => r.fixed_asset_id));
     const todo = targets.filter((t) => !done.has(t.a.id));
     if (targets.length === 0) {
@@ -412,6 +521,8 @@ export default function FixedAssetsPage() {
   );
   const usedYears =
     form.used && num(form.legal_years) > 0 ? usedAssetUsefulLife(num(form.legal_years), num(form.elapsed_months)) : null;
+  const depreciationChoice: DepreciationChoice =
+    form.depreciation_method === "none" ? "none" : form.expense_rule || "straight_line";
 
   return (
     <div className="space-y-6">
@@ -474,6 +585,12 @@ export default function FixedAssetsPage() {
           </p>
         </div>
       )}
+      {smallBusiness.over > 0 && (
+        <p className="rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+          {year}年に少額減価償却資産の特例で経費にする取得価額の合計 ({yen(smallBusiness.total)} 円) が、1 年の上限
+          ({yen(SMALL_BUSINESS_ANNUAL_CAP)} 円) を {yen(smallBusiness.over)} 円超えています。超える分の資産は「定額法」か「一括償却資産」に直してください。
+        </p>
+      )}
       {lateSubsidies.length > 0 && (
         <p className="rounded-md border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
           {lateSubsidies.map((a) => `「${a.name}」`).join("・")}
@@ -519,13 +636,27 @@ export default function FixedAssetsPage() {
                   <TableCell className="text-right">{yen(totals.bookValueBefore)}</TableCell>
                   <TableCell className="text-right">{yen(totals.depreciation)}</TableCell>
                   <TableCell className="text-right">{yen(totals.business)}</TableCell>
-                  <TableCell colSpan={2}></TableCell>
+                  <TableCell className="text-right">{yen(totals.bookValueEnd)}</TableCell>
+                  <TableCell></TableCell>
                 </TableRow>
-                {rows.map(({ a, plan, bookValueBefore, stale }) => {
+                {rows.map(({ a, plan, bookValueBefore, bookValueEnd, stale }) => {
                   const subsidy = subsidyOf(a);
                   const purchase = a.purchase_journal_id ? purchaseInfo.get(a.purchase_journal_id) : undefined;
-                  const statusLabel =
-                    a.depreciation_method === "none" ? "償却なし" : plan.depreciation > 0 ? "償却中" : "償却済み";
+                  const disposal = disposalYearMonth(a);
+                  const disposed = a.status !== "active" && !!a.disposed_at;
+                  const statusLabel = disposed
+                    ? { sale: "売却済み", trade_in: "下取り済み", scrap: "除却済み" }[a.disposal_kind ?? "sale"] ?? "手放した"
+                    : a.expense_rule === "lump_sum"
+                      ? "一括償却"
+                      : a.expense_rule === "small_business"
+                        ? "少額特例"
+                        : a.depreciation_method === "none"
+                          ? "償却なし"
+                          : plan.depreciation > 0
+                            ? "償却中"
+                            : "償却済み";
+                  const transfer = disposed ? transferPartOf(a) : null;
+                  const disposalBook = disposed ? bookValueAtDisposal(a) : null;
                   return (
                     <TableRow key={a.id}>
                       {/* 取得日は名前の下に出す (最小の窓幅で、右端の「直す」「削除」を枠の外に出さない) */}
@@ -537,9 +668,34 @@ export default function FixedAssetsPage() {
                           </Badge>
                           {a.acquisition_date} 取得 ・{" "}
                           {getAccountByCode(a.asset_account_code)?.name ?? a.asset_account_code}
-                          {a.useful_life_years ? ` ・ ${a.useful_life_years}年` : ""}
+                          {a.useful_life_years && !a.expense_rule ? ` ・ ${a.useful_life_years}年` : ""}
                           {Number(a.business_ratio) < 100 ? ` ・ 事業で使う割合 ${a.business_ratio}%` : ""}
                         </p>
+                        {disposed && (
+                          <div className="mt-1 rounded-md border bg-muted/30 px-2 py-1 text-xs space-y-0.5">
+                            <p>
+                              {a.disposed_at} に{DISPOSAL_KIND_LABEL[a.disposal_kind ?? "sale"]}
+                              {a.disposal_kind !== "scrap" ? ` (代金 ${yen(Number(a.disposal_price) || 0)} 円)` : ""}
+                              {disposalBook !== null ? ` ・ 手放した時の帳簿価額 ${yen(disposalBook)} 円` : ""}
+                              {disposal && disposal.year === year ? ` ・ ${year}年は ${monthsInService(a, year)} か月分を償却` : ""}
+                            </p>
+                            {transfer && (
+                              <p className="text-muted-foreground">
+                                確定申告の譲渡所得 ({transfer.term === "long" ? "長期" : "短期"}・事業で使う割合の分): 収入 {yen(transfer.revenue)} 円 − 取得費{" "}
+                                {yen(transfer.cost)} 円 = {yen(transfer.revenue - transfer.cost)} 円 (特別控除の前)
+                              </p>
+                            )}
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-6 bg-background text-xs"
+                              onClick={() => void handleCancelDisposal(a)}
+                            >
+                              <Undo2 className="h-3 w-3 mr-1" />
+                              手放したのを取り消す
+                            </Button>
+                          </div>
+                        )}
                         {subsidy > 0 && (
                           <p className="text-xs text-muted-foreground">
                             補助金 {yen(subsidy)} 円を差し引いて償却{a.subsidy_name ? ` (${a.subsidy_name})` : ""}
@@ -578,12 +734,25 @@ export default function FixedAssetsPage() {
                       <TableCell className="text-right align-top">{yen(bookValueBefore)}</TableCell>
                       <TableCell className="text-right align-top">{yen(plan.depreciation)}</TableCell>
                       <TableCell className="text-right align-top text-muted-foreground">{yen(plan.business)}</TableCell>
-                      <TableCell className="text-right align-top">{yen(plan.bookValue)}</TableCell>
+                      <TableCell className="text-right align-top">{yen(bookValueEnd)}</TableCell>
                       <TableCell className="align-top">
                         <div className="flex flex-wrap gap-0.5">
-                          <Button size="sm" variant="ghost" onClick={() => openEdit(a)} title="直す" aria-label="直す">
-                            <Pencil className="h-3 w-3" />
-                          </Button>
+                          {!disposed && (
+                            <Button size="sm" variant="ghost" onClick={() => openEdit(a)} title="直す" aria-label="直す">
+                              <Pencil className="h-3 w-3" />
+                            </Button>
+                          )}
+                          {!disposed && a.expense_rule !== "lump_sum" && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => openDispose(a)}
+                              title="手放す (売った・下取り・廃車)"
+                              aria-label="手放す"
+                            >
+                              <PackageMinus className="h-3 w-3" />
+                            </Button>
+                          )}
                           <Button size="sm" variant="ghost" onClick={() => void handleDelete(a)} title="削除" aria-label="削除">
                             <Trash2 className="h-3 w-3" />
                           </Button>
@@ -667,10 +836,19 @@ export default function FixedAssetsPage() {
                 <select
                   id="fa-method"
                   className={SELECT_CLASS}
-                  value={form.depreciation_method}
-                  onChange={(e) => setForm({ ...form, depreciation_method: e.target.value as AssetForm["depreciation_method"] })}
+                  value={depreciationChoice}
+                  onChange={(e) => {
+                    const v = e.target.value as DepreciationChoice;
+                    setForm({
+                      ...form,
+                      depreciation_method: v === "none" ? "none" : "straight_line",
+                      expense_rule: v === "lump_sum" || v === "small_business" ? v : "",
+                    });
+                  }}
                 >
                   <option value="straight_line">定額法</option>
+                  <option value="lump_sum">{EXPENSE_RULE_LABEL.lump_sum}</option>
+                  <option value="small_business">{EXPENSE_RULE_LABEL.small_business}</option>
                   <option value="none">償却しない (土地など)</option>
                 </select>
               </div>
@@ -693,7 +871,7 @@ export default function FixedAssetsPage() {
                   placeholder="例: 2500000"
                 />
               </div>
-              {form.depreciation_method === "straight_line" && (
+              {form.depreciation_method === "straight_line" && !form.expense_rule && (
                 <div className="space-y-1">
                   <Label htmlFor="fa-years">耐用年数</Label>
                   <Input
@@ -715,7 +893,20 @@ export default function FixedAssetsPage() {
                 />
               </div>
             </div>
-            {form.depreciation_method === "straight_line" && (
+            {form.expense_rule === "lump_sum" && (
+              <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                取得価額が 10 万円以上 {yen(LUMP_SUM_LIMIT)} 円未満の物を、3 年で均等に経費にします (取得した月に関係なく 1/3 ずつ)。
+                手放しても 3 年間は経費にし続け、売った代金は事業の収入 (雑収入) になります。
+              </p>
+            )}
+            {form.expense_rule === "small_business" && (
+              <p className="rounded-md bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                青色申告の人だけが使える特例です (措置法 28 条の 2)。取得価額が{" "}
+                {yen(smallBusinessLimit(form.acquisition_date || todayLocal()))} 円未満 (2026 年 3 月までに取得した物は 30 万円未満)
+                の物を、取得した年に全額経費にします。1 年に {yen(SMALL_BUSINESS_ANNUAL_CAP)} 円までです。決算書の減価償却の欄の摘要に「措法28の2」と書きます。
+              </p>
+            )}
+            {form.depreciation_method === "straight_line" && !form.expense_rule && (
               <div className="rounded-md border px-3 py-2 space-y-2">
                 <label className="flex items-center gap-2 text-sm">
                   <input
@@ -805,6 +996,36 @@ export default function FixedAssetsPage() {
                     onChange={(e) => setForm({ ...form, subsidy_grantor: e.target.value })}
                   />
                 </div>
+                <div className="space-y-1">
+                  <Label htmlFor="fa-subsidy-kind">交付した者の区分</Label>
+                  <select
+                    id="fa-subsidy-kind"
+                    className={SELECT_CLASS}
+                    value={form.subsidy_grantor_kind}
+                    onChange={(e) =>
+                      setForm({ ...form, subsidy_grantor_kind: e.target.value as AssetForm["subsidy_grantor_kind"] })
+                    }
+                  >
+                    <option value="">選ばない (e-Tax で選ぶ)</option>
+                    <option value="1">国</option>
+                    <option value="2">地方公共団体</option>
+                    <option value="3">その他</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <Label htmlFor="fa-subsidy-fixed">返還が要らないと決まった日</Label>
+                  <Input
+                    id="fa-subsidy-fixed"
+                    type="date"
+                    value={form.subsidy_fixed_on}
+                    onChange={(e) => setForm({ ...form, subsidy_fixed_on: e.target.value })}
+                  />
+                </div>
+                <p className="col-span-2 text-xs text-muted-foreground">
+                  区分と確定した日は、確定申告に付ける「国庫補助金等の総収入金額不算入に関する明細書」に書きます
+                  (確定した日は、交付額の確定通知の日付など)。CEV の補助金は、交付した者が一般社団法人 (次世代自動車振興センター) なので、
+                  区分は交付要綱で確かめてください。
+                </p>
               </div>
               {subsidyChanged && (
                 <div className="space-y-1">
@@ -873,6 +1094,161 @@ export default function FixedAssetsPage() {
             </Button>
             <Button onClick={() => void handleSave()} disabled={!!problem || saving}>
               {saving ? "保存しています..." : editingAsset ? "直す" : "登録"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={disposing !== null} onOpenChange={(o) => !o && setDisposing(null)}>
+        <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>手放す (売った・下取り・廃車)</DialogTitle>
+          </DialogHeader>
+          {disposing && (
+            <div className="space-y-3">
+              <div className="rounded-md bg-muted/40 px-3 py-2 text-sm">
+                <p className="font-medium [overflow-wrap:anywhere]">{disposing.name}</p>
+                <p className="text-xs text-muted-foreground">
+                  {disposing.acquisition_date} 取得 ・ 取得価額 {yen(Number(disposing.acquisition_cost))} 円
+                  {subsidyOf(disposing) > 0 ? ` (補助金 ${yen(subsidyOf(disposing))} 円を差し引いて償却)` : ""}
+                  {businessRatioOf(disposing) < 100 ? ` ・ 事業で使う割合 ${businessRatioOf(disposing)}%` : ""}
+                </p>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="fd-kind">どうしたか</Label>
+                <select
+                  id="fd-kind"
+                  className={SELECT_CLASS}
+                  value={disposalForm.kind}
+                  onChange={(e) => setDisposalForm({ ...disposalForm, kind: e.target.value as DisposalKind })}
+                >
+                  {(Object.keys(DISPOSAL_KIND_LABEL) as DisposalKind[]).map((k) => (
+                    <option key={k} value={k}>
+                      {DISPOSAL_KIND_LABEL[k]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <Label htmlFor="fd-date">手放した日</Label>
+                  <Input
+                    id="fd-date"
+                    type="date"
+                    value={disposalForm.date}
+                    onChange={(e) => setDisposalForm({ ...disposalForm, date: e.target.value })}
+                  />
+                </div>
+                {disposalForm.kind !== "scrap" && (
+                  <div className="space-y-1">
+                    <Label htmlFor="fd-price">{disposalForm.kind === "trade_in" ? "下取りの額 (税込)" : "売った額 (税込)"}</Label>
+                    <Input
+                      id="fd-price"
+                      inputMode="numeric"
+                      value={disposalForm.price}
+                      onChange={(e) => setDisposalForm({ ...disposalForm, price: e.target.value })}
+                      placeholder="例: 1200000"
+                    />
+                  </div>
+                )}
+                {disposalForm.kind === "sale" && (
+                  <div className="col-span-2 space-y-1">
+                    <Label htmlFor="fd-receive">代金を受け取った所</Label>
+                    <select
+                      id="fd-receive"
+                      className={SELECT_CLASS}
+                      value={disposalForm.receiveTo}
+                      onChange={(e) => setDisposalForm({ ...disposalForm, receiveTo: e.target.value as DisposalReceiveTo })}
+                    >
+                      {(Object.keys(DISPOSAL_RECEIVE_LABEL) as DisposalReceiveTo[]).map((k) => (
+                        <option key={k} value={k}>
+                          {DISPOSAL_RECEIVE_LABEL[k]}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-muted-foreground">
+                      明細取込でこの入金を仕訳すると二重になります。明細取込では「仕訳しない」にしてください。
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              {disposalPreview && (
+                <div className="rounded-md border px-3 py-2 text-xs space-y-1">
+                  <p>
+                    {disposalInput.date.slice(0, 4)}年の償却: {monthsInService(disposalPreview.after, Number(disposalInput.date.slice(0, 4)))} か月分{" "}
+                    {yen(disposalPreview.depreciation.depreciation)} 円 (経費 {yen(disposalPreview.depreciation.business)} 円)。
+                    手放した日付で仕訳にします。
+                  </p>
+                  <p>手放した時の帳簿価額: {yen(disposalPreview.bookValue)} 円</p>
+                  {disposalInput.kind === "scrap" ? (
+                    <p>
+                      帳簿価額のうち事業の分 {yen(disposalPreview.disposalLoss)} 円を固定資産除却損 (経費)
+                      {disposalPreview.bookValue - disposalPreview.disposalLoss > 0
+                        ? `、家事の分 ${yen(disposalPreview.bookValue - disposalPreview.disposalLoss)} 円を事業主貸`
+                        : ""}
+                      にします。廃車で買取額があった時は「売った」を選んでください。
+                    </p>
+                  ) : (
+                    <>
+                      <p>
+                        代金 {yen(Number(disposalPreview.after.disposal_price) || 0)} 円 − 帳簿価額 {yen(disposalPreview.bookValue)} 円 ={" "}
+                        {disposalPreview.difference >= 0 ? "益" : "損"} {yen(Math.abs(disposalPreview.difference))} 円。
+                        事業の所得ではないので、{disposalPreview.difference >= 0 ? "事業主借" : "事業主貸"}で受けます。
+                      </p>
+                      {disposalPreview.transfer ? (
+                        <p>
+                          確定申告の譲渡所得 (総合課税・{disposalPreview.transfer.term === "long" ? "長期 = 5 年を超えて持っていた" : "短期 = 5 年以内"}):
+                          収入 {yen(disposalPreview.transfer.revenue)} 円 − 取得費 {yen(disposalPreview.transfer.cost)} 円
+                          {businessRatioOf(disposing) < 100 ? ` (事業で使う割合 ${businessRatioOf(disposing)}% の分。家事の分は入れていません)` : ""}。
+                          特別控除 50 万円を差し引いてから、ほかの所得と合わせます (確定申告ページで計算します)。
+                        </p>
+                      ) : (
+                        ["160", "161", "164"].includes(disposing.asset_account_code) && (
+                          <p className="text-amber-800">
+                            土地・建物の譲渡は分離課税なので、確定申告ページの計算には入れません (第三表・譲渡所得の内訳書が要ります)。
+                          </p>
+                        )
+                      )}
+                      {disposalPreview.taxableSale > 0 && (
+                        <p>
+                          消費税: 代金のうち事業で使う割合の分 {yen(disposalPreview.taxableSale)} 円を、課税売上 (10%) に入れます
+                          (消費税の計算が台帳から数えます。仕訳の税区分は対象外)。
+                        </p>
+                      )}
+                      {disposalInput.kind === "trade_in" && (
+                        <p>
+                          下取りの額は未収入金にします。次の車を明細取込で仕訳する時に「下取りに出した額」へ同じ額を入れると、
+                          未収入金が消えて、次の車の取得価額に入ります。
+                        </p>
+                      )}
+                    </>
+                  )}
+                  <div className="border-t pt-1 text-muted-foreground">
+                    <p>作る仕訳 ({disposalInput.date}):</p>
+                    {disposalPreview.lines.map((l, i) => (
+                      <p key={i} className="tabular-nums">
+                        {l.debit_amount > 0 ? `借方 ${l.account_name} ${yen(l.debit_amount)}` : `貸方 ${l.account_name} ${yen(l.credit_amount)}`}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {subsidyOf(disposing) > 0 && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                  補助金を受けた資産を、決められた期間 (CEV の補助金は、車は原則 4 年など) より前に手放す時は、交付元への届け出と、
+                  補助金の一部の返納が要ることがあります。手放す前に交付元に確かめてください。
+                </p>
+              )}
+              {disposalError && <p className="text-xs text-destructive">{disposalError}</p>}
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDisposing(null)}>
+              キャンセル
+            </Button>
+            <Button onClick={() => void handleDispose()} disabled={!!disposalError || disposingBusy}>
+              {disposingBusy ? "仕訳にしています..." : "手放す"}
             </Button>
           </DialogFooter>
         </DialogContent>

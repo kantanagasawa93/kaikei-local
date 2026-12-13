@@ -57,6 +57,8 @@ export interface ShohiCommonData {
   chukan_nofu?: number;
   /** 納付税額 (= 差引税額 − 中間納付税額) → 第一表 ⑪ */
   nofu_zeigaku: number;
+  /** 中間納付還付税額 (中間納付税額の方が差引税額より多い時の差額) → 第一表 ⑫ */
+  chukan_kanpu?: number;
 
   // ── 地方消費税 ──
   /** 地方消費税の課税標準となる消費税額のうち、差引税額 → 第一表 ⑱ */
@@ -69,6 +71,8 @@ export interface ShohiCommonData {
   chukan_jouto_wari?: number;
   /** 納付譲渡割額 (= 納税額 − 中間納付譲渡割額) → 第一表 ㉒ */
   nofu_jouto_wari: number;
+  /** 中間納付還付譲渡割額 → 第一表 ㉓ */
+  chukan_jouto_wari_kanpu?: number;
 
   /** 消費税及び地方消費税の合計税額 (納付は正・還付は負) → 第一表 ㉖ */
   total_nofu: number;
@@ -151,6 +155,7 @@ export function buildShohiTax(
       yen(`${p}00100`, d.sashihiki_zeigaku),
       yen(`${p}00110`, d.chukan_nofu),
       yen(`${p}00120`, d.nofu_zeigaku),
+      positive(`${p}00130`, d.chukan_kanpu),
       ...(extra.tail ?? []),
     ].filter((n): n is XmlNode => !!n)
   );
@@ -166,6 +171,7 @@ export function buildShohiLocal(d: ShohiCommonData, t: ShohiTags): XmlNode {
       group(`${p}00040`, [positive(`${p}00050`, d.jouto_wari_kanpu), yen(`${p}00060`, d.jouto_wari_gaku)]),
       yen(`${p}00070`, d.chukan_jouto_wari),
       yen(`${p}00080`, d.nofu_jouto_wari),
+      positive(`${p}00090`, d.chukan_jouto_wari_kanpu),
       yen(`${p}00130`, d.total_nofu),
     ].filter((n): n is XmlNode => !!n)
   );

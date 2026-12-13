@@ -3,12 +3,11 @@
  *
  * スキーマ: specs/etax/e-tax19/19XMLスキーマ/shohi/RSH0030-232.xsd
  *
- * 入れる帳票は SHA020 (簡易課税用の申告書 第一表・第二表・v9.0) だけ。
+ * 入れる帳票は SHA020 (簡易課税用の申告書 第一表・第二表・v9.0) + 付表 4-3 (SHB047) + 付表 5-3 (SHB067)。
  * (一般用の SHA010 は、この手続きには入れられない。以前は SHA010 を入れていて不適合だった)
  *
  * 出していないもの:
- *   - 付表 4-3・付表 5-3 (SHB043 / SHB047)。みなし仕入率の計算は付表 5-3 に書くもの。e-Tax で読み込んだ後に、
- *     付表が無いことを指摘されないかは利用者が確かめる
+ *   - 2 種類以上の事業がある時の付表 5-3 二面 (事業区分ごとの売上・原則計算と特例計算)
  *   - 事業区分ごとの課税売上高 (参考事項・千円単位)。端数の扱いが手元の仕様書に無いので、売上割合だけを出す
  *   - 貸倒回収に係る消費税額 (第一表 ③)・返還等対価・貸倒れ (⑤⑥)・基準期間の課税売上高 (⑯)・付記事項・還付口座
  */
@@ -19,6 +18,7 @@ import { type XmlNode, el, elc } from "./xml-builder";
 import { wrapInEnvelope } from "./envelope";
 import { buildItSection } from "./it-section";
 import { formAttrs, yen } from "./parts";
+import { type ShohiDeemedTableData, type ShohiRateTableData, buildSHB047, buildSHB067 } from "./shohi-fuhyo";
 import {
   type ShohiCommonData,
   type ShohiTags,
@@ -42,6 +42,10 @@ export interface ConsumptionTaxSimplifiedData extends ShohiCommonData {
   jigyo_kubun: MinashiJigyoKubun;
   /** この課税期間の課税売上高 (税抜) → 第一表 ⑮ (ABI00170) */
   kazei_uriage?: number;
+  /** 付表 4-3 */
+  fuhyo43?: ShohiRateTableData;
+  /** 付表 5-3 (1 種類の事業の専業者) */
+  fuhyo53?: Omit<ShohiDeemedTableData, "jigyoKubun">;
 }
 
 const TAGS: ShohiTags = {
@@ -100,7 +104,19 @@ export function buildConsumptionTaxSimplifiedXtx(ctx: EtaxContext, data: Consump
       procedureCode,
       kazeiKikan: { from: data.kazei_from, to: data.kazei_to },
     }),
-    formParts: [buildSHA020Part(ctx, data)],
+    // RSH0030 の帳票の並び: SHA020 → SHB047 (付表 4-3) → SHB067 (付表 5-3)
+    formParts: [
+      buildSHA020Part(ctx, data),
+      ...(data.fuhyo43 ? [buildSHB047(data.fuhyo43, formAttrs(ctx, EMBEDDED_FORM_VERSIONS.SHB047, "SHB047"))] : []),
+      ...(data.fuhyo53
+        ? [
+            buildSHB067(
+              { ...data.fuhyo53, jigyoKubun: data.jigyo_kubun },
+              formAttrs(ctx, EMBEDDED_FORM_VERSIONS.SHB067, "SHB067"),
+            ),
+          ]
+        : []),
+    ],
   });
 
   return {

@@ -17,6 +17,10 @@
  *
  * 純損失の繰越し (青色申告): 損益通算の後も残る赤字は、翌年以後 3 年間、古い年の分から所得を減らす。
  * 赤字の年は第四表 (損失申告用) を付けて申告する (etax/koa020.ts)。
+ *
+ * 総合課税の譲渡所得 (事業用の車などを売った・下取りに出した。固定資産台帳の「手放す」から):
+ *   短期 (5 年以内) と長期 (5 年超) の損益を差し引き → 特別控除 50 万円 (短期から先に) →
+ *   経常所得 (事業・給与・年金) と損益通算 → 総所得金額には 短期 + 長期 × 1/2
  */
 import type { TaxReturn, WithholdingIncomeKind, WithholdingSlip } from "@/types";
 import {
@@ -216,6 +220,143 @@ export function applyLossCarryforward(income: number, losses: CarriedLossInput[]
 }
 
 // ──────────────────────────────────────────────────────────
+// 総合課税の譲渡所得
+// ──────────────────────────────────────────────────────────
+
+/** 総合課税の譲渡所得の基になる 1 件 (事業用の資産を売った・下取りに出した。事業で使う割合の分) */
+export interface TransferPart {
+  name: string;
+  /** short = 取得から 5 年以内に手放した / long = 5 年を超えて持っていた */
+  term: "short" | "long";
+  /** 譲渡価額 (事業で使う割合の分) */
+  revenue: number;
+  /** 取得費 (手放した時の帳簿価額のうち、事業で使う割合の分) */
+  cost: number;
+  disposedAt: string;
+}
+
+/** 譲渡所得の特別控除 (総合課税。短期・長期あわせて) */
+export const TRANSFER_SPECIAL_DEDUCTION = 500_000;
+
+export interface TransferIncome {
+  parts: TransferPart[];
+  shortRevenue: number;
+  shortCost: number;
+  longRevenue: number;
+  longCost: number;
+  /** 特別控除 (50 万円まで。短期の分から先に差し引く) */
+  specialDeduction: number;
+  /** 譲渡所得の金額 (短期・長期の損益の差引きと特別控除の後。経常所得との損益通算の前。赤字はマイナス) */
+  short: number;
+  long: number;
+}
+
+/** 総合課税の譲渡所得の金額 (所得税法 33 条)。手放した資産が無ければ null */
+export function computeTransferIncome(parts: TransferPart[]): TransferIncome | null {
+  const valid = parts.filter((p) => p.revenue > 0 || p.cost > 0);
+  if (valid.length === 0) return null;
+  const sumOf = (term: "short" | "long", key: "revenue" | "cost") =>
+    valid.filter((p) => p.term === term).reduce((a, p) => a + int(p[key]), 0);
+  const shortRevenue = sumOf("short", "revenue");
+  const shortCost = sumOf("short", "cost");
+  const longRevenue = sumOf("long", "revenue");
+  const longCost = sumOf("long", "cost");
+  let short = shortRevenue - shortCost;
+  let long = longRevenue - longCost;
+  // 短期と長期の間で、損を益から差し引く
+  if (short < 0 && long > 0) {
+    const x = Math.min(-short, long);
+    short += x;
+    long -= x;
+  } else if (long < 0 && short > 0) {
+    const x = Math.min(-long, short);
+    long += x;
+    short -= x;
+  }
+  // 特別控除は譲渡益の範囲で、短期から先に
+  let room = TRANSFER_SPECIAL_DEDUCTION;
+  const fromShort = short > 0 ? Math.min(room, short) : 0;
+  short -= fromShort;
+  room -= fromShort;
+  const fromLong = long > 0 ? Math.min(room, long) : 0;
+  long -= fromLong;
+  return {
+    parts: valid,
+    shortRevenue,
+    shortCost,
+    longRevenue,
+    longCost,
+    specialDeduction: fromShort + fromLong,
+    short,
+    long,
+  };
+}
+
+/**
+ * 経常所得と総合課税の譲渡所得を損益通算して、総所得金額 (赤字はマイナス) を求める (所得税法施行令 198 条)。
+ *   経常所得の赤字 → 短期 → 長期の順に差し引く / 譲渡の赤字 → 経常所得から差し引く
+ *   長期は、損益通算の後に 1/2 だけを総所得金額に入れる (所得税法 22 条 2 項 2 号)
+ */
+export function combineWithTransfer(
+  ordinary: number,
+  transfer: Pick<TransferIncome, "short" | "long"> | null,
+): { total: number; ordinary: number; short: number; long: number } {
+  let o = Math.round(ordinary);
+  let short = transfer ? Math.round(transfer.short) : 0;
+  let long = transfer ? Math.round(transfer.long) : 0;
+  if (o < 0) {
+    for (const key of ["short", "long"] as const) {
+      const v = key === "short" ? short : long;
+      if (o < 0 && v > 0) {
+        const x = Math.min(-o, v);
+        o += x;
+        if (key === "short") short -= x;
+        else long -= x;
+      }
+    }
+  }
+  for (const key of ["short", "long"] as const) {
+    const v = key === "short" ? short : long;
+    if (v < 0 && o > 0) {
+      const x = Math.min(-v, o);
+      o -= x;
+      if (key === "short") short += x;
+      else long += x;
+    }
+  }
+  const total = o + short + (long > 0 ? Math.floor(long / 2) : long);
+  return { total, ordinary: o, short, long };
+}
+
+/** 申告書の「総合譲渡・一時」(⑪) に書く額 = 短期 + 長期 × 1/2 (経常所得との損益通算の前) */
+export function transferIncomeForReturn(t: Pick<TransferIncome, "short" | "long"> | null): number {
+  if (!t) return 0;
+  return t.short + (t.long > 0 ? Math.floor(t.long / 2) : t.long);
+}
+
+/** tax_returns.transfer_detail を読む。壊れた値は null */
+export function parseTransferDetail(json: string | null | undefined): TransferIncome | null {
+  if (!json) return null;
+  try {
+    const v = JSON.parse(json) as Partial<TransferIncome> | null;
+    if (!v || typeof v !== "object") return null;
+    const num = (x: unknown) => Math.round(Number(x) || 0);
+    return {
+      parts: Array.isArray(v.parts) ? (v.parts as TransferPart[]) : [],
+      shortRevenue: num(v.shortRevenue),
+      shortCost: num(v.shortCost),
+      longRevenue: num(v.longRevenue),
+      longCost: num(v.longCost),
+      specialDeduction: num(v.specialDeduction),
+      short: num(v.short),
+      long: num(v.long),
+    };
+  } catch {
+    return null;
+  }
+}
+
+// ──────────────────────────────────────────────────────────
 // 計算
 // ──────────────────────────────────────────────────────────
 
@@ -249,6 +390,10 @@ export interface IncomeTaxReturnInput {
   housingLoanCredit?: number;
   /** 前の年から繰り越してきた純損失 (carriedLossesFromReturns か、利用者が直した額) */
   carriedLosses?: CarriedLossInput[];
+  /** 事業用の資産を売った・下取りに出した (固定資産台帳の手放した資産。transferPartsForYear) */
+  transfers?: TransferPart[];
+  /** 手放した土地・建物の名前 (分離課税なので、この計算には入れない) */
+  separateTransfers?: string[];
 }
 
 export interface IncomeTaxReturnResult {
@@ -271,6 +416,12 @@ export interface IncomeTaxReturnResult {
   otherIncomeForPension: number;
   /** 経常所得 = 事業所得 + 給与所得 + 公的年金等 (損益通算の後。赤字はマイナス。第四表 (一) の欄) */
   ordinaryIncome: number;
+  /** 総合課税の譲渡所得 (手放した資産が無ければ null) */
+  transfer: TransferIncome | null;
+  /** 申告書の「総合譲渡・一時」(⑪) = 短期 + 長期 × 1/2 */
+  transferIncome: number;
+  /** 総所得金額 = 経常所得と総合譲渡の損益通算の後 (赤字はマイナス。申告書の合計 ⑫) */
+  grossIncome: number;
   /** 合計所得金額 (損益通算の後・繰越損失を差し引く前。0 未満は 0) */
   totalIncome: number;
   /** その年の純損失のうち翌年以後に繰り越せる額 (青色申告だけ) */
@@ -331,16 +482,19 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
   // 公的年金等: 控除の区分は「公的年金等に係る雑所得以外の合計所得金額」で決まる。
   // 給与と年金の両方がある時の所得金額調整控除は、年金の所得から決まるので、ここでは差し引く前の額で見る
   const pensionRevenue = slips.pensionRevenue;
-  const otherIncomeForPension = businessIncome + salaryAfterDeduction - adjChild;
+  const transfer = computeTransferIncome(input.transfers ?? []);
+  const otherIncomeForPension = combineWithTransfer(businessIncome + salaryAfterDeduction - adjChild, transfer).total;
   const pensionIncome =
     pensionRevenue > 0 ? calculatePensionIncome(pensionRevenue, slips.pensionOver65, otherIncomeForPension) : 0;
   const adjPension = incomeAdjustmentForPension(salaryAfterDeduction, pensionIncome);
   const salaryIncome = Math.max(0, salaryAfterDeduction - adjChild - adjPension);
 
-  // 損益通算 (事業の赤字は給与・年金の所得から引く) → 合計所得金額
+  // 損益通算 (事業の赤字は給与・年金の所得から引く。総合譲渡とも差し引く) → 合計所得金額
   const ordinaryIncome = businessIncome + salaryIncome + pensionIncome;
-  const totalIncome = Math.max(0, ordinaryIncome);
-  const netLoss = input.returnType === "blue" && ordinaryIncome < 0 ? -ordinaryIncome : 0;
+  const grossIncome = combineWithTransfer(ordinaryIncome, transfer).total;
+  const transferIncome = transferIncomeForReturn(transfer);
+  const totalIncome = Math.max(0, grossIncome);
+  const netLoss = input.returnType === "blue" && grossIncome < 0 ? -grossIncome : 0;
   // 基礎控除は合計所得金額 (青色申告特別控除・損益通算の後、繰越損失を差し引く前) で判定する
   const basicDeduction = calculateBasicDeduction(totalIncome, input.year);
 
@@ -423,9 +577,28 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
         "受け取る人がその年の 12 月 31 日に 65 歳以上かどうかで公的年金等控除の表が変わるので、源泉徴収票ページで揃えてください。",
     );
   }
-  if (ordinaryIncome < 0 && input.returnType === "white") {
+  if (grossIncome < 0 && input.returnType === "white") {
     notes.push(
-      `所得の赤字 (${yen(-ordinaryIncome)}) は、白色申告では翌年に繰り越せません (被災した事業用資産・変動所得の損失を除く)。`,
+      `所得の赤字 (${yen(-grossIncome)}) は、白色申告では翌年に繰り越せません (被災した事業用資産・変動所得の損失を除く)。`,
+    );
+  }
+  if (transfer && (netLoss > 0 || (input.carriedLosses ?? []).some((l) => int(l.available) > 0))) {
+    notes.push(
+      "総合課税の譲渡所得がある年の第四表 (損失申告用) には、譲渡の欄を入れていません (経常所得の欄だけ)。" +
+        "e-Tax の画面で第四表の「総合譲渡」の欄を確かめて直してください。",
+    );
+  }
+  if (transfer && ordinaryIncome < 0 && transfer.long > 0) {
+    notes.push(
+      "事業などの赤字を長期の譲渡所得から差し引く年は、差し引いた後に 1/2 を合計に入れます (この計算はそうしています)。" +
+        "申告書の「総合譲渡・一時」(⑪) には差し引く前の額を書いているので、合計 (⑫) と ①〜⑪ の合計が合いません。" +
+        "e-Tax の画面で確かめてください。",
+    );
+  }
+  if ((input.separateTransfers ?? []).length > 0) {
+    notes.push(
+      `土地・建物 (${(input.separateTransfers ?? []).join("・")}) を手放しています。土地・建物の譲渡は分離課税で、` +
+        "申告書第三表と譲渡所得の内訳書が要ります。この計算には入れていません (税務署か税理士に確かめてください)。",
     );
   }
 
@@ -441,6 +614,23 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
       `赤字 ${yen(netLoss)} は、翌年以後 3 年間に繰り越せます (純損失の繰越し)。期限内に、第四表 (損失申告用) を付けて` +
         "申告してください (e-Tax 用のファイルには第四表を入れます)。翌年以後も毎年確定申告をすると、所得から差し引けます。" +
         "前の年も青色申告なら、繰り越す代わりに前の年の所得税の還付を受ける方法もあります (純損失の繰戻し還付。この計算では扱っていません)。",
+    );
+  }
+  if (transfer) {
+    const terms = [
+      transfer.shortRevenue > 0 || transfer.shortCost > 0
+        ? `短期 (取得から 5 年以内): 収入 ${yen(transfer.shortRevenue)} − 取得費 ${yen(transfer.shortCost)}`
+        : null,
+      transfer.longRevenue > 0 || transfer.longCost > 0
+        ? `長期 (5 年超): 収入 ${yen(transfer.longRevenue)} − 取得費 ${yen(transfer.longCost)}`
+        : null,
+    ].filter(Boolean);
+    info.push(
+      `手放した事業用の資産 (${transfer.parts.map((p) => p.name).join("・")}) を、総合課税の譲渡所得に入れました。` +
+        `${terms.join(" / ")}${transfer.specialDeduction > 0 ? ` / 特別控除 ${yen(transfer.specialDeduction)}` : ""}。` +
+        "家事で使っていた割合の分は入れていません (通勤・買い物など生活に通常必要な範囲で使っていた分は税金がかかりません。" +
+        "レジャーにも使う車などで、家事の分に売却益が出る時は、その分も譲渡所得になります。損は差し引けません)。" +
+        "仲介手数料など売るためにかかった費用は入れていないので、あれば e-Tax の画面で必要経費に足してください。",
     );
   }
   if (lossCarryforwardUsed > 0) {
@@ -478,6 +668,9 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
     pensionIncome,
     otherIncomeForPension,
     ordinaryIncome,
+    transfer,
+    transferIncome,
+    grossIncome,
     totalIncome,
     netLoss,
     lossCarryforward,
@@ -519,6 +712,8 @@ export function taxReturnColumns(input: IncomeTaxReturnInput, r: IncomeTaxReturn
     income_adjustment_child: input.incomeAdjustmentChild ? 1 : 0,
     income_adjustment: r.incomeAdjustment.total,
     total_income: r.totalIncome,
+    transfer_income: r.transferIncome,
+    transfer_detail: r.transfer ? JSON.stringify(r.transfer) : null,
     net_loss: r.netLoss,
     loss_carryforward_used: r.lossCarryforwardUsed,
     loss_carryforward_detail: r.lossCarryforward.length > 0 ? JSON.stringify(r.lossCarryforward) : null,

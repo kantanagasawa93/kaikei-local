@@ -15,7 +15,8 @@
 
 import { db } from "@/lib/localDb";
 import { getAccountByCode } from "@/lib/accounts";
-import type { BizAllocation } from "@/types";
+import { disposalYearMonth } from "@/lib/depreciation";
+import type { BizAllocation, FixedAsset } from "@/types";
 
 /** 家事分の振替先 (事業主貸)。 */
 const OWNER_DRAW = { code: "190", name: "事業主貸" } as const;
@@ -26,6 +27,48 @@ const OWNER_DRAW = { code: "190", name: "事業主貸" } as const;
  * 家事分は最初から事業主貸に入れている。ここでも按分すると二重になる。
  */
 export const NON_ALLOCATABLE_ACCOUNT_CODES: ReadonlySet<string> = new Set(["611"]);
+
+/** 車両運搬具 (固定資産台帳の資産の科目) */
+export const VEHICLE_ASSET_ACCOUNT = "162";
+/** 車両費 (ガソリン・車検など、車の維持費の科目) */
+export const VEHICLE_EXPENSE_ACCOUNT = "623";
+
+export interface SharedVehicle {
+  name: string;
+  /** 固定資産台帳の「事業で使う割合」 */
+  businessRatio: number;
+}
+
+/**
+ * その年に持っていた、家事でも使う車 (固定資産台帳の事業で使う割合が 100% 未満)。
+ * 車の維持費 (ガソリン・車検・自動車税・保険) も、減価償却と同じ割合で按分する。
+ */
+export function sharedVehicles(assets: FixedAsset[], year: number): SharedVehicle[] {
+  return assets
+    .filter((a) => a.asset_account_code === VEHICLE_ASSET_ACCOUNT)
+    .filter((a) => a.business_ratio !== null && a.business_ratio !== undefined && Number(a.business_ratio) < 100)
+    .filter((a) => (a.acquisition_date ?? "") <= `${year}-12-31`)
+    .filter((a) => {
+      const disposal = disposalYearMonth(a);
+      if (disposal) return disposal.year >= year;
+      // 手放した日の無い古い記録 (売却済み・除却済み) は、いつまで持っていたか分からないので出さない
+      return a.status === "active";
+    })
+    .map((a) => ({ name: a.name, businessRatio: Number(a.business_ratio) }));
+}
+
+/** 車の割合が 1 つに決まる時はその割合 (車が無い・割合の違う車が 2 台以上ある時は null) */
+export function vehicleRatioOf(vehicles: SharedVehicle[]): number | null {
+  const ratios = new Set(vehicles.map((v) => v.businessRatio));
+  return ratios.size === 1 ? [...ratios][0] : null;
+}
+
+/** 家事按分の画面に出す、家事でも使う車 (読めない時は空) */
+export async function loadSharedVehicles(year: number): Promise<SharedVehicle[]> {
+  const { data, error } = await db.from("fixed_assets").select("*");
+  if (error) throw error;
+  return sharedVehicles((data as FixedAsset[] | null) ?? [], year);
+}
 
 export type AllocationRow = BizAllocation & {
   /** 按分前の年間合計 (生成済みの按分仕訳は除く) */

@@ -55,9 +55,16 @@ describe("normalizeTaxCode — 他ソフトの税区分名 → tax_classes.code"
     expect(normalizeTaxCode("課仕 (軽)8%")).toBe("P08R");
   });
 
-  it("経過措置の『控80』が付いても税率を読み違えない", () => {
-    expect(normalizeTaxCode("課対仕入10%控80")).toBe("P10");
-    expect(normalizeTaxCode("課対仕入8%（軽）控80")).toBe("P08R");
+  it("経過措置の『控80』は、インボイスの無い仕入の税区分にする (税率も読み違えない)", () => {
+    expect(normalizeTaxCode("課対仕入10%控80")).toBe("P10N");
+    expect(normalizeTaxCode("課対仕入8%（軽）控80")).toBe("P08RN");
+    expect(normalizeTaxCode("課対仕入(控80)10%")).toBe("P10N");
+    expect(normalizeTaxCode("課仕 10% 控70")).toBe("P10N");
+    expect(normalizeTaxCode("課対仕入10%（適格外）")).toBe("P10N");
+    expect(normalizeTaxCode("P10N")).toBe("P10N");
+    expect(normalizeTaxCode("P08RN")).toBe("P08RN");
+    // 売上には経過措置が無い
+    expect(normalizeTaxCode("課税売上10%")).toBe("S10");
   });
 
   it("対象外 / 不課税 / 非課税 / 輸出", () => {

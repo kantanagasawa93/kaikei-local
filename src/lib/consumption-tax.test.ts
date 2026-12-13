@@ -3,6 +3,7 @@ import { installTestDb, type TestDb } from "@/test-stubs/test-db";
 import { DEFAULT_CATEGORY_MAP } from "@/lib/accounts";
 import {
   SIMPLIFIED_BUSINESS_TYPES,
+  addAssetSales,
   aggregateConsumption,
   aggregateLines,
   aggregateNotes,
@@ -10,15 +11,21 @@ import {
   computeConsumptionTax,
   excludeTax,
   inputFromAggregate,
+  interimLocalOf,
   loadConsumptionChoice,
+  loadConsumptionInterim,
   methodOfChoice,
   nationalTaxInPurchases,
   nationalTaxOnBase,
+  noInvoiceCreditPercent,
   saveConsumptionChoice,
+  saveConsumptionInterim,
   specialRuleFor,
   taxBaseOf,
+  transitionalCredit,
   type ConsumptionInput,
 } from "@/lib/consumption-tax";
+import type { FixedAsset } from "@/types";
 
 const input = (over: Partial<ConsumptionInput> = {}): ConsumptionInput => ({
   year: 2026,
@@ -705,5 +712,149 @@ describe("課税方式の選択を年ごとに覚える", () => {
     expect(methodOfChoice("special")).toBe("special");
     expect(methodOfChoice("simplified")).toBe("simplified");
     expect(methodOfChoice("standard")).toBe("standard");
+  });
+});
+
+describe("インボイスの無い仕入 (経過措置)", () => {
+  it("控除できる割合は仕入をした日で決まる", () => {
+    expect(noInvoiceCreditPercent("2023-09-30")).toBe(100);
+    expect(noInvoiceCreditPercent("2023-10-01")).toBe(80);
+    expect(noInvoiceCreditPercent("2026-09-30")).toBe(80);
+    expect(noInvoiceCreditPercent("2026-10-01")).toBe(70);
+    expect(noInvoiceCreditPercent("2028-09-30")).toBe(70);
+    expect(noInvoiceCreditPercent("2028-10-01")).toBe(50);
+    expect(noInvoiceCreditPercent("2030-10-01")).toBe(30);
+    expect(noInvoiceCreditPercent("2031-10-01")).toBe(0);
+  });
+
+  it("経過措置で控除できる税額: 税込 × 7.8/110 (軽減は 6.24/108) × 割合。割合ごとに切り捨て", () => {
+    const r = transitionalCredit([
+      { percent: 80, amounts: { standard: 110_000, reduced: 108_000 } },
+      { percent: 70, amounts: { standard: 11_000, reduced: 0 } },
+    ]);
+    expect(r.included).toEqual({ standard: 121_000, reduced: 108_000 });
+    // 110,000 × 7.8/110 × 80% = 6,240 / 108,000 × 6.24/108 × 80% = 4,992 / 11,000 × 7.8/110 × 70% = 546
+    expect(r.tax).toEqual({ standard: 6_786, reduced: 4_992 });
+  });
+
+  it("集計: インボイスなしの税区分は日付ごとの割合に分け、家事按分の家事分はその割合の中から除く", () => {
+    const agg = aggregateLines(
+      2026,
+      [
+        { journal_id: "j1", date: "2026-05-10", account_code: "612", debit_amount: 110_000, credit_amount: 0, tax_code: "P10N" },
+        { journal_id: "j2", date: "2026-10-01", account_code: "612", debit_amount: 55_000, credit_amount: 0, tax_code: "P10N" },
+        { journal_id: "j3", date: "2026-11-01", account_code: "605", debit_amount: 22_000, credit_amount: 0, tax_code: "P10N" },
+        { journal_id: "j4", date: "2026-11-02", account_code: "610", debit_amount: 33_000, credit_amount: 0, tax_code: "P10" },
+      ],
+      DEFAULT_CATEGORY_MAP,
+      4,
+      new Map([["605", 50]]),
+    );
+    expect(agg.taxablePurchases).toEqual({ standard: 33_000, reduced: 0 });
+    expect(agg.noInvoicePurchases).toEqual([
+      { percent: 80, amounts: { standard: 110_000, reduced: 0 } },
+      { percent: 70, amounts: { standard: 66_000, reduced: 0 } },
+    ]);
+    expect(agg.privateUseExcluded.standard).toBe(11_000);
+
+    // 本則課税の控除 = インボイスありの全額 + 経過措置の分
+    const r = computeConsumptionTax(
+      "standard",
+      inputFromAggregate({ ...agg, taxableSales: { standard: 1_100_000, reduced: 0 } }),
+    );
+    expect(r.purchases.tax.total).toBe(2_340);
+    expect(r.transitional.tax.total).toBe(6_240 + 3_276);
+    expect(r.credit.total).toBe(2_340 + 6_240 + 3_276);
+  });
+});
+
+describe("中間納付", () => {
+  it("差引税額から中間納付を差し引く。多く納めていたら中間納付還付税額", () => {
+    const sales = { standard: 11_000_000, reduced: 0 };
+    const due = computeConsumptionTax("simplified", input({ taxableSales: sales, interim: { national: 100_000, local: 28_200 } }));
+    expect(due.nationalDue).toBe(390_000);
+    expect(due.nationalPayable).toBe(290_000);
+    expect(due.localDue).toBe(110_000);
+    expect(due.localPayable).toBe(81_800);
+    expect(due.total).toBe(290_000 + 81_800);
+
+    const refund = computeConsumptionTax("simplified", input({ taxableSales: sales, interim: { national: 500_000, local: 141_000 } }));
+    expect(refund.nationalPayable).toBe(0);
+    expect(refund.nationalInterimRefund).toBe(110_000);
+    expect(refund.localInterimRefund).toBe(31_000);
+    expect(refund.total).toBe(-(110_000 + 31_000));
+  });
+
+  it("地方消費税の中間納付の目安は 国税 × 22/78 (百円未満切捨て)", () => {
+    expect(interimLocalOf(100_000)).toBe(28_200);
+    expect(interimLocalOf(0)).toBe(0);
+    expect(interimLocalOf(-5)).toBe(0);
+  });
+
+  describe("年分ごとに覚える (DB)", () => {
+    let t: TestDb;
+    beforeEach(() => {
+      t = installTestDb();
+    });
+    afterEach(() => t.close());
+
+    it("入れていない年は 0 円。両方 0 円にすると消す", async () => {
+      expect(await loadConsumptionInterim(2026)).toEqual({ national: 0, local: 0 });
+      await saveConsumptionInterim(2026, { national: 100_000, local: 28_200 });
+      await saveConsumptionInterim(2025, { national: 50_000, local: 14_100 });
+      expect(await loadConsumptionInterim(2026)).toEqual({ national: 100_000, local: 28_200 });
+      await saveConsumptionInterim(2026, { national: 0, local: 0 });
+      expect(await loadConsumptionInterim(2026)).toEqual({ national: 0, local: 0 });
+      expect(await loadConsumptionInterim(2025)).toEqual({ national: 50_000, local: 14_100 });
+      expect(t.scalar<string>("SELECT value FROM app_settings WHERE id = 'consumption_tax_interim'")).toBe(
+        JSON.stringify({ "2025": { national: 50_000, local: 14_100 } }),
+      );
+    });
+  });
+});
+
+describe("固定資産台帳で手放した資産の代金を、課税売上に入れる", () => {
+  const asset = (over: Partial<FixedAsset>): FixedAsset => ({
+    id: "car",
+    user_id: "local",
+    name: "乗用車 (架空)",
+    asset_account_code: "162",
+    acquisition_date: "2024-01-10",
+    acquisition_cost: 3_000_000,
+    useful_life_years: 6,
+    depreciation_method: "straight_line",
+    business_ratio: 80,
+    residual_value: 0,
+    status: "sold",
+    disposed_at: "2026-06-30",
+    disposal_kind: "sale",
+    disposal_price: 2_000_000,
+    notes: null,
+    created_at: "",
+    ...over,
+  });
+
+  it("事業で使う割合の分だけ (下取りも)。土地は非課税の売上。廃車・別の年・持っている資産は入れない", () => {
+    const agg = aggregateLines(2026, [], DEFAULT_CATEGORY_MAP, 0);
+    addAssetSales(agg, [
+      asset({}),
+      asset({ id: "trade", disposal_kind: "trade_in", disposal_price: 1_000_000, business_ratio: 100 }),
+      asset({ id: "land", name: "土地 (架空)", asset_account_code: "164", disposal_price: 5_000_000, business_ratio: 100 }),
+      asset({ id: "scrap", disposal_kind: "scrap", status: "disposed", disposal_price: 0 }),
+      asset({ id: "old", disposed_at: "2025-06-30" }),
+      asset({ id: "active", status: "active", disposed_at: null, disposal_kind: null }),
+    ]);
+    expect(agg.taxableSales.standard).toBe(1_600_000 + 1_000_000);
+    expect(agg.exemptSales).toBe(5_000_000);
+    expect(agg.assetSales.map((s) => [s.name, s.amount, s.exempt])).toEqual([
+      ["乗用車 (架空)", 1_600_000, false],
+      ["乗用車 (架空)", 1_000_000, false],
+      ["土地 (架空)", 5_000_000, true],
+    ]);
+    expect(agg.byCode.map((c) => [c.code, c.sales])).toEqual([
+      ["ASSET_SALE", 2_600_000],
+      ["ASSET_SALE_EXM", 5_000_000],
+    ]);
+    expect(aggregateNotes(agg, "simplified").some((n) => n.text.includes("第四種"))).toBe(true);
   });
 });

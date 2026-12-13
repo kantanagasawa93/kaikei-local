@@ -48,6 +48,7 @@ import {
   buildShotokuShinkokuXtx,
   computeBlueProfitLoss,
   consumptionResultToSimplifiedData,
+  consumptionResultToSpecialData,
   consumptionResultToStandardData,
   crossCheckFixedAssets,
   crossCheckShotoku,
@@ -73,6 +74,8 @@ import {
   computeConsumptionTax,
   inputFromAggregate,
   loadConsumptionChoice,
+  loadConsumptionInterim,
+  specialRuleFor,
   methodOfChoice,
   type ConsumptionAggregate,
   type ConsumptionChoice,
@@ -126,8 +129,9 @@ async function loadShohiState(year: number): Promise<ShohiState> {
   const choice = await loadConsumptionChoice(year);
   const method = methodOfChoice(choice.type);
   if (!method) return { choice, agg: null, result: null, warnings: [] };
-  const agg = await aggregateConsumption(year);
-  const result = computeConsumptionTax(method, inputFromAggregate(agg, choice.businessType));
+  // 中間納付額を読めない時は、0 円として申告書を作らないよう投げる
+  const [agg, interim] = await Promise.all([aggregateConsumption(year), loadConsumptionInterim(year)]);
+  const result = computeConsumptionTax(method, inputFromAggregate(agg, choice.businessType, interim));
   const warnings = [...result.notes, ...aggregateNotes(agg, method)].filter((n) => n.level === "warn").map((n) => n.text);
   return { choice, agg, result, warnings: Array.from(new Set(warnings)) };
 }
@@ -244,7 +248,11 @@ export default function EtaxPage() {
   const taxpayerOk = !!taxpayer && taxpayerValidation?.errors.length === 0;
   const canGenerateShotoku = taxpayerOk && !!taxReturn && !!data && !data.yoteiFailed;
   const shohiMethod = shohi?.result && !shohi.result.unavailable ? shohi.result.method : null;
-  const canGenerateShohi = taxpayerOk && (shohiMethod === "standard" || shohiMethod === "simplified");
+  const canGenerateShohi =
+    taxpayerOk &&
+    (shohiMethod === "standard" ||
+      shohiMethod === "simplified" ||
+      (shohiMethod === "special" && specialRuleFor(year)?.name === "2割特例"));
 
   // 第 3 期分の税額 (納める税金 / 還付される税金) の見込み。XTX に入るのと同じ計算
   const incomePreview = taxReturn ? taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: yoteiTotal }) : null;
@@ -398,23 +406,26 @@ export default function EtaxPage() {
       const fresh = await loadShohiState(targetYear);
       setLoaded((p) => (p?.year === targetYear ? { ...p, shohi: fresh } : p));
       const { choice, agg, result } = fresh;
-      if (!agg || !result || result.unavailable || (result.method !== "standard" && result.method !== "simplified")) {
+      if (!agg || !result || result.unavailable) {
         setMessage("この年分の課税方式では、消費税の申告の XTX を作れません。消費税ページで課税方式を確かめてください。");
         return;
       }
 
       const ctx = buildContext(targetYear, taxpayer);
       const extras = { year: targetYear, exportSales: agg.exportSales, exemptSales: agg.exemptSales };
+      // 2 割特例は一般用の申告書 + 付表 6。3 割特例は様式が無いので consumptionResultToSpecialData が投げる
       const xtx =
         result.method === "standard"
           ? buildConsumptionTaxStandardXtx(ctx, consumptionResultToStandardData(result, extras))
-          : buildConsumptionTaxSimplifiedXtx(
-              ctx,
-              consumptionResultToSimplifiedData(result, {
-                ...extras,
-                jigyoKubun: businessTypeOf(choice.businessType).kubun,
-              })
-            );
+          : result.method === "special"
+            ? buildConsumptionTaxStandardXtx(ctx, consumptionResultToSpecialData(result, extras))
+            : buildConsumptionTaxSimplifiedXtx(
+                ctx,
+                consumptionResultToSimplifiedData(result, {
+                  ...extras,
+                  jigyoKubun: businessTypeOf(choice.businessType).kubun,
+                })
+              );
       const blob = new Blob([xtx.xml], { type: "application/xml" });
       setGenerated((p) => ({
         ...(p?.year === targetYear ? p : { year: targetYear }),
@@ -874,7 +885,7 @@ export default function EtaxPage() {
         <p className="font-medium text-foreground">⚠️ このファイルについて、確かめてあること・いないこと</p>
         <p>
           XTX は、国税庁が公開している e-Tax 仕様書の XML スキーマ (確定申告書 KOA020 v23.0 = 令和7年分 / 青色申告決算書
-          KOA210 v11.0 / 消費税の申告書 SHA010 v10.0・SHA020 v9.0) に合う形で作っています。
+          KOA210 v11.0 / 消費税の申告書 SHA010 v10.0・SHA020 v9.0 / 付表 1-3・2-3・4-3・5-3・6) に合う形で作っています。
           アプリの側で確かめているのは「スキーマに合っていること」までです。
         </p>
         <p>
@@ -882,7 +893,7 @@ export default function EtaxPage() {
           令和7年分以外の年分でも同じ様式で作るので、年分に合った様式かどうかも「内容確認」の表示で確かめてください。
         </p>
         <p>
-          還付を受ける口座・マイナンバー・消費税の付表は、ファイルに入っていません。未署名なので、署名と送信は e-Tax
+          還付を受ける口座・マイナンバーは、ファイルに入っていません。未署名なので、署名と送信は e-Tax
           の側で行います。
         </p>
       </div>
@@ -911,13 +922,14 @@ function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
       </p>
     );
   }
-  if (result.method === "special") {
+  if (result.method === "special" && specialRuleFor(year)?.name !== "2割特例") {
     return (
       <p className="text-sm text-yellow-700">
-        ⚠️ {result.methodName}の申告書 (XTX) には、まだ対応していません。税額は消費税ページで確かめ、申告は国税庁「確定申告書等作成コーナー」を利用してください。
+        ⚠️ {result.methodName}の申告書は、e-Tax の様式 (XML スキーマ) がまだ公開されていないので作れません。税額は消費税ページで確かめ、申告は国税庁「確定申告書等作成コーナー」を利用してください。
       </p>
     );
   }
+  const interim = result.interimNational > 0 || result.interimLocal > 0;
 
   const rows: Array<[string, string, string?]> = [
     ["課税標準額", yenText(result.taxBase.total)],
@@ -929,7 +941,14 @@ function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
     result.localRefund > 0
       ? ["地方消費税の還付額", yenText(result.localRefund)]
       : ["地方消費税の納税額", yenText(result.localDue)],
-    result.total < 0 ? ["合計 (還付)", yenText(-result.total)] : ["合計 (納付)", yenText(result.total)],
+    ...(interim
+      ? ([
+          ["中間納付税額", yenText(result.interimNational), `地方消費税 ${yenText(result.interimLocal)}`],
+        ] as Array<[string, string, string?]>)
+      : []),
+    result.total < 0
+      ? ["合計 (還付)", yenText(-result.total), interim ? "中間納付を差し引いた後" : undefined]
+      : ["合計 (納付)", yenText(result.total), interim ? "中間納付を差し引いた後" : undefined],
   ];
 
   return (
@@ -957,9 +976,13 @@ function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
         </ul>
       )}
       <p className="text-xs text-muted-foreground">
-        金額は、消費税ページと同じ集計・同じ計算です (課税方式・事業区分は消費税ページで変えます)。
-        中間納付をした年分には使えません (中間納付税額の欄に対応していません)。付表は入っていないので、e-Tax
-        で付表を求められた時は、作成コーナーで申告書を作ってください。
+        金額は、消費税ページと同じ集計・同じ計算です (課税方式・事業区分・中間納付額は消費税ページで変えます)。
+        {result.method === "standard"
+          ? "申告書 (一般用) に付表 1-3・付表 2-3 を付けます。"
+          : result.method === "simplified"
+            ? "申告書 (簡易課税用) に付表 4-3・付表 5-3 を付けます。"
+            : "申告書 (一般用) に付表 6 を付け、控除税額の計算方法を「2 割特例」にします。"}
+        貸倒れ・返還等対価・個別対応方式・2 種類以上の事業 (簡易課税) は入っていません。
       </p>
     </div>
   );

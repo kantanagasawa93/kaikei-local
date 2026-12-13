@@ -1348,6 +1348,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V18_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 19,
+            description: "no_invoice_tax_classes_asset_disposal_transfer_income",
+            sql: migrations::SCHEMA_V19_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

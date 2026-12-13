@@ -11,8 +11,9 @@
 --   - 口座・カードの明細 (長い摘要 / 同じ支払いの領収書がある明細 / 明細と領収書の両方から作った仕訳 /
 --     カードの引き落とし / 通帳の ATM 引き出し)
 --   - 源泉徴収票 (給与・事業の報酬・公的年金等 / 長い支払者名 / 所在地なし / 報酬らしい「給与」)
---   - 固定資産 (補助金・長い資産名・買った時の仕訳との結び付き) / 自動登録ルール (見直したほうがよいもの) /
---     前の年の赤字 (純損失の繰越し)
+--   - 固定資産 (補助金・長い資産名・買った時の仕訳との結び付き・売った車・一括償却・少額特例) /
+--     自動登録ルール (見直したほうがよいもの) / 前の年の赤字 (純損失の繰越し)
+--   - 登録番号の無い 1 万円以上の領収書 (帳簿の見直し → インボイス)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -219,5 +220,55 @@ INSERT INTO auto_rules (id, bank_account_id, is_income, match_text, match_type, 
 INSERT INTO tax_returns (id, year, return_type, status, revenue_total, expense_total, income_total, blue_special_deduction,
   total_income, net_loss, basic_deduction, taxable_income, income_tax, reconstruction_tax, withholding_total, tax_due) VALUES
  ('tr-2024', 2024, 'blue', 'calculated', 1800000, 2600000, -800000, 0, 0, 800000, 480000, 0, 0, 0, 0, 0);
+
+-- インボイスの見直し (帳簿の見直し → インボイス) と、車などを手放した時。
+--   r-iv1〜r-iv3: 登録番号 (T + 13 桁) の無い 1 万円以上の領収書 → 一覧に出る
+--     (2026-10 からの仕入は 70% / 軽減 8% / 長い店名)。r-j6 (架空交通・12,340 円) も出る
+--   r-iv4: 本文に登録番号がある / r-iv5: 1 万円未満 (少額特例) / r-iv6: 登録番号のある取引先 → どれも出ない
+--   fa3: 2025 年に売った前の車 (短期の譲渡所得 → 2025 年分の確定申告・e-Tax の第二表)。
+--     2025-01-01 の開始仕訳 (fj0) で、前の年までの残高を帳簿に入れてある (台帳と帳簿の年末の残高が合う)
+--   fa4: 一括償却資産 / fa5: 少額減価償却資産の特例 (2026-04 以後に取得 = 40 万円未満・長い資産名)
+--   fa1 (事業専用割合 80% の車) があるので、家事按分の画面に「家事でも使う車」の案内が出る
+INSERT INTO partners (id, name, registered_number, is_customer, is_vendor) VALUES
+ ('pg', '架空電機 千代田店', 'T9876543210987', 0, 1);
+INSERT INTO receipts (id, image_url, ocr_text, vendor_name, amount, date, account_code, account_name, status, partner_id) VALUES
+ ('r-iv1', 'file:///tmp/iv1.jpg', '架空リフォーム工房' || char(10) || '領収書' || char(10) || '合計 ¥55,000', '架空リフォーム工房', 55000, '2026-05-18', '612', '修繕費', 'confirmed', NULL),
+ ('r-iv2', 'file:///tmp/iv2.jpg', '架空オフィス用品' || char(10) || '合計 ¥33,000', '架空オフィス用品 株式会社 千代田大手町センタービルディング三階 法人営業部 第一課 ご注文窓口', 33000, '2026-10-15', '610', '消耗品費', 'confirmed', NULL),
+ ('r-iv3', 'file:///tmp/iv3.jpg', '架空ケータリング' || char(10) || '軽減税率対象 ¥21,600', '架空ケータリング', 21600, '2026-11-05', '621', '会議費', 'confirmed', NULL),
+ ('r-iv4', 'file:///tmp/iv4.jpg', '架空文具店' || char(10) || '登録番号 T1234567890123' || char(10) || '合計 ¥12,100', '架空文具店', 12100, '2026-06-10', '610', '消耗品費', 'confirmed', NULL),
+ ('r-iv5', 'file:///tmp/iv5.jpg', '架空タクシー' || char(10) || '運賃 ¥8,800', '架空タクシー', 8800, '2026-06-11', '604', '旅費交通費', 'confirmed', NULL),
+ ('r-iv6', 'file:///tmp/iv6.jpg', '架空電機 千代田店' || char(10) || '合計 ¥44,000', '架空電機 千代田店', 44000, '2026-07-02', '610', '消耗品費', 'confirmed', 'pg');
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('iv1', '2026-05-18', '架空リフォーム工房 - 修繕費', 'r-iv1'),
+ ('iv2', '2026-10-15', '架空オフィス用品 株式会社 千代田大手町センタービルディング三階 法人営業部 第一課 ご注文窓口 - 消耗品費', 'r-iv2'),
+ ('iv3', '2026-11-05', '架空ケータリング - 会議費', 'r-iv3'),
+ ('iv4', '2026-06-10', '架空文具店 - 消耗品費', 'r-iv4'),
+ ('iv5', '2026-06-11', '架空タクシー - 旅費交通費', 'r-iv5'),
+ ('iv6', '2026-07-02', '架空電機 千代田店 - 消耗品費', 'r-iv6');
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('iv1-d', 'iv1', '612', '修繕費',     55000, 0, 'P10',  5000), ('iv1-c', 'iv1', '100', '現金', 0, 55000, 'OUT', 0),
+ ('iv2-d', 'iv2', '610', '消耗品費',   33000, 0, 'P10',  3000), ('iv2-c', 'iv2', '100', '現金', 0, 33000, 'OUT', 0),
+ ('iv3-d', 'iv3', '621', '会議費',     21600, 0, 'P08R', 1600), ('iv3-c', 'iv3', '100', '現金', 0, 21600, 'OUT', 0),
+ ('iv4-d', 'iv4', '610', '消耗品費',   12100, 0, 'P10',  1100), ('iv4-c', 'iv4', '100', '現金', 0, 12100, 'OUT', 0),
+ ('iv5-d', 'iv5', '604', '旅費交通費', 8800,  0, 'P10',  800),  ('iv5-c', 'iv5', '100', '現金', 0, 8800,  'OUT', 0),
+ ('iv6-d', 'iv6', '610', '消耗品費',   44000, 0, 'P10',  4000), ('iv6-c', 'iv6', '100', '現金', 0, 44000, 'OUT', 0);
+
+INSERT INTO journals (id, date, description, receipt_id, is_adjustment) VALUES
+ ('fj0', '2025-01-01', '開始仕訳 (架空: 前の年までに買った車の残高)', NULL, 0),
+ ('fdj3', '2025-11-20', '減価償却費 前の車 (架空) (2025年分)', NULL, 1),
+ ('fj3', '2025-11-20', '売却 前の車 (架空)', NULL, 0);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('fj0-d', 'fj0', '162', '車両運搬具', 1282292, 0, 'OUT', 0), ('fj0-c', 'fj0', '300', '元入金', 0, 1282292, 'OUT', 0),
+ ('fdj3-1', 'fdj3', '611', '減価償却費', 306166, 0, 'OUT', 0), ('fdj3-2', 'fdj3', '190', '事業主貸', 76542, 0, 'OUT', 0),
+ ('fdj3-3', 'fdj3', '162', '車両運搬具', 0, 382708, 'OUT', 0),
+ ('fj3-1', 'fj3', '110', '普通預金', 1600000, 0, 'OUT', 0), ('fj3-2', 'fj3', '162', '車両運搬具', 0, 899584, 'OUT', 0),
+ ('fj3-3', 'fj3', '290', '事業主借', 0, 700416, 'OUT', 0);
+INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years, depreciation_method,
+  business_ratio, status, disposed_at, disposal_kind, disposal_price, disposal_journal_id, expense_rule) VALUES
+ ('fa3', '前の車 (架空)', '162', '2022-02-01', 2500000, 6, 'straight_line', 80, 'sold', '2025-11-20', 'sale', 1600000, 'fj3', NULL),
+ ('fa4', 'タブレット (架空)', '163', '2026-02-10', 165000, NULL, 'straight_line', 100, 'active', NULL, NULL, 0, NULL, 'lump_sum'),
+ ('fa5', 'カメラ (架空 フルサイズミラーレス 標準ズームレンズキット 予備バッテリー付き)', '163', '2026-05-20', 385000, NULL, 'straight_line', 100, 'active', NULL, NULL, 0, NULL, 'small_business');
+INSERT INTO fixed_asset_depreciations (id, fixed_asset_id, fiscal_year, depreciation_amount, book_value_after, posted_journal_id) VALUES
+ ('fd3', 'fa3', 2025, 382708, 899584, 'fdj3');
 
 COMMIT;

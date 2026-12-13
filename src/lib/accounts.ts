@@ -78,6 +78,8 @@ export const DEFAULT_ACCOUNTS: Account[] = [
   { code: "622", name: "支払手数料",   category: "expense", name_en: "Fees",              is_default: true },
   { code: "623", name: "車両費",       category: "expense", name_en: "Vehicle",           is_default: true },
   { code: "624", name: "研修費",       category: "expense", name_en: "Training",          is_default: true },
+  // 事業用の資産を廃車・除却した時の、帳簿に残っていた額 (事業で使う割合の分)。売った時の損益は譲渡所得なので使わない
+  { code: "625", name: "固定資産除却損", category: "expense", name_en: "Loss on Disposal", is_default: true },
   { code: "699", name: "雑費",         category: "expense", name_en: "Miscellaneous",     is_default: true },
 ];
 
@@ -715,7 +717,7 @@ export const ACCOUNT_READINGS: Record<string, string> = {
   "613": "きゅうりょうちんぎん", "614": "がいちゅうこうちん", "615": "りしわりびきりょう",
   "616": "ちだいやちん", "617": "かしだおれきん", "620": "しんぶんとしょひ",
   "621": "かいぎひ", "622": "しはらいてすうりょう", "623": "しゃりょうひ",
-  "624": "けんしゅうひ", "699": "ざっぴ",
+  "624": "けんしゅうひ", "625": "こていしさんじょきゃくそん", "699": "ざっぴ",
 };
 
 function kataToHira(s: string): string {

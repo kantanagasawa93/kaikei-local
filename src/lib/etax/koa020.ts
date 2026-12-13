@@ -223,6 +223,8 @@ export interface IncomeReturnData {
   // ──── 第二表 ────
   /** 所得の内訳 (ABD): 給与/雑所得の源泉徴収明細 */
   income_details?: IncomeBreakdownItem[];
+  /** 総合課税の譲渡所得、一時所得に関する事項 (ABX00000)。短期・長期の 2 行まで */
+  jouto_ichiji?: TransferIncomeRow[];
   /** 社会保険料の内訳 (ABH00110/00120) */
   shakaihoken_meisai?: ShakaiHokenMeisai[];
   /** 配偶者情報 (ABY00010) */
@@ -231,6 +233,16 @@ export interface IncomeReturnData {
   fuyo_shinzoku?: FuyoShinzokuInfo[];
   /** 事業専従者 (ABE00010 繰り返し) */
   senjusha?: SenjushaInfo[];
+}
+
+/** 第二表「総合課税の譲渡所得、一時所得に関する事項」の 1 行 */
+export interface TransferIncomeRow {
+  /** 所得の種類 (例: 譲渡（短期）)。10 文字まで */
+  kind: string;
+  /** 収入金額 */
+  income: number;
+  /** 必要経費等 (取得費 + 譲渡費用) */
+  expense: number;
 }
 
 /** 前の年から繰り越してきた純損失 (青色申告の年に生じたもの) */
@@ -449,6 +461,23 @@ function buildABD(rows: IncomeBreakdownItem[], laterPages: IncomeBreakdownItem[]
   ]);
 }
 
+/**
+ * 総合課税の譲渡所得、一時所得に関する事項 (ABX00000)。初葉だけ・2 行まで。
+ * 差引金額は「収入金額 − 必要経費等」(特別控除の前。赤字はマイナス)
+ */
+function buildABX(rows: TransferIncomeRow[] | undefined): XmlNode[] {
+  return (rows ?? []).slice(0, 2).map((r) => {
+    const income = Math.round(r.income);
+    const expense = Math.max(0, Math.round(r.expense));
+    return elc("ABX00000", [
+      text("ABX00250", r.kind, 10),
+      yen("ABX00260", income),
+      group("ABX00270", [yen("ABX00290", expense)]),
+      group("ABX00300", [yen("ABX00310", income - expense)]),
+    ]);
+  });
+}
+
 /** 事業専従者 (ABE00000)。1 枚に 2 人まで */
 function buildABE(rows: SenjushaInfo[]): XmlNode | undefined {
   if (rows.length === 0) return undefined;
@@ -558,6 +587,7 @@ function buildKOA020_2(ctx: EtaxContext, d: IncomeReturnData): XmlNode[] {
         [
           header,
           buildABD(detailPages[i] ?? [], i === 0 ? detailPages.slice(1) : []),
+          ...(i === 0 ? buildABX(d.jouto_ichiji) : []),
           buildABE(senjushaPages[i] ?? []),
           buildABH(shahoPages[i] ?? []),
           buildABY(i === 0 ? d.haigusha : undefined, fuyoPages[i] ?? []),

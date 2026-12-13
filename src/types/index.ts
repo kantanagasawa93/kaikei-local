@@ -46,6 +46,11 @@ export interface TaxClass {
   kind: "taxable_sales" | "taxable_purchase" | "export" | "exempt" | "non_taxable" | "out_of_scope";
   reduced: boolean;
   sort_order: number;
+  /**
+   * インボイス (適格請求書) の無い課税仕入 (免税事業者などからの仕入)。控除できるのは経過措置の割合だけ
+   * (2026-09 までは 80%・2026-10 から 70%…。consumption-tax.ts noInvoiceCreditPercent)
+   */
+  no_invoice?: boolean;
 }
 
 export interface Partner {
@@ -136,6 +141,21 @@ export interface FixedAsset {
   subsidy_received_on?: string | null;
   /** 買った時の仕訳 (消費税の計算で、事業で使う割合の分だけを課税仕入に数える) */
   purchase_journal_id?: string | null;
+  /** 手放し方 (migration v19): sale 売却 / trade_in 下取り / scrap 廃車・除却。持っている間は null */
+  disposal_kind?: "sale" | "trade_in" | "scrap" | null;
+  /** 売った額・下取りの額 (税込) */
+  disposal_price?: number | null;
+  /** 手放した時の仕訳 */
+  disposal_journal_id?: string | null;
+  /**
+   * 償却のしかたの特例 (migration v19): null = 定額法 /
+   * lump_sum = 一括償却資産 (20 万円未満を 3 年で均等) / small_business = 少額減価償却資産の特例 (取得した年に全額)
+   */
+  expense_rule?: "lump_sum" | "small_business" | null;
+  /** 国庫補助金等を交付した者の区分: 1 国 / 2 地方公共団体 / 3 その他 */
+  subsidy_grantor_kind?: 1 | 2 | 3 | null;
+  /** 国庫補助金等の返還を要しないことが確定した日 (YYYY-MM-DD) */
+  subsidy_fixed_on?: string | null;
 }
 
 export interface FixedAssetDepreciation {
@@ -370,6 +390,10 @@ export interface TaxReturn {
   /** 公的年金等の収入金額 / 雑所得 (公的年金等控除の後) */
   pension_revenue?: number | null;
   pension_income?: number | null;
+  /** 総合課税の譲渡所得 (特別控除・長期の 2 分の 1 の後。migration v19) */
+  transfer_income?: number | null;
+  /** 総合課税の譲渡所得の内訳 (JSON。income-tax-return.ts TransferDetail[]) */
+  transfer_detail?: string | null;
   basic_deduction: number;
   social_insurance_deduction: number;
   life_insurance_deduction: number;
