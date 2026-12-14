@@ -54,7 +54,7 @@ import {
 import { FamilyCard } from "@/components/tax-return/FamilyCard";
 import { DonationsCard } from "@/components/tax-return/DonationsCard";
 import { classifyAccountCode, loadAccountCategoryMap } from "@/lib/accounts";
-import { transferPartsForYear } from "@/lib/fixed-assets";
+import { separateTransferPartsForYear, transferPartsForYear, type SeparateTransferPart } from "@/lib/fixed-assets";
 import { toast } from "@/lib/toast";
 import { FileCheck, Calculator, FileDown } from "lucide-react";
 import type { FixedAsset, TaxReturn, TaxReturnExpense, JournalLine, WithholdingSlip } from "@/types";
@@ -104,9 +104,23 @@ export default function TaxReturnPage() {
   const [showCarryback, setShowCarryback] = useState(false);
   // 前の年の申告 (このアプリで計算したもの)。繰戻し還付の見込みと、家族の情報を写す時に使う
   const [prevReturn, setPrevReturn] = useState<TaxReturn | null>(null);
+  // この年に手放した土地・建物 (分離課税。税額の計算には入れず、第三表・内訳書に書く内容として見せる)
+  const [separateParts, setSeparateParts] = useState<SeparateTransferPart[]>([]);
 
   useEffect(() => {
     loadTaxReturn();
+  }, [year]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const { data, error } = await supabase.from("fixed_assets").select("*");
+      if (cancelled) return;
+      setSeparateParts(error ? [] : separateTransferPartsForYear((data ?? []) as FixedAsset[], year));
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [year]);
 
   async function loadTaxReturn() {
@@ -275,6 +289,7 @@ export default function TaxReturnPage() {
     const { data: assetRows, error: assetError } = await supabase.from("fixed_assets").select("*");
     if (assetError) throw assetError;
     const transfers = transferPartsForYear((assetRows ?? []) as FixedAsset[], year);
+    setSeparateParts(separateTransferPartsForYear((assetRows ?? []) as FixedAsset[], year));
 
     const nextWarnings: string[] = [];
     if (unclassified.size > 0) {
@@ -1059,6 +1074,46 @@ export default function TaxReturnPage() {
                           </div>
                         )}
                       </div>
+                    </div>
+                  )}
+
+                  {separateParts.length > 0 && (
+                    <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-2">
+                      <p className="font-medium text-sm">土地・建物の譲渡（分離課税。この計算には入れていません）</p>
+                      <ul className="space-y-2">
+                        {separateParts.map((p, i) => (
+                          <li key={`${p.name}-${i}`} className="space-y-0.5">
+                            <div className="font-medium [overflow-wrap:anywhere]">
+                              {p.assetKind}・{p.name}（{p.term === "long" ? "長期譲渡" : "短期譲渡"}）
+                            </div>
+                            <div className="[overflow-wrap:anywhere]">
+                              取得した日 {p.acquiredAt} ・ 譲渡した日 {p.disposedAt} ・ 売った相手{" "}
+                              {p.buyer || "(固定資産台帳に入っていません)"}
+                            </div>
+                            <div>
+                              譲渡価額 {formatCurrency(p.revenue)} ・ 取得費{" "}
+                              {p.cost === null ? "(下の説明を見てください)" : formatCurrency(p.cost)} ・ 譲渡費用{" "}
+                              {formatCurrency(p.expense)}
+                              {p.gain === null ? "" : ` ・ 差引金額 ${formatCurrency(p.gain)}`}
+                            </div>
+                            {p.cost === null && (
+                              <div>
+                                家事でも使っていた建物で、家事の分の償却費相当額 (耐用年数の 1.5 倍の年数で計算します)
+                                を、このアプリでは求められません。取得費は、内訳書の計算で求めてください。
+                              </div>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                      <p>
+                        土地・建物の譲渡は、ほかの所得と分けて税額を計算します (長期・短期は、譲渡した年の 1 月 1 日で 5
+                        年を超えて持っていたかで決まります)。申告書第三表（分離課税用）と「譲渡所得の内訳書【土地・建物用】」に、
+                        上の内容を書きます。どちらも e-Tax 用のファイルには入りません。特別控除などの特例は入れていません。
+                      </p>
+                      <p>
+                        譲渡の益は合計所得金額に入るので、基礎控除・配偶者控除などの判定と税額が、この画面の計算と変わることがあります。
+                        損が出ても、事業の所得などからは差し引けません。申告の前に、税務署か税理士に確かめてください。
+                      </p>
                     </div>
                   )}
 

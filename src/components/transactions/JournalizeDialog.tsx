@@ -50,11 +50,13 @@ interface Props {
   account: BankAccount | undefined;
   /** 同じ金額の領収書があれば、その説明 (二重に計上しないよう知らせる) */
   receiptHint?: string | null;
+  /** 取り込んだカードの明細の請求額と同じ金額の出金なら、その根拠 (カードの引き落としを経費にしないよう知らせる) */
+  settlementHint?: string | null;
   onClose: () => void;
   onDone: () => void;
 }
 
-export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: Props) {
+export function JournalizeDialog({ tx, account, receiptHint, settlementHint, onClose, onDone }: Props) {
   const [accountCode, setAccountCode] = useState("");
   const [accountName, setAccountName] = useState("");
   const [taxCode, setTaxCode] = useState("OUT");
@@ -137,7 +139,8 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
 
   const isAssetAccount = isFixedAssetAccount(accountCode);
   const kind = accountCode ? classifyAccountCode(accountCode, DEFAULT_CATEGORY_MAP) : null;
-  const settlementLike = tx ? looksLikeCardSettlement(tx, account) : false;
+  const settlementByText = tx ? looksLikeCardSettlement(tx, account) : false;
+  const settlementLike = settlementByText || Boolean(settlementHint);
 
   // 同じ科目の資産のうち、まだ買った時の仕訳と結び付いていないもの (取得日が近い順)。
   // 手放した資産は候補にしない (売った車の代金を、新しい車の支払いと取り違えない)
@@ -286,8 +289,10 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
 
             {settlementLike && accountCode !== CARD_PAYABLE.code && (
               <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-1">
+                {settlementHint && <p className="[overflow-wrap:anywhere]">{settlementHint}</p>}
                 <p>
-                  カードの引き落としに見えます。カードで使った分は、領収書やカードの明細で経費になっているので、経費の科目で仕訳すると二重になります。
+                  {settlementByText ? "カードの引き落としに見えます。" : "カードの引き落としなら、"}
+                  カードで使った分は、領収書やカードの明細で経費になっているので、経費の科目で仕訳すると二重になります。
                 </p>
                 <Button
                   size="sm"

@@ -115,6 +115,8 @@ export interface BizAllocation {
   fiscal_year: number;
   last_calculated_at: string | null;
   generated_journal_id: string | null;
+  /** 科目の中で、摘要にこの文字を含む分だけを按分する (空なら科目の全部) */
+  match_text?: string | null;
   created_at: string;
 }
 
@@ -147,7 +149,7 @@ export interface FixedAsset {
   /** 買った時の仕訳 (消費税の計算で、事業で使う割合の分だけを課税仕入に数える) */
   purchase_journal_id?: string | null;
   /** 手放し方 (migration v19): sale 売却 / trade_in 下取り / scrap 廃車・除却。持っている間は null */
-  disposal_kind?: "sale" | "trade_in" | "scrap" | null;
+  disposal_kind?: "sale" | "trade_in" | "scrap" | "return" | null;
   /** 売った額・下取りの額 (税込) */
   disposal_price?: number | null;
   /** 手放した時の仕訳 */

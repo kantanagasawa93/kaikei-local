@@ -33,13 +33,16 @@ import {
   NON_ALLOCATABLE_ACCOUNT_CODES,
   VEHICLE_EXPENSE_ACCOUNT,
   addAllocation,
+  allocationLabel,
   deleteAllocation,
+  findVehicleCostCandidates,
   loadAllocationRows,
   loadSharedVehicles,
   recalculateAllocations,
   vehicleRatioOf,
   type AllocationRow,
   type SharedVehicle,
+  type VehicleCostCandidate,
 } from "@/lib/allocations";
 import { confirmDialog } from "@/lib/confirm";
 import { toast } from "@/lib/toast";
@@ -56,8 +59,10 @@ export default function AllocationsPage() {
   const [rows, setRows] = useState<Row[]>([]);
   /** 家事でも使う車 (固定資産台帳から)。車の維持費の按分の割合を揃えるための案内に使う */
   const [vehicles, setVehicles] = useState<SharedVehicle[]>([]);
+  /** 車両費のほかの科目に入っている、車の維持費らしい明細 (摘要の文字で探した候補) */
+  const [vehicleCosts, setVehicleCosts] = useState<VehicleCostCandidate[]>([]);
   const [open, setOpen] = useState(false);
-  const [form, setForm] = useState({ account_code: "", business_ratio: 50 });
+  const [form, setForm] = useState({ account_code: "", business_ratio: 50, match_text: "" });
   const [loading, setLoading] = useState(false);
   const [recalculating, setRecalculating] = useState(false);
 
@@ -70,9 +75,12 @@ export default function AllocationsPage() {
     setLoading(true);
     try {
       const [next, shared] = await Promise.all([loadAllocationRows(year), loadSharedVehicles(year).catch(() => [])]);
+      // 車の維持費の候補は、家事でも使う車がある年だけ探す (読めなくても、按分の一覧は使える)
+      const costs = shared.length > 0 ? await findVehicleCostCandidates(year).catch(() => []) : [];
       if (seq === loadSeq.current) {
         setRows(next);
         setVehicles(shared);
+        setVehicleCosts(costs);
       }
     } catch (e) {
       if (seq === loadSeq.current) {
@@ -90,7 +98,7 @@ export default function AllocationsPage() {
     })();
   }, [year]);
 
-  async function handleAdd(input: { account_code: string; business_ratio: number } = form) {
+  async function handleAdd(input: { account_code: string; business_ratio: number; match_text?: string } = form) {
     if (!input.account_code || busyRef.current) return;
     busyRef.current = true;
     try {
@@ -98,8 +106,9 @@ export default function AllocationsPage() {
         account_code: input.account_code,
         business_ratio: input.business_ratio,
         fiscal_year: year,
+        match_text: input.match_text ?? "",
       });
-      setForm({ account_code: "", business_ratio: 50 });
+      setForm({ account_code: "", business_ratio: 50, match_text: "" });
       setOpen(false);
       toast.info("按分を追加しました。「再計算」を押すと帳簿に反映されます");
       await load();
@@ -115,8 +124,8 @@ export default function AllocationsPage() {
     if (
       !(await confirmDialog(
         posted
-          ? `${row.account_name}の按分を削除します。生成済みの按分仕訳（12/31 付）も取り消されます。よろしいですか？`
-          : `${row.account_name}の按分を削除します。よろしいですか？`,
+          ? `${allocationLabel(row)}の按分を削除します。生成済みの按分仕訳（12/31 付）も取り消されます。よろしいですか？`
+          : `${allocationLabel(row)}の按分を削除します。よろしいですか？`,
         "削除",
       ))
     ) {
@@ -160,7 +169,8 @@ export default function AllocationsPage() {
   const expenseAccounts = DEFAULT_ACCOUNTS.filter(
     (a) => a.category === "expense" && !NON_ALLOCATABLE_ACCOUNT_CODES.has(a.code),
   );
-  const registered = new Set(rows.map((r) => r.account_code));
+  // 科目の全部を按分している科目 (文字で絞った按分は、同じ科目にいくつでも足せる)
+  const registered = new Set(rows.filter((r) => !(r.match_text ?? "").trim()).map((r) => r.account_code));
   const outOfSync = rows.some((r) => !r.in_sync);
   const vehicleRatio = vehicleRatioOf(vehicles);
   const vehicleRow = rows.find((r) => r.account_code === VEHICLE_EXPENSE_ACCOUNT);
@@ -210,8 +220,8 @@ export default function AllocationsPage() {
             </p>
             <p className="text-muted-foreground">
               ガソリン・車検・駐車場・自動車税・自動車保険などの車の維持費も、事業で使う割合の分だけが経費です。
-              割合は、固定資産台帳 (減価償却) と同じにします。ここでの按分は科目の全部に同じ割合を掛けるので、
-              車の維持費を「車両費」で仕訳しておくと、まとめて按分できます (租税公課・保険料には、車以外の支払いも入るため)。
+              割合は、固定資産台帳 (減価償却) と同じにします。「車両費」は科目の全部を按分し、租税公課・保険料・利子割引料のように
+              車以外の支払いも入る科目は、「摘要に含む文字」を付けて、車の分だけを按分します。
             </p>
             {vehicleRow && vehicleRatio !== null && vehicleRow.business_ratio !== vehicleRatio && (
               <p className="text-amber-700">
@@ -227,6 +237,41 @@ export default function AllocationsPage() {
               >
                 車両費を {vehicleRatio}% で按分に追加
               </Button>
+            )}
+            {vehicleCosts.length > 0 && (
+              <div className="space-y-1.5 border-t pt-2">
+                <p className="font-medium">車両費のほかの科目に入っている、車の維持費らしい支払い</p>
+                <p className="text-xs text-muted-foreground">
+                  摘要の文字だけで探した候補です (まだ按分していない分)。車の分なら「按分に追加」を押すと、その科目のうち、
+                  摘要にその文字を含む分だけを按分します。車と関係ない支払いなら、そのままにします。
+                </p>
+                <ul className="space-y-1">
+                  {vehicleCosts.map((c) => (
+                    <li
+                      key={`${c.account_code}-${c.keyword}`}
+                      className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-md bg-muted/40 px-2 py-1"
+                    >
+                      <span className="[overflow-wrap:anywhere]">
+                        {c.account_name}のうち「{c.keyword}」: {c.count} 件・{c.total.toLocaleString()} 円
+                      </span>
+                      {vehicleRatio !== null ? (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          onClick={() =>
+                            handleAdd({ account_code: c.account_code, business_ratio: vehicleRatio, match_text: c.keyword })
+                          }
+                        >
+                          {vehicleRatio}% で按分に追加
+                        </Button>
+                      ) : (
+                        <span className="text-xs text-muted-foreground">割合の違う車が 2 台以上あるので、「按分を追加」から割合を入れてください</span>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             )}
           </CardContent>
         </Card>
@@ -260,7 +305,16 @@ export default function AllocationsPage() {
                 <TableBody>
                   {rows.map((r) => (
                     <TableRow key={r.id}>
-                      <TableCell className="font-medium">{r.account_name}</TableCell>
+                      <TableCell className="min-w-32 whitespace-normal font-medium">
+                        <p className="[overflow-wrap:anywhere]">{r.account_name}</p>
+                        {(r.match_text ?? "").trim() ? (
+                          <p className="text-xs font-normal text-muted-foreground [overflow-wrap:anywhere]">
+                            摘要に「{r.match_text}」を含む分 ({r.matched_count} 件)
+                          </p>
+                        ) : r.has_filtered_sibling ? (
+                          <p className="text-xs font-normal text-muted-foreground">文字で絞った按分に入らない分</p>
+                        ) : null}
+                      </TableCell>
                       <TableCell className="text-right">
                         {r.total_amount.toLocaleString()}
                       </TableCell>
@@ -271,7 +325,8 @@ export default function AllocationsPage() {
                       <TableCell className="text-right text-muted-foreground">
                         {r.private_amount.toLocaleString()}
                       </TableCell>
-                      <TableCell className="text-xs">
+                      {/* 折り返せる欄にする (最小の窓幅で、表が枠より広くなって右端の削除ボタンが隠れないように) */}
+                      <TableCell className="min-w-24 whitespace-normal text-xs">
                         {NON_ALLOCATABLE_ACCOUNT_CODES.has(r.account_code) ? (
                           <span className="text-amber-600">
                             対象外（固定資産台帳で按分済み。この行は削除してください）
@@ -291,6 +346,8 @@ export default function AllocationsPage() {
                           size="sm"
                           variant="ghost"
                           onClick={() => handleDelete(r)}
+                          aria-label="この按分を削除"
+                          title="この按分を削除 (作った按分仕訳も消します)"
                         >
                           <Trash2 className="h-3 w-3" />
                         </Button>
@@ -344,13 +401,25 @@ export default function AllocationsPage() {
                 </SelectTrigger>
                 <SelectContent>
                   {expenseAccounts.map((a) => (
-                    <SelectItem key={a.code} value={a.code} disabled={registered.has(a.code)}>
+                    <SelectItem key={a.code} value={a.code}>
                       {a.name}
-                      {registered.has(a.code) ? "（登録済み）" : ""}
+                      {registered.has(a.code) ? "（科目の全部を登録済み）" : ""}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div>
+              <Label htmlFor="alloc-match">摘要に含む文字（科目の一部だけを按分する時）</Label>
+              <Input
+                id="alloc-match"
+                value={form.match_text}
+                onChange={(e) => setForm({ ...form, match_text: e.target.value })}
+                placeholder="空なら、科目の全部を按分します (例: 自動車税)"
+              />
+              <p className="mt-1 text-xs text-muted-foreground">
+                入れると、この科目のうち、仕訳の摘要 (か行のメモ) にこの文字を含む分だけを按分します。全角・半角、カナの大小は区別しません。
+              </p>
             </div>
             <div>
               <Label>事業利用比率（%）</Label>
@@ -372,7 +441,10 @@ export default function AllocationsPage() {
             <Button variant="outline" onClick={() => setOpen(false)}>
               キャンセル
             </Button>
-            <Button onClick={() => handleAdd()} disabled={!form.account_code}>
+            <Button
+              onClick={() => handleAdd()}
+              disabled={!form.account_code || (registered.has(form.account_code) && !form.match_text.trim())}
+            >
               追加
             </Button>
           </DialogFooter>

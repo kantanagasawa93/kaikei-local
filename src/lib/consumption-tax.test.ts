@@ -446,7 +446,7 @@ describe("aggregateLines: 税区分ごとの集計", () => {
     const notes = aggregateNotes(agg, "standard");
     expect(notes.find((n) => n.text.includes("家事按分"))).toEqual({
       level: "info",
-      text: "家事按分で事業主貸へ振り替えた科目は、家事で使う分 (税込 33,542 円) を課税仕入から除いています。",
+      text: "家事按分を帳簿に反映した経費は、家事で使う分 (税込 33,542 円) を課税仕入から除いています。",
     });
     // 仕入を使わない方式では、何も言わない
     expect(aggregateNotes(agg, "special").some((n) => n.text.includes("家事按分"))).toBe(false);
@@ -551,6 +551,36 @@ describe("aggregateConsumption: DB から集計する", () => {
     expect(agg.taxablePurchases).toEqual({ standard: 66_000 + 220_000, reduced: 0 });
   });
 
+  it("摘要の文字で絞った家事按分は、その文字を含む明細だけを事業の割合にする (家事按分の計算と同じ決め方)", async () => {
+    const withText = (id: string, date: string, description: string, amount: number) => {
+      journal(id, date, [["603", amount, 0, "P10"], ["100", 0, amount, "OUT"]]);
+      t.raw.prepare("UPDATE journals SET description = ? WHERE id = ?").run(description, id);
+    };
+    withText("a", "2026-03-01", "電気代 (自宅兼事務所)", 110_000);
+    withText("b", "2026-03-02", "ガス代 (店舗)", 220_000);
+    withText("c", "2026-03-03", "水道代 (自宅兼事務所)", 55_000);
+    journal("alloc", "2026-12-31", [["190", 44_000, 0, "OUT"], ["603", 0, 44_000, "OUT"]]);
+    const alloc = t.raw.prepare(
+      "INSERT INTO biz_allocations (id, account_code, account_name, business_ratio, fiscal_year, generated_journal_id, match_text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    );
+    alloc.run("al1", "603", "水道光熱費", 60, 2026, "alloc", "電気代", "2026-01-01"); // 反映済み
+    alloc.run("al2", "603", "水道光熱費", 50, 2026, null, "水道代", "2026-01-02"); // 未反映 → 除かない
+    alloc.run("al3", "603", "水道光熱費", 90, 2026, null, null, "2026-01-03"); // 科目の全部 (未反映)
+
+    let agg = await aggregateConsumption(2026);
+    // 電気代だけ: 110,000 − floor(110,000 × 60%) = 44,000
+    expect(agg.privateUseExcluded).toEqual({ standard: 44_000, reduced: 0 });
+    expect(agg.taxablePurchases).toEqual({ standard: 66_000 + 220_000 + 55_000, reduced: 0 });
+
+    // 科目の全部の按分を反映すると、文字のある按分に当たらない明細 (ガス代) だけが、その割合になる。
+    // 水道代は、未反映の「水道代」の按分に当たるので、まだ除かない
+    journal("alloc3", "2026-12-31", [["190", 22_000, 0, "OUT"], ["603", 0, 22_000, "OUT"]]);
+    t.raw.exec("UPDATE biz_allocations SET generated_journal_id = 'alloc3' WHERE id = 'al3'");
+    agg = await aggregateConsumption(2026);
+    expect(agg.privateUseExcluded).toEqual({ standard: 44_000 + 22_000, reduced: 0 });
+    expect(agg.taxablePurchases).toEqual({ standard: 66_000 + 198_000 + 55_000, reduced: 0 });
+  });
+
   it("この年に取得した、事業専用割合が 100% でない固定資産を知らせる", async () => {
     journal("a", "2026-05-01", [["162", 3_300_000, 0, "P10"], ["110", 0, 3_300_000, "OUT"]]);
     const asset = t.raw.prepare(
@@ -594,6 +624,22 @@ describe("aggregateConsumption: DB から集計する", () => {
     const notes = aggregateNotes(agg, "standard");
     expect(notes.find((n) => n.text.includes("架空の車両"))).toMatchObject({ level: "info" });
     expect(notes.find((n) => n.text.includes("架空の車両"))?.text).toContain("家事の分 660,000 円");
+    // 家事按分をしていない年に、固定資産の家事の分を「家事按分の分」として出さない
+    expect(notes.some((n) => n.text.includes("家事按分を帳簿に反映した経費"))).toBe(false);
+
+    // 家事按分もある年は、按分の分と固定資産の分を分けて出す (足した額を、按分の分として出さない)
+    journal("fuel", "2026-07-01", [["623", 11_000, 0, "P10"], ["100", 0, 11_000, "OUT"]]);
+    journal("alloc", "2026-12-31", [["190", 2_200, 0, "OUT"], ["623", 0, 2_200, "OUT"]]);
+    t.raw
+      .prepare(
+        "INSERT INTO biz_allocations (id, account_code, account_name, business_ratio, fiscal_year, generated_journal_id) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run("al-fuel", "623", "車両費", 80, 2026, "alloc");
+    const both = await aggregateConsumption(2026);
+    expect(both.privateUseExcluded.standard).toBe(660_000 + 2_200);
+    const bothNotes = aggregateNotes(both, "standard");
+    expect(bothNotes.find((n) => n.text.includes("家事按分を帳簿に反映した経費"))?.text).toContain("税込 2,200 円");
+    expect(bothNotes.find((n) => n.text.includes("架空の車両"))?.text).toContain("家事の分 660,000 円");
     // 2 割特例・簡易課税では仕入を使わないので、何も言わない
     expect(aggregateNotes(agg, "special").some((n) => n.text.includes("架空の車両"))).toBe(false);
   });
@@ -860,6 +906,13 @@ describe("固定資産台帳で手放した資産の代金を、課税売上に�
       ["ASSET_SALE_EXM", 5_000_000],
     ]);
     expect(aggregateNotes(agg, "simplified").some((n) => n.text.includes("第四種"))).toBe(true);
+  });
+
+  it("残価設定ローンで返した車 (据え置いた額の支払いに充てた) も、資産の譲渡。台帳の代金 (据え置いた額 − 精算金) の事業の割合の分", () => {
+    const agg = aggregateLines(2026, [], DEFAULT_CATEGORY_MAP, 0);
+    addAssetSales(agg, [asset({ id: "returned", disposal_kind: "return", disposal_price: 1_200_000, business_ratio: 80 })]);
+    expect(agg.taxableSales.standard).toBe(960_000);
+    expect(agg.assetSales).toEqual([{ name: "乗用車 (架空)", price: 1_200_000, businessRatio: 80, amount: 960_000, exempt: false }]);
   });
 });
 

@@ -11,10 +11,17 @@
  *   - 按分ルールを消しても生成済みの仕訳が帳簿に残った
  *   - 同じ科目を 2 回登録でき、二重に按分された
  *   - DB エラーを見ておらず、明細の無い仕訳が残り得た
+ *
+ * 科目の一部だけを按分する (Round 41): 按分に「摘要に含む文字」(match_text) を付けると、その科目の明細のうち、
+ * 仕訳の摘要・行のメモにその文字を含む分だけを按分する (租税公課の中の自動車税・保険料の中の自動車保険など)。
+ * 同じ科目に、文字の無い按分 (科目の全部) もある時は、文字のある按分に当たらなかった分だけを、そちらで按分する
+ * (1 つの明細を 2 回按分しない)。どの明細がどの按分に当たるかは allocationMatcher が決め、消費税の計算
+ * (consumption-tax.ts) も同じ決め方を使う。
  */
 
 import { db } from "@/lib/localDb";
-import { getAccountByCode } from "@/lib/accounts";
+import { DEFAULT_CATEGORY_MAP, classifyAccountCode, getAccountByCode, loadAccountCategoryMap } from "@/lib/accounts";
+import { normalizeStatementText } from "@/lib/card-settlement";
 import { disposalYearMonth } from "@/lib/depreciation";
 import type { BizAllocation, FixedAsset } from "@/types";
 
@@ -70,7 +77,71 @@ export async function loadSharedVehicles(year: number): Promise<SharedVehicle[]>
   return sharedVehicles((data as FixedAsset[] | null) ?? [], year);
 }
 
+// ---------------------------------------------------------------------------
+// どの明細が、どの按分に当たるか
+// ---------------------------------------------------------------------------
+
+/** 按分の決め方に要る列 (biz_allocations の行) */
+export type AllocationRule = Pick<BizAllocation, "id" | "account_code" | "business_ratio"> & {
+  match_text?: string | null;
+  created_at?: string | null;
+  generated_journal_id?: string | null;
+};
+
+/** 按分の「摘要に含む文字」を、比べられる形にする (空・空白だけは「科目の全部」) */
+export function allocationMatchKey(matchText: string | null | undefined): string {
+  return normalizeStatementText(matchText ?? "");
+}
+
+/**
+ * 明細 (科目と、仕訳の摘要 + 行のメモ) が当たる按分を返す関数を作る (純関数)。
+ *   1. 同じ科目の、文字のある按分のうち、摘要にその文字を含むもの。2 つ以上に当たる時は、文字の長い方
+ *      (「自動車」と「自動車税」なら「自動車税」)、同じ長さなら登録の古い方
+ *   2. 無ければ、同じ科目の、文字の無い按分 (科目の全部)
+ *   3. どちらも無ければ null (按分しない)
+ * 文字は、全角・半角・カナの大小・空白のゆれを揃えてから比べる (normalizeStatementText)
+ */
+export function allocationMatcher<R extends AllocationRule>(
+  rules: R[],
+): (line: { account_code: string; text: string | null | undefined }) => R | null {
+  const byAccount = new Map<string, { filtered: { key: string; rule: R }[]; whole: R | null }>();
+  const ordered = [...rules].sort(
+    (a, b) => (a.created_at ?? "").localeCompare(b.created_at ?? "") || a.id.localeCompare(b.id),
+  );
+  for (const rule of ordered) {
+    let entry = byAccount.get(rule.account_code);
+    if (!entry) byAccount.set(rule.account_code, (entry = { filtered: [], whole: null }));
+    const key = allocationMatchKey(rule.match_text);
+    if (key) entry.filtered.push({ key, rule });
+    else if (!entry.whole) entry.whole = rule;
+  }
+  // 長い文字 (より狭い条件) を先に見る。sort は安定なので、同じ長さは登録の古い順のまま
+  for (const entry of byAccount.values()) entry.filtered.sort((a, b) => b.key.length - a.key.length);
+  const normalized = new Map<string, string>();
+  return (line) => {
+    const entry = byAccount.get(line.account_code);
+    if (!entry) return null;
+    if (entry.filtered.length > 0) {
+      const raw = line.text ?? "";
+      let text = normalized.get(raw);
+      if (text === undefined) normalized.set(raw, (text = normalizeStatementText(raw)));
+      for (const f of entry.filtered) if (text.includes(f.key)) return f.rule;
+    }
+    return entry.whole;
+  };
+}
+
+/** 按分の呼び名: 「租税公課」/「租税公課のうち「自動車税」」 */
+export function allocationLabel(row: Pick<BizAllocation, "account_name"> & { match_text?: string | null }): string {
+  const text = (row.match_text ?? "").trim();
+  return text ? `${row.account_name}のうち「${text}」` : row.account_name;
+}
+
 export type AllocationRow = BizAllocation & {
+  /** この按分に当たった明細の件数 */
+  matched_count: number;
+  /** 同じ科目に、文字のある按分がほかにある (文字の無い按分は「それ以外の分」になる) */
+  has_filtered_sibling: boolean;
   /** 按分前の年間合計 (生成済みの按分仕訳は除く) */
   total_amount: number;
   business_amount: number;
@@ -99,8 +170,10 @@ function chunk<T>(items: T[], size = 400): T[][] {
 type LineRow = {
   journal_id: string;
   account_code: string;
+  account_name?: string | null;
   debit_amount: number;
   credit_amount: number;
+  memo?: string | null;
 };
 
 async function loadLines(journalIds: string[]): Promise<LineRow[]> {
@@ -108,12 +181,41 @@ async function loadLines(journalIds: string[]): Promise<LineRow[]> {
   for (const ids of chunk(journalIds)) {
     const { data, error } = await db
       .from("journal_lines")
-      .select("journal_id, account_code, debit_amount, credit_amount")
+      .select("journal_id, account_code, account_name, debit_amount, credit_amount, memo")
       .in("journal_id", ids);
     if (error) throw error;
     out.push(...((data as LineRow[] | null) ?? []));
   }
   return out;
+}
+
+/** 仕訳の摘要と行のメモを、按分の文字と比べる 1 つの文字列にする */
+export function allocationLineText(description: string | null | undefined, memo: string | null | undefined): string {
+  return `${description ?? ""} ${memo ?? ""}`;
+}
+
+interface YearLines {
+  /** 按分の仕訳 (generatedIds) を除いた、その年の明細 */
+  lines: (LineRow & { text: string })[];
+}
+
+/** その年の仕訳の明細 (摘要つき)。exclude の仕訳 (前回作った按分の仕訳) は入れない */
+async function loadYearLines(year: number, exclude: ReadonlySet<string>): Promise<YearLines> {
+  const { data: journalData, error: journalError } = await db
+    .from("journals")
+    .select("id, description")
+    .gte("date", `${year}-01-01`)
+    .lte("date", `${year}-12-31`);
+  if (journalError) throw journalError;
+  const journals = ((journalData as { id: string; description: string | null }[] | null) ?? []).filter(
+    (j) => !exclude.has(j.id),
+  );
+  const description = new Map(journals.map((j) => [j.id, j.description ?? ""]));
+  const lines = (await loadLines(journals.map((j) => j.id))).map((l) => ({
+    ...l,
+    text: allocationLineText(description.get(l.journal_id), l.memo),
+  }));
+  return { lines };
 }
 
 /** 指定年度の按分ルールと、按分前の年間合計・家事分を返す。 */
@@ -131,24 +233,20 @@ export async function loadAllocationRows(year: number): Promise<AllocationRow[]>
     allocs.map((a) => a.generated_journal_id).filter((id): id is string => !!id),
   );
 
-  const { data: journalData, error: journalError } = await db
-    .from("journals")
-    .select("id")
-    .gte("date", `${year}-01-01`)
-    .lte("date", `${year}-12-31`);
-  if (journalError) throw journalError;
   // 按分前の合計が欲しいので、前回生成した按分仕訳は集計に入れない
-  const journalIds = ((journalData as { id: string }[] | null) ?? [])
-    .map((j) => j.id)
-    .filter((id) => !generatedIds.has(id));
-
-  const totals = new Map<string, number>();
-  for (const l of await loadLines(journalIds)) {
-    totals.set(
-      l.account_code,
-      (totals.get(l.account_code) ?? 0) + ((l.debit_amount || 0) - (l.credit_amount || 0)),
-    );
+  const { lines } = await loadYearLines(year, generatedIds);
+  const ruleOf = allocationMatcher(allocs);
+  /** 按分の id → 当たった明細の合計・件数 */
+  const totals = new Map<string, { total: number; count: number }>();
+  for (const l of lines) {
+    const rule = ruleOf(l);
+    if (!rule) continue;
+    const t = totals.get(rule.id) ?? { total: 0, count: 0 };
+    t.total += (l.debit_amount || 0) - (l.credit_amount || 0);
+    t.count += 1;
+    totals.set(rule.id, t);
   }
+  const filteredAccounts = new Set(allocs.filter((a) => allocationMatchKey(a.match_text)).map((a) => a.account_code));
 
   // 生成済みの按分仕訳が、いま事業主貸にいくら振り替えているか
   const posted = new Map<string, number>();
@@ -158,12 +256,14 @@ export async function loadAllocationRows(year: number): Promise<AllocationRow[]>
   }
 
   return allocs.map((a) => {
-    const total = totals.get(a.account_code) ?? 0;
+    const total = totals.get(a.id)?.total ?? 0;
     const split = splitAllocation(total, a.business_ratio);
     const postedAmount = a.generated_journal_id ? (posted.get(a.generated_journal_id) ?? 0) : 0;
     const expected = allocatable(a.account_code) && split.private > 0 ? split.private : 0;
     return {
       ...a,
+      matched_count: totals.get(a.id)?.count ?? 0,
+      has_filtered_sibling: !allocationMatchKey(a.match_text) && filteredAccounts.has(a.account_code),
       total_amount: total,
       business_amount: split.business,
       private_amount: split.private,
@@ -177,14 +277,121 @@ function allocatable(accountCode: string): boolean {
   return !NON_ALLOCATABLE_ACCOUNT_CODES.has(accountCode);
 }
 
-/** 按分ルールを追加する。同じ年度・同じ科目の二重登録は拒否する。 */
+// ---------------------------------------------------------------------------
+// 車の維持費の候補 (車両費のほかの科目に入っている分)
+// ---------------------------------------------------------------------------
+
+/**
+ * 車を持っていることでかかる費用らしい摘要の語。自動車税は租税公課、自動車保険は保険料、ローンの利息は利子割引料に
+ * 入れるのが普通で、科目の全部を按分すると、車と関係ない支払い (事業税・火災保険など) まで按分してしまう。
+ * 摘要にこの語がある明細を候補として見せ、利用者が選んだ分だけを「科目のうち、この文字を含む分」として按分する。
+ * 高速料金・コインパーキングは、事業で走った時の分だけを記帳するものなので入れない
+ */
+export const VEHICLE_COST_WORDS: readonly string[] = [
+  "自動車税",
+  "重量税",
+  "環境性能割",
+  "自賠責",
+  "自動車保険",
+  "任意保険",
+  "車検",
+  // 銀行の明細から作った仕訳は、摘要がカナのまま (漢字の語には当たらない)
+  "ジドウシャゼイ",
+  "ジドウシャホケン",
+  "ジバイセキ",
+  "法定点検",
+  "オートローン",
+  "マイカーローン",
+  "カーローン",
+  "自動車ローン",
+  "月極",
+  "ガソリン",
+  "給油",
+  "急速充電",
+  "EV充電",
+  "スーパーチャージャー",
+  "タイヤ",
+  "オイル交換",
+  "洗車",
+];
+
+export interface VehicleCostCandidate {
+  account_code: string;
+  account_name: string;
+  /** 摘要に含まれていた語 (按分の「摘要に含む文字」にする) */
+  keyword: string;
+  count: number;
+  /** 借方 − 貸方 の合計 */
+  total: number;
+}
+
+/**
+ * 明細から、車の維持費の候補を科目・語ごとにまとめる (純関数)。
+ * 車両費 (車の維持費の科目そのもの)・減価償却費 (台帳で按分)・既に按分に当たっている明細は出さない
+ */
+export function vehicleCostCandidates(
+  lines: { account_code: string; account_name?: string | null; debit_amount: number; credit_amount: number; text: string }[],
+  rules: AllocationRule[],
+  isExpense: (accountCode: string) => boolean,
+): VehicleCostCandidate[] {
+  const ruleOf = allocationMatcher(rules);
+  const words = VEHICLE_COST_WORDS.map((w) => ({ word: w, key: normalizeStatementText(w) }));
+  const groups = new Map<string, VehicleCostCandidate>();
+  for (const l of lines) {
+    if (l.account_code === VEHICLE_EXPENSE_ACCOUNT || !allocatable(l.account_code)) continue;
+    if (!isExpense(l.account_code) || ruleOf(l)) continue;
+    const text = normalizeStatementText(l.text);
+    const hit = words.find((w) => text.includes(w.key));
+    if (!hit) continue;
+    const key = `${l.account_code}\u0000${hit.word}`;
+    let g = groups.get(key);
+    if (!g) {
+      groups.set(
+        key,
+        (g = {
+          account_code: l.account_code,
+          account_name: getAccountByCode(l.account_code)?.name ?? l.account_name ?? l.account_code,
+          keyword: hit.word,
+          count: 0,
+          total: 0,
+        }),
+      );
+    }
+    g.count += 1;
+    g.total += (Number(l.debit_amount) || 0) - (Number(l.credit_amount) || 0);
+  }
+  return [...groups.values()].filter((g) => g.total > 0).sort((a, b) => b.total - a.total);
+}
+
+/** その年の、車の維持費の候補 (家事でも使う車がある時に、家事按分の画面で見せる) */
+export async function findVehicleCostCandidates(year: number): Promise<VehicleCostCandidate[]> {
+  const { data, error } = await db.from("biz_allocations").select("*").eq("fiscal_year", year);
+  if (error) throw error;
+  const allocs = (data as BizAllocation[] | null) ?? [];
+  const generatedIds = new Set(allocs.map((a) => a.generated_journal_id).filter((id): id is string => !!id));
+  const [{ lines }, categories] = await Promise.all([loadYearLines(year, generatedIds), loadAccountCategoryMap()]);
+  const isExpense = (code: string) => {
+    const kind = classifyAccountCode(code, categories) ?? classifyAccountCode(code, DEFAULT_CATEGORY_MAP);
+    return kind === "expense" || kind === "cogs";
+  };
+  return vehicleCostCandidates(lines, allocs, isExpense);
+}
+
+/**
+ * 按分ルールを追加する。同じ年度・同じ科目・同じ「摘要に含む文字」の二重登録は拒否する。
+ * match_text: 科目の一部だけを按分する時の、摘要に含む文字 (空なら科目の全部)
+ */
 export async function addAllocation(input: {
   account_code: string;
   business_ratio: number;
   fiscal_year: number;
+  match_text?: string | null;
 }): Promise<void> {
   const account = getAccountByCode(input.account_code);
   if (!account) throw new Error("勘定科目を選んでください");
+  const matchText = (input.match_text ?? "").trim();
+  const matchKey = allocationMatchKey(matchText);
+  if (matchText && matchKey.length < 2) throw new Error("摘要に含む文字は 2 文字以上で入れてください");
   if (!allocatable(input.account_code)) {
     throw new Error(
       `${account.name}は固定資産台帳の事業専用割合で按分されるため、ここでは登録できません`,
@@ -197,13 +404,16 @@ export async function addAllocation(input: {
 
   const { data: existing, error: existingError } = await db
     .from("biz_allocations")
-    .select("id")
+    .select("id, match_text")
     .eq("fiscal_year", input.fiscal_year)
     .eq("account_code", input.account_code);
   if (existingError) throw existingError;
-  if (((existing as { id: string }[] | null) ?? []).length > 0) {
+  const same = ((existing as { id: string; match_text: string | null }[] | null) ?? []).filter(
+    (e) => allocationMatchKey(e.match_text) === matchKey,
+  );
+  if (same.length > 0) {
     throw new Error(
-      `${input.fiscal_year}年の${account.name}は登録済みです。比率を変える時は、いったん削除してから登録し直してください`,
+      `${input.fiscal_year}年の${allocationLabel({ account_name: account.name, match_text: matchText })}は登録済みです。比率を変える時は、いったん削除してから登録し直してください`,
     );
   }
 
@@ -212,6 +422,7 @@ export async function addAllocation(input: {
     account_name: account.name,
     business_ratio: ratio,
     fiscal_year: input.fiscal_year,
+    match_text: matchText || null,
   });
   if (error) throw error;
 }
@@ -270,7 +481,7 @@ export async function recalculateAllocations(year: number): Promise<RecalculateR
         .eq("id", row.id);
       if (error) throw error;
       if (allocatable(row.account_code)) result.cleared++;
-      else result.skipped.push(row.account_name);
+      else result.skipped.push(allocationLabel(row));
       continue;
     }
 
@@ -278,7 +489,7 @@ export async function recalculateAllocations(year: number): Promise<RecalculateR
     const { error: headerError } = await db.from("journals").insert({
       id: journalId,
       date: `${year}-12-31`,
-      description: `家事按分: ${row.account_name} (事業利用${row.business_ratio}%)`,
+      description: `家事按分: ${allocationLabel(row)} (事業利用${row.business_ratio}%)`,
       is_adjustment: true,
     });
     if (headerError) throw headerError;

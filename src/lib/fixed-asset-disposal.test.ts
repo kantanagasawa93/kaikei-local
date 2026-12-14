@@ -15,11 +15,16 @@ import {
   disposalProblem,
   disposeFixedAsset,
   fixedAssetInputProblem,
+  isLongTermRealEstate,
   isLongTermTransfer,
+  loadLoanBalance,
   planDisposal,
   postDepreciation,
+  returnPriceOf,
+  separateTransferPartsForYear,
   smallBusinessLimit,
   smallBusinessTotal,
+  taxableSaleOf,
   transferPartsForYear,
   type FixedAssetInput,
 } from "@/lib/fixed-assets";
@@ -368,6 +373,180 @@ describe("譲渡費用・家事で使っていた割合の分・ローンの返�
   });
 });
 
+describe("残価設定ローンで買った車を返した (純関数)", () => {
+  const lines = (plan: ReturnType<typeof planDisposal>) => plan.lines.map((l) => [l.account_code, l.debit_amount, l.credit_amount]);
+  const balanced = (plan: ReturnType<typeof planDisposal>) =>
+    plan.lines.reduce((a, l) => a + l.debit_amount, 0) === plan.lines.reduce((a, l) => a + l.credit_amount, 0);
+
+  it("譲渡価額 = 据え置いた額 − 精算金", () => {
+    expect(returnPriceOf({ residual: 1_500_000, settlement: 80_000 })).toBe(1_420_000);
+    expect(returnPriceOf({ residual: 1_500_000 })).toBe(1_500_000);
+    expect(returnPriceOf({ residual: 100, settlement: 500 })).toBe(0);
+  });
+
+  it("精算金なし (益): 長期借入金を据え置いた額だけ減らし、帳簿価額との差は事業主借", () => {
+    const plan = planDisposal(car(), { kind: "return", date: "2026-06-30", price: 0, residual: 2_000_000 });
+    expect(plan.bookValue).toBe(1_747_500);
+    expect(lines(plan)).toEqual([
+      ["241", 2_000_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+    ]);
+    expect(balanced(plan)).toBe(true);
+    expect(plan.after).toMatchObject({ status: "sold", disposal_kind: "return", disposal_price: 2_000_000 });
+    // 売った時と同じに、事業で使う割合の分が譲渡所得と課税売上になる
+    expect(plan.transfer).toMatchObject({ term: "short", revenue: 1_600_000, cost: 1_398_000 });
+    expect(plan.taxableSale).toBe(1_600_000);
+  });
+
+  it("精算金を口座から払った (損): 精算金の分だけ安く譲渡した。長期借入金は据え置いた額の全部が無くなる", () => {
+    const plan = planDisposal(car(), {
+      kind: "return",
+      date: "2026-06-30",
+      price: 0,
+      residual: 1_500_000,
+      settlement: 80_000,
+      settlementPaidFrom: "110",
+    });
+    expect(plan.residual).toBe(1_500_000);
+    expect(plan.settlement).toBe(80_000);
+    expect(plan.after.disposal_price).toBe(1_420_000);
+    expect(plan.difference).toBe(-327_500);
+    expect(lines(plan)).toEqual([
+      ["241", 1_500_000, 0],
+      ["190", 327_500, 0],
+      ["162", 0, 1_747_500],
+      ["110", 0, 80_000],
+    ]);
+    expect(balanced(plan)).toBe(true);
+    expect(plan.transfer).toMatchObject({ revenue: 1_136_000, cost: 1_398_000 });
+    expect(plan.taxableSale).toBe(1_136_000);
+  });
+
+  it("精算金を個人のお金で払った時は事業主借。返すための費用 (現金) は事業主貸にして、譲渡所得から差し引く", () => {
+    const plan = planDisposal(car(), {
+      kind: "return",
+      date: "2026-06-30",
+      price: 0,
+      residual: 1_500_000,
+      settlement: 80_000,
+      settlementPaidFrom: "personal",
+      cost: 11_000,
+      costPaidFrom: "100",
+    });
+    expect(lines(plan)).toEqual([
+      ["241", 1_500_000, 0],
+      ["190", 338_500, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 80_000],
+      ["100", 0, 11_000],
+    ]);
+    expect(balanced(plan)).toBe(true);
+    expect(plan.transfer).toMatchObject({ revenue: 1_136_000, cost: 1_398_000, expense: 8_800 });
+  });
+
+  it("入力の確かめ: 据え置いた額が無い・精算金が据え置いた額より多い・費用を「代金から差し引かれた」にしている", () => {
+    const input = { kind: "return" as const, date: "2026-06-30", price: 0 };
+    expect(disposalProblem(car(), { ...input, residual: NaN })).toMatch(/据え置いた額/);
+    expect(disposalProblem(car(), { ...input, residual: 0 })).toMatch(/据え置いた額/);
+    expect(disposalProblem(car(), { ...input, residual: 1_000_000, settlement: 1_000_001 })).toMatch(/精算金が/);
+    expect(disposalProblem(car(), { ...input, residual: 1_000_000, settlement: -1 })).toMatch(/精算金/);
+    expect(disposalProblem(car(), { ...input, residual: 1_000_000, cost: 5_000 })).toMatch(/差し引かれた/);
+    expect(disposalProblem(car(), { ...input, residual: 1_000_000, cost: 5_000, costPaidFrom: "110" })).toBeNull();
+    expect(disposalProblem(car(), { ...input, residual: 1_000_000, settlement: 1_000_000 })).toBeNull();
+  });
+
+  it("返した資産も、その年の譲渡所得と課税売上に入る (廃車は入らない)", () => {
+    const returned = sold({ disposal_kind: "return", disposal_price: 1_420_000 });
+    expect(transferPartsForYear([returned], 2026).parts.map((p) => [p.name, p.revenue])).toEqual([["乗用車 (架空)", 1_136_000]]);
+    expect(taxableSaleOf(returned)).toBe(1_136_000);
+    expect(taxableSaleOf(sold({ disposal_kind: "scrap", status: "disposed", disposal_price: 0 }))).toBe(0);
+  });
+});
+
+describe("土地・建物を手放した時の内訳 (分離課税。計算には入れない)", () => {
+  it("長期・短期は、譲渡した年の 1 月 1 日で 5 年を超えているか (2025 年の譲渡は、2019 年までの取得が長期)", () => {
+    expect(isLongTermRealEstate("2019-12-31", "2025-06-01")).toBe(true);
+    expect(isLongTermRealEstate("2020-01-01", "2025-06-01")).toBe(false);
+    expect(isLongTermRealEstate("2020-01-01", "2026-01-01")).toBe(true);
+    // 車など (総合課税) は、取得した日から 5 年。同じ日付でも数え方が違う
+    expect(isLongTermTransfer("2020-01-01", "2025-06-01")).toBe(true);
+  });
+
+  it("土地: 取得費は取得価額のまま (償却しない)。事業で使う割合では分けない", () => {
+    const land = sold({
+      id: "land",
+      name: "資材置き場 (架空)",
+      asset_account_code: "164",
+      useful_life_years: null,
+      depreciation_method: "none",
+      acquisition_date: "2019-12-31",
+      disposal_price: 2_000_000,
+      disposal_cost: 100_000,
+      disposal_buyer: "架空不動産 (東京都千代田区)",
+    });
+    expect(separateTransferPartsForYear([land, sold()], 2026)).toEqual([
+      {
+        name: "資材置き場 (架空)",
+        assetKind: "土地",
+        term: "long",
+        acquiredAt: "2019-12-31",
+        disposedAt: "2026-06-30",
+        revenue: 2_000_000,
+        cost: 3_000_000,
+        expense: 100_000,
+        gain: -1_100_000,
+        buyer: "架空不動産 (東京都千代田区)",
+      },
+    ]);
+    expect(separateTransferPartsForYear([land], 2025)).toEqual([]);
+  });
+
+  // 木造の店舗 (耐用年数 22 年・償却率 0.046): 2020-04 に 1,000 万円で取得、2026-06 に 900 万円で譲渡 (架空)
+  const shop = (over: Partial<FixedAsset> = {}) =>
+    sold({
+      id: "shop",
+      name: "店舗 (架空)",
+      asset_account_code: "160",
+      acquisition_date: "2020-04-01",
+      acquisition_cost: 10_000_000,
+      useful_life_years: 22,
+      business_ratio: 100,
+      disposal_price: 9_000_000,
+      ...over,
+    });
+
+  it("建物 (全部を事業で使っていた): 取得費は手放した時の帳簿価額", () => {
+    // 償却: 2020 年 9 か月 345,000 + 2021〜2025 年 460,000 × 5 + 2026 年 6 か月 230,000 = 2,875,000
+    expect(bookValueAtDisposal(shop())).toBe(7_125_000);
+    expect(separateTransferPartsForYear([shop()], 2026)[0]).toMatchObject({
+      assetKind: "建物",
+      term: "long",
+      revenue: 9_000_000,
+      cost: 7_125_000,
+      expense: 0,
+      gain: 1_875_000,
+    });
+    expect(separateTransferPartsForYear([shop({ acquisition_date: "2021-01-01" })], 2026)[0].term).toBe("short");
+  });
+
+  it("建物 (家事でも使っていた): 家事の分の取得費は、耐用年数の 1.5 倍 (33 年・0.031) の旧定額法で減った分を引く", () => {
+    // 事業の分: 7,125,000 × 50% = 3,562,500
+    // 家事の分: 5,000,000 − 5,000,000 × 0.9 × 0.031 × 6 年 (6 年 3 か月 → 6 年) = 5,000,000 − 837,000 = 4,163,000
+    expect(separateTransferPartsForYear([shop({ business_ratio: 50 })], 2026)[0]).toMatchObject({
+      cost: 7_725_500,
+      gain: 1_274_500,
+    });
+  });
+
+  it("家事の分の減った額を求められない時 (耐用年数 47 年 × 1.5 = 70 年は表に無い) は、取得費を出さない", () => {
+    const part = separateTransferPartsForYear([shop({ useful_life_years: 47, business_ratio: 50 })], 2026)[0];
+    expect(part.cost).toBeNull();
+    expect(part.gain).toBeNull();
+    expect(part.revenue).toBe(9_000_000);
+  });
+});
+
 describe("事業に使っていない資産の減価の額 (取得費の計算。国税庁 No.3261)", () => {
   it("旧定額法の償却率 (耐用年数 × 1.5 の年数で引く)", () => {
     expect([2, 3, 6, 9, 10, 15, 33, 50].map(oldStraightLineRateMilli)).toEqual([500, 333, 166, 111, 100, 66, 31, 20]);
@@ -463,6 +642,55 @@ describe("手放す・取り消す (DB)", () => {
     expect(records().map((r) => r.fiscal_year)).toEqual([2024, 2025]);
     expect(t.all("SELECT id FROM journals WHERE id = ?", a.disposal_journal_id)).toEqual([]);
     expect(t.all("SELECT id FROM journals WHERE id = ?", recs[2].posted_journal_id)).toEqual([]);
+  });
+
+  it("返した (残価設定ローン): 長期借入金を減らす仕訳・台帳は「返却」。取り消すと借入金の残高も戻る", async () => {
+    const id = await createFixedAsset(base);
+    // 買った時: 頭金 60 万円 + ローン 240 万円 (架空)
+    t.raw.exec(`
+      INSERT INTO journals (id, date, description) VALUES ('buy', '2024-01-10', '乗用車 (架空)');
+      INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code) VALUES
+        ('b1', 'buy', '162', '車両運搬具', 3000000, 0, 'P10'),
+        ('b2', 'buy', '110', '普通預金', 0, 600000, 'OUT'),
+        ('b3', 'buy', '241', '長期借入金', 0, 2400000, 'OUT');
+    `);
+    expect(await loadLoanBalance()).toBe(2_400_000);
+    expect(await loadLoanBalance("2024-01-09")).toBe(0);
+
+    await disposeFixedAsset(id, {
+      kind: "return",
+      date: "2026-06-30",
+      price: 0,
+      residual: 1_500_000,
+      settlement: 80_000,
+      settlementPaidFrom: "110",
+      buyer: "架空オートローン (東京都千代田区)",
+    });
+    const a = loadAsset(id);
+    expect(a).toMatchObject({
+      status: "sold",
+      disposed_at: "2026-06-30",
+      disposal_kind: "return",
+      disposal_price: 1_420_000,
+      disposal_buyer: "架空オートローン (東京都千代田区)",
+    });
+    expect(journalOf(a.disposal_journal_id as string)).toEqual({ date: "2026-06-30", description: "返却 乗用車 (架空)" });
+    expect(
+      t.all<{ account_code: string; debit_amount: number; credit_amount: number }>(
+        "SELECT account_code, debit_amount, credit_amount FROM journal_lines WHERE journal_id = ? ORDER BY rowid",
+        a.disposal_journal_id,
+      ),
+    ).toEqual([
+      { account_code: "241", debit_amount: 1_500_000, credit_amount: 0 },
+      { account_code: "190", debit_amount: 327_500, credit_amount: 0 },
+      { account_code: "162", debit_amount: 0, credit_amount: 1_747_500 },
+      { account_code: "110", debit_amount: 0, credit_amount: 80_000 },
+    ]);
+    expect(await loadLoanBalance()).toBe(900_000);
+
+    await cancelDisposal(id);
+    expect(loadAsset(id)).toMatchObject({ status: "active", disposed_at: null, disposal_kind: null, disposal_price: 0 });
+    expect(await loadLoanBalance()).toBe(2_400_000);
   });
 
   it("譲渡費用・家事の分・売った相手を台帳に保存し、取り消すと空に戻る。仕訳は貸借が合う", async () => {

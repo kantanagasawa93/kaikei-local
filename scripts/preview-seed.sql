@@ -16,6 +16,9 @@
 --   - 登録番号の無い 1 万円以上の領収書 (帳簿の見直し → インボイス)
 --   - 貸倒れ・2 つ目の売上科目 (簡易課税の事業区分) / 家族と寄附金のある前の年の申告 / 赤字の年と、その前の黒字の年
 --     (純損失の繰戻し還付) / 譲渡費用・家事の分・長い売った相手のある、手放した資産
+--   - 取り込みの記録 (長いファイル名・仕訳済みの明細が残る取り込み) / カードの請求額と同じ金額の引き落とし /
+--     摘要の文字で絞った家事按分 (長い文字) / 車の税金・保険 (車両費のほかの科目) / 残価設定ローンの車 /
+--     2025 年に売った土地・建物 (分離課税の案内。2025 年分の消費税の課税売上・非課税売上にも入る)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -311,5 +314,71 @@ UPDATE tax_returns SET deduction_detail =
 UPDATE fixed_assets SET disposal_cost = 33000, disposal_private_taxable = 1,
   disposal_buyer = '架空中古車センター 千代田大手町店 (架空県架空市千代田1-1-1 とても長い売った相手の例)'
  WHERE id = 'fa3';
+
+-- 取り込みの記録・カードの請求額と引き落としの突き合わせ (明細取込)。
+--   imp-card-old: bt1〜bt6 を入れた取り込み (仕訳済みの bt2 が残る・同じ金額の引き落としは銀行の明細に無い)
+--   imp-card-nov: bt20〜bt23 (分割払いがあり、今回の請求額 19,919 円は利用の合計 51,679 円と違う・支払日 2026-12-10・長いファイル名)
+--   imp-bank-1:   銀行口座の取り込み。bt24 は、摘要からはカード会社と読めないが、imp-card-nov の請求額と同じ金額
+--     → 銀行口座の明細に「カード「架空カード」の明細 … の今回の請求額と同じ金額です」の案内が出る。
+--       カードの口座の「取り込みの記録」には、その引き落としが出る
+INSERT INTO bank_statement_imports (id, bank_account_id, file_name, format_name, row_count, added_count, date_from, date_to,
+  total_out, total_in, statement_total, payment_date, created_at) VALUES
+ ('imp-card-old', 'ba-card', '架空カード_2026年3月-9月.csv', '汎用 (列の名前から判別)', 6, 6, '2026-03-20', '2026-09-10',
+  31315, 0, NULL, NULL, '2026-09-15 01:00:00'),
+ ('imp-card-nov', 'ba-card', '架空カード_ご利用明細_2026年12月お支払い分 (ダウンロードした時のままの、とても長いファイル名の例 meisai202612_0001234).csv',
+  '汎用 (列の名前から判別)', 4, 4, '2026-10-28', '2026-11-20', 52229, 550, 19919, '2026-12-10', '2026-12-01 03:00:00'),
+ ('imp-bank-1', 'ba-bank', '架空銀行_入出金明細_20261001-20261210.csv', '汎用 (列の名前から判別)', 7, 7, '2026-10-02', '2026-12-10',
+  2854419, 410000, NULL, NULL, '2026-12-11 02:00:00');
+INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, journal_id, status, import_id) VALUES
+ ('bt20', 'ba-card', '2026-10-28', 'カクウクラウドサ-ビス', 1479, 0, NULL, 'unmatched', 'imp-card-nov'),
+ ('bt21', 'ba-card', '2026-11-05', 'カクウブングテン チヨダテン', 2750, 0, NULL, 'unmatched', 'imp-card-nov'),
+ ('bt22', 'ba-card', '2026-11-12', 'カクウカデン オンラインストア (ブンカツ 3カイ)', 48000, 0, NULL, 'unmatched', 'imp-card-nov'),
+ ('bt23', 'ba-card', '2026-11-20', 'カクウブングテン チヨダテン ヘンピン', 550, 1, NULL, 'unmatched', 'imp-card-nov'),
+ ('bt24', 'ba-bank', '2026-12-10', 'ｺｳｻﾞﾌﾘｶｴ ｶｸｳﾌｱｲﾅﾝｽ', 19919, 0, NULL, 'unmatched', 'imp-bank-1');
+UPDATE bank_transactions SET import_id = 'imp-card-old' WHERE id IN ('bt1', 'bt2', 'bt3', 'bt4', 'bt5', 'bt6');
+UPDATE bank_transactions SET import_id = 'imp-bank-1' WHERE id IN ('bt7', 'bt8', 'bt9', 'bt11', 'bt12', 'bt13');
+
+-- 摘要の文字で絞った家事按分・車の維持費 (家事按分)。fa1 (事業専用割合 80% の車) があるので、車の案内が出る。
+--   va1: 租税公課の自動車税 / va3: 損害保険料の自動車保険 → 「車両費のほかの科目に入っている、車の維持費らしい支払い」に出る
+--   va2 (個人事業税)・va4 (火災保険) は車の支払いではない → 出ない
+--   al1: 地代家賃のうち「月極」を含む分だけ 80% (va5) / al2: 地代家賃の残り (va6) は 60% /
+--   al3: 長い文字で絞った按分 (当たる明細が無い。表の名前の欄が折り返すか)
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('va1', '2026-05-31', '自動車税 (架空県) 令和 8 年度', NULL),
+ ('va2', '2026-07-10', '個人事業税 第 1 期 (架空県)', NULL),
+ ('va3', '2026-06-20', '架空損害保険 自動車保険 (任意保険) 1 年分', NULL),
+ ('va4', '2026-06-25', '架空火災保険 事務所の火災保険', NULL),
+ ('va5', '2026-08-05', '架空パーキング 月極駐車場 8月分', NULL),
+ ('va6', '2026-08-31', '架空不動産 事務所家賃 8月分', NULL),
+ ('va7', '2026-09-15', '架空エネルギー 給油', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('va1a', 'va1', '601', '租税公課',   39500, 0, 'OUT', 0),    ('va1b', 'va1', '110', '普通預金', 0, 39500, 'OUT', 0),
+ ('va2a', 'va2', '601', '租税公課',   21000, 0, 'OUT', 0),    ('va2b', 'va2', '110', '普通預金', 0, 21000, 'OUT', 0),
+ ('va3a', 'va3', '608', '損害保険料', 84000, 0, 'EXM', 0),    ('va3b', 'va3', '110', '普通預金', 0, 84000, 'OUT', 0),
+ ('va4a', 'va4', '608', '損害保険料', 18000, 0, 'EXM', 0),    ('va4b', 'va4', '110', '普通預金', 0, 18000, 'OUT', 0),
+ ('va5a', 'va5', '616', '地代家賃',   16500, 0, 'P10', 1500), ('va5b', 'va5', '110', '普通預金', 0, 16500, 'OUT', 0),
+ ('va6a', 'va6', '616', '地代家賃',   88000, 0, 'P10', 8000), ('va6b', 'va6', '110', '普通預金', 0, 88000, 'OUT', 0),
+ ('va7a', 'va7', '623', '車両費',      7700, 0, 'P10', 700),  ('va7b', 'va7', '100', '現金',     0,  7700, 'OUT', 0);
+INSERT INTO biz_allocations (id, account_code, account_name, business_ratio, fiscal_year, match_text, created_at) VALUES
+ ('al1', '616', '地代家賃', 80, 2026, '月極', '2026-09-01 00:00:00'),
+ ('al2', '616', '地代家賃', 60, 2026, NULL, '2026-09-01 00:00:01'),
+ ('al3', '622', '支払手数料', 50, 2026, 'とても長い絞り込みの文字の例 (架空パーキング 千代田大手町第二駐車場 月極契約 管理費を含む)', '2026-09-01 00:00:02');
+
+-- 残価設定ローンの車 (固定資産台帳の「手放す → 返した」) と、2025 年に売った土地・建物 (確定申告の「土地・建物の譲渡」)。
+--   fa6: 2023-12 に残価設定ローンで買ったワゴン車 (持っている)。2026-01-01 の開始仕訳 (fj6) で、前の年までの残高と
+--     ローンの残り (長期借入金 1,800,000 円) を帳簿に入れてある → 「返した」を選ぶと、ローンの残高との見比べが出る
+--   fa7・fa8: 2015 年に取得して 2025-08-31 に売った事務所の建物と土地 (台帳だけ。長期の分離課税 → 案内だけ)
+INSERT INTO journals (id, date, description, receipt_id, is_adjustment) VALUES
+ ('fj6', '2026-01-01', '開始仕訳 (架空: 残価設定ローンで買ったワゴン車と、ローンの残り)', NULL, 0);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('fj6-d', 'fj6', '162', '車両運搬具', 2151875, 0, 'OUT', 0), ('fj6-c1', 'fj6', '241', '長期借入金', 0, 1800000, 'OUT', 0),
+ ('fj6-c2', 'fj6', '300', '元入金', 0, 351875, 'OUT', 0);
+INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquisition_cost, useful_life_years, depreciation_method,
+  business_ratio, status, disposed_at, disposal_kind, disposal_price, disposal_cost, disposal_buyer) VALUES
+ ('fa6', 'ワゴン車 (架空・残価設定ローン)', '162', '2023-12-10', 3300000, 6, 'straight_line', 100, 'active', NULL, NULL, 0, 0, NULL),
+ ('fa7', '事務所の建物 (架空・木造)', '160', '2015-04-01', 12000000, 22, 'straight_line', 100, 'sold', '2025-08-31', 'sale', 9000000, 297000,
+  '架空不動産 (架空県架空市千代田1-1-1)'),
+ ('fa8', '事務所の土地 (架空)', '164', '2015-04-01', 8000000, NULL, 'none', 100, 'sold', '2025-08-31', 'sale', 10000000, 330000,
+  '架空不動産 (架空県架空市千代田1-1-1)');
 
 COMMIT;

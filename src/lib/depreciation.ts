@@ -30,6 +30,28 @@ export function depreciableCost(asset: Pick<FixedAsset, "acquisition_cost" | "su
   return Math.max(0, Math.round(Number(asset.acquisition_cost) || 0)) - subsidyOf(asset);
 }
 
+/** 手放し方 (fixed_assets.disposal_kind) */
+export type DisposalKind = "sale" | "trade_in" | "scrap" | "return";
+
+/** 台帳の一覧・決算書に出す短い言い方 */
+export const DISPOSAL_KIND_SHORT: Record<DisposalKind, string> = {
+  sale: "売却",
+  trade_in: "下取り",
+  return: "返却",
+  scrap: "除却",
+};
+
+/** 代金 (下取りの額・ローンの返済に充てた額も) を受けて手放した = 譲渡。廃車・除却は譲渡ではない */
+export function isTransferKind(kind: string | null | undefined): kind is "sale" | "trade_in" | "return" {
+  return kind === "sale" || kind === "trade_in" || kind === "return";
+}
+
+/** 手放し方として台帳に入っている値を、知っている種類に直す (知らない値・空は売却として扱う) */
+export function disposalKindOf(asset: Pick<FixedAsset, "disposal_kind">): DisposalKind {
+  const k = asset.disposal_kind;
+  return k === "trade_in" || k === "scrap" || k === "return" ? k : "sale";
+}
+
 /**
  * "YYYY-MM-DD" を年・月に分解する。Date パースだと日付だけの文字列は UTC 解釈に
  * なり実行環境のタイムゾーン次第で月がずれるため、文字列から直接取り出す。

@@ -48,7 +48,8 @@ import { classifyAccountCode, loadAccountCategoryMap, type AccountCategoryMap } 
 import { getSettingStrict, setSetting } from "@/lib/app-settings";
 import { db } from "@/lib/localDb";
 import { TAX_CLASSES } from "@/lib/tax-classes";
-import { disposalYearMonth } from "@/lib/depreciation";
+import { disposalYearMonth, isTransferKind } from "@/lib/depreciation";
+import { allocationLineText, allocationMatcher, type AllocationRule } from "@/lib/allocations";
 import type { FixedAsset } from "@/types";
 
 /** 税率ごとの金額 (standard = 10% / reduced = 軽減 8%) */
@@ -737,13 +738,19 @@ interface AggregateLine {
   debit_amount: number | null;
   credit_amount: number | null;
   tax_code: string | null;
+  /**
+   * この明細に当たる家事按分 (帳簿に反映済みのもの) の、事業で使う割合 (0〜100)。
+   * 科目の一部だけの按分 (摘要の文字で絞った按分) は明細ごとに決まるので、明細に持たせる。
+   * 無い時は businessRatios (科目ごと) を使う
+   */
+  business_ratio?: number | null;
 }
 
 /**
  * 明細を税区分ごとに集計する (純関数)。
  *
  * @param businessRatios 家事按分を帳簿に反映した科目 → 事業で使う割合 (0〜100)。
- *   その科目の課税仕入は、事業の分だけを数える
+ *   その科目の課税仕入は、事業の分だけを数える (明細に business_ratio があれば、そちらを使う)
  * @param assetPurchases 固定資産を買った時の仕訳の id → 資産 (事業専用割合が 100% でないもの)。
  *   その仕訳の資産の科目の課税仕入は、事業で使う割合の分だけを数える (家事共用資産。消費税法基本通達 11-1-4)
  */
@@ -763,8 +770,10 @@ export function aggregateLines(
     if (!b) purchases.set(percent, (b = { standard: 0, reduced: 0 }));
     return b;
   };
-  /** 家事按分のある科目の課税仕入 (科目ごと・割合ごと・税率ごと) */
+  /** 家事按分のある明細の課税仕入 (科目と事業の割合ごと・控除できる割合ごと・税率ごと) */
   const shared = new Map<string, Map<number, RateAmounts>>();
+  /** shared のキー → 事業で使う割合 */
+  const sharedRatio = new Map<string, number>();
   /** 家事でも使う固定資産を買った時の課税仕入 (仕訳ごと・割合ごと・税率ごと) */
   const assetShared = new Map<string, Map<number, RateAmounts>>();
   const addShared = (map: Map<string, Map<number, RateAmounts>>, key: string, percent: number, rate: keyof RateAmounts, net: number) => {
@@ -843,8 +852,13 @@ export function aggregateLines(
       const purchase = line.journal_id ? assetPurchases.get(line.journal_id) : undefined;
       if (purchase && purchase.accountCode === line.account_code) {
         addShared(assetShared, line.journal_id as string, percent, rate, net);
-      } else if (businessRatios.has(line.account_code)) {
-        addShared(shared, line.account_code, percent, rate, net);
+      } else {
+        const ratio = line.business_ratio ?? businessRatios.get(line.account_code);
+        if (ratio !== undefined && ratio !== null) {
+          const key = `${line.account_code}\u0000${ratio}`;
+          sharedRatio.set(key, Number(ratio));
+          addShared(shared, key, percent, rate, net);
+        }
       }
     } else if (tc.kind === "exempt") {
       // 非課税は、売上 (受取利息・住宅の家賃収入など) と経費 (保険料・利子など) の両方に付く。
@@ -875,9 +889,9 @@ export function aggregateLines(
     return excludedTotal;
   };
 
-  // 家事按分のある科目は、事業の分だけを課税仕入にする
-  for (const [account, byPercent] of shared) {
-    excludePrivate(byPercent, Math.min(100, Math.max(0, Math.round(businessRatios.get(account) ?? 100))));
+  // 家事按分のある明細は、事業の分だけを課税仕入にする (科目と割合ごとに 1 回だけ端数処理)
+  for (const [key, byPercent] of shared) {
+    excludePrivate(byPercent, Math.min(100, Math.max(0, Math.round(sharedRatio.get(key) ?? 100))));
   }
 
   // 家事でも使う固定資産は、買った時の課税仕入のうち事業で使う割合の分だけを数える
@@ -915,7 +929,8 @@ export function addAssetSales(agg: ConsumptionAggregate, assets: FixedAsset[]): 
   for (const a of assets) {
     const disposal = disposalYearMonth(a);
     if (!disposal || disposal.year !== agg.year) continue;
-    if (a.disposal_kind !== "sale" && a.disposal_kind !== "trade_in") continue;
+    // 売った・下取り・ローン会社に返した (代物弁済) は、どれも資産の譲渡 (課税売上)。廃車・除却は譲渡ではない
+    if (!isTransferKind(a.disposal_kind)) continue;
     const price = Math.max(0, Math.round(Number(a.disposal_price) || 0));
     if (price === 0) continue;
     const ratio = Math.min(100, Math.max(0, Math.round(Number(a.business_ratio ?? 100))));
@@ -941,37 +956,46 @@ export function addAssetSales(agg: ConsumptionAggregate, assets: FixedAsset[]): 
 export async function aggregateConsumption(year: number): Promise<ConsumptionAggregate> {
   const { data: journalData, error: journalError } = await db
     .from("journals")
-    .select("id, date")
+    .select("id, date, description")
     .gte("date", `${year}-01-01`)
     .lte("date", `${year}-12-31`);
   if (journalError) throw journalError;
-  const journalRows = (journalData as { id: string; date: string }[] | null) ?? [];
+  const journalRows = (journalData as { id: string; date: string; description: string | null }[] | null) ?? [];
   const journalIds = journalRows.map((j) => j.id);
   const journalDate = new Map(journalRows.map((j) => [j.id, j.date]));
+  const journalDescription = new Map(journalRows.map((j) => [j.id, j.description ?? ""]));
+
+  // 家事按分: どの明細がどの按分に当たるかは、家事按分の計算 (allocations.ts) と同じ決め方にする。
+  // 事業の割合を掛けるのは、帳簿に反映済み (按分の仕訳がある) の按分だけ。未反映の按分は、所得の計算にもまだ効いていない
+  const { data: allocData, error: allocError } = await db
+    .from("biz_allocations")
+    .select("id, account_code, business_ratio, generated_journal_id, match_text, created_at")
+    .eq("fiscal_year", year);
+  if (allocError) throw allocError;
+  const ruleOf = allocationMatcher((allocData as AllocationRule[] | null) ?? []);
 
   const lines: AggregateLine[] = [];
   for (let i = 0; i < journalIds.length; i += CHUNK) {
     const { data, error } = await db
       .from("journal_lines")
-      .select("journal_id, account_code, debit_amount, credit_amount, tax_code")
+      .select("journal_id, account_code, debit_amount, credit_amount, tax_code, memo")
       .in("journal_id", journalIds.slice(i, i + CHUNK));
     if (error) throw error;
-    for (const l of (data as AggregateLine[] | null) ?? []) {
-      lines.push({ ...l, date: l.journal_id ? (journalDate.get(l.journal_id) ?? null) : null });
+    for (const l of (data as (AggregateLine & { memo?: string | null })[] | null) ?? []) {
+      const rule = ruleOf({
+        account_code: l.account_code,
+        text: allocationLineText(l.journal_id ? journalDescription.get(l.journal_id) : "", l.memo),
+      });
+      lines.push({
+        journal_id: l.journal_id,
+        account_code: l.account_code,
+        debit_amount: l.debit_amount,
+        credit_amount: l.credit_amount,
+        tax_code: l.tax_code,
+        date: l.journal_id ? (journalDate.get(l.journal_id) ?? null) : null,
+        business_ratio: rule?.generated_journal_id ? Number(rule.business_ratio) : null,
+      });
     }
-  }
-
-  // 家事按分: 帳簿に反映済み (按分の仕訳がある) の科目だけ。未反映の按分は、所得の計算にもまだ効いていない
-  const { data: allocData, error: allocError } = await db
-    .from("biz_allocations")
-    .select("account_code, business_ratio, generated_journal_id")
-    .eq("fiscal_year", year);
-  if (allocError) throw allocError;
-  const businessRatios = new Map<string, number>();
-  for (const a of (allocData as
-    | { account_code: string; business_ratio: number; generated_journal_id: string | null }[]
-    | null) ?? []) {
-    if (a.generated_journal_id) businessRatios.set(a.account_code, Number(a.business_ratio));
   }
 
   // 家事でも使う固定資産: 買った時の仕訳 (この年のもの) と結び付いていれば、事業で使う割合の分だけを数える
@@ -994,7 +1018,7 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
     }
   }
 
-  const agg = aggregateLines(year, lines, await loadAccountCategoryMap(), journalIds.length, businessRatios, assetPurchases);
+  const agg = aggregateLines(year, lines, await loadAccountCategoryMap(), journalIds.length, new Map(), assetPurchases);
   // この年に取得したのに、買った時の仕訳と結び付いていない資産 (全額が課税仕入に入っているかもしれない)
   for (const a of partial) {
     if (assetPurchases.has(a.purchase_journal_id ?? "")) continue;
@@ -1154,14 +1178,17 @@ export function aggregateNotes(agg: ConsumptionAggregate, method?: ConsumptionMe
       text: "課税売上の合計がマイナスです (返品・値引きが売上を上回っています)。0 円として計算しました。",
     });
   }
-  const privateUse = agg.privateUseExcluded.standard + agg.privateUseExcluded.reduced;
-  if (purchasesMatter && privateUse > 0) {
+  const linkedAssets = agg.partialUseAssets.filter((a) => a.linked && a.excluded > 0);
+  // privateUseExcluded には、家事でも使う固定資産の分も入っている。按分の注意書きには、家事按分の分だけを出す
+  // (固定資産の分は、すぐ下の注意書きに資産ごとに出す)
+  const allocatedPrivate =
+    agg.privateUseExcluded.standard + agg.privateUseExcluded.reduced - linkedAssets.reduce((t, a) => t + a.excluded, 0);
+  if (purchasesMatter && allocatedPrivate > 0) {
     notes.push({
       level: "info",
-      text: `家事按分で事業主貸へ振り替えた科目は、家事で使う分 (税込 ${privateUse.toLocaleString("ja-JP")} 円) を課税仕入から除いています。`,
+      text: `家事按分を帳簿に反映した経費は、家事で使う分 (税込 ${allocatedPrivate.toLocaleString("ja-JP")} 円) を課税仕入から除いています。`,
     });
   }
-  const linkedAssets = agg.partialUseAssets.filter((a) => a.linked && a.excluded > 0);
   if (purchasesMatter && linkedAssets.length > 0) {
     const names = linkedAssets
       .map((a) => `「${a.name}」(事業専用割合 ${a.businessRatio}%・家事の分 ${a.excluded.toLocaleString("ja-JP")} 円)`)

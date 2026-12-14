@@ -1,12 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { installTestDb, type TestDb } from "@/test-stubs/test-db";
 import {
+  cannotBeCardSettlementText,
+  findSettlementEvidence,
   findSettlementsBookedAsExpense,
+  indexCardUsage,
+  loadImportSettlements,
+  loadSettlementEvidence,
   looksLikeCardSettlement,
   looksLikeCardSettlementText,
+  matchStatementUnit,
   normalizeStatementText,
+  settlementEvidenceText,
+  type CardStatementUnit,
+  type CardUsageRow,
 } from "@/lib/card-settlement";
-import { importBankTransactions, journalizeBankTransaction } from "@/lib/bank-journal";
+import { importBankTransactions, journalizeBankTransaction, loadStatementImports } from "@/lib/bank-journal";
 import { reassignLines, undoLastReassign } from "@/lib/account-reassign";
 import type { ParsedTransaction } from "@/lib/csv-import";
 import type { BankTransaction } from "@/types";
@@ -19,6 +28,11 @@ describe("カードの引き落としの見分け (摘要の文字)", () => {
     expect(normalizeStatementText("クレジット")).toBe(normalizeStatementText("ｸﾚｼﾞﾂﾄ"));
   });
 
+  it("濁点・半濁点を 1 文字として書く銀行の摘要 (「ト゛」「ヒ゜」) も、前の文字と 1 つにする", () => {
+    expect(normalizeStatementText("ラクテンカ－ト゛サ－ヒ゛ス")).toBe("ラクテンカードサービス");
+    expect(normalizeStatementText("ヘ゜イヘ゜イ")).toBe("ペイペイ");
+  });
+
   it.each([
     "ﾐﾂｲｽﾐﾄﾓｶ-ﾄﾞ",
     "ラクテンカードサービス",
@@ -29,6 +43,14 @@ describe("カードの引き落としの見分け (摘要の文字)", () => {
     "ｵﾘｺ",
     "イオンカード",
     "ﾋﾞﾕｰｶｰﾄﾞ",
+    // 実際の明細の書き方 (会社の名前は一般のもの)
+    "ラクテンカ－ト゛サ－ヒ゛ス",
+    "ミツイスミトモカード（カ",
+    "カ)ビユ-カ-ド",
+    "口座振替３ ＧＰマ－ケテイング",
+    "ｼﾞｴ-ｼ-ﾋﾞ-",
+    "アメリカン・エキスプレス",
+    "自払 ｶｸｳｶｰﾄﾞ",
   ])("引き落とし: %s", (d) => {
     expect(looksLikeCardSettlementText(d)).toBe(true);
   });
@@ -47,9 +69,19 @@ describe("カードの引き落としの見分け (摘要の文字)", () => {
     "カードローン返済",
     "振込 カ)サンプル",
     "電気料金 4月分",
+    "口座振替３ カクウデンリヨク",
     "",
   ])("引き落としではない: %s", (d) => {
     expect(looksLikeCardSettlementText(d)).toBe(false);
+  });
+
+  it("摘要から、カードの引き落としではないと分かるもの (金額が同じでも候補にしない)", () => {
+    for (const d of ["Vデビット アマゾン", "カード ATM", "振込 カ)サンプル", "カードローン返済", "ｶｰﾄﾞ ｾﾌﾞﾝｷﾞﾝｺｳ"]) {
+      expect(cannotBeCardSettlementText(d)).toBe(true);
+    }
+    for (const d of ["口座振替３ ＧＰマ－ケテイング", "自払", "電気料金 4月分", ""]) {
+      expect(cannotBeCardSettlementText(d)).toBe(false);
+    }
   });
 
   it("銀行口座から出ていった明細だけ (入金・カードの明細は対象外)", () => {
@@ -165,5 +197,247 @@ describe("カードの引き落としの仕訳 (DB)", () => {
     expect((await findSettlementsBookedAsExpense()).map((f) => f.journalId)).toEqual(["m1", "m5"]);
     await reassignLines({ lineIds: found[0].lineIds, toCode: "210" });
     expect((await findSettlementsBookedAsExpense()).map((f) => f.journalId)).toEqual(["m5"]);
+  });
+});
+
+describe("金額で突き合わせる (カードの請求額 ↔ 銀行口座からの引き落とし) — 純関数", () => {
+  const unit = (over: Partial<CardStatementUnit> = {}): CardStatementUnit => ({
+    importId: "imp-1",
+    cardAccountId: "card",
+    cardAccountName: "事業用カード",
+    dateFrom: "2026-03-01",
+    dateTo: "2026-03-31",
+    count: 12,
+    netTotal: 52_300,
+    statementTotal: null,
+    paymentDate: null,
+    ...over,
+  });
+  const usage = (rows: [string, number][], card = "card"): CardUsageRow[] =>
+    rows.map(([date, signed]) => ({
+      cardAccountId: card,
+      cardAccountName: card === "card" ? "事業用カード" : "もう 1 枚のカード",
+      date,
+      amount: Math.abs(signed),
+      is_income: signed < 0,
+    }));
+  const none = indexCardUsage([]);
+
+  it("取り込んだ明細の利用の合計と同じ金額で、最後の利用日の翌日〜75 日後の出金", () => {
+    const u = unit();
+    expect(matchStatementUnit({ date: "2026-04-27", amount: 52_300 }, u)).toBe("import");
+    expect(matchStatementUnit({ date: "2026-04-01", amount: 52_300 }, u)).toBe("import");
+    expect(matchStatementUnit({ date: "2026-06-14", amount: 52_300 }, u)).toBe("import"); // 75 日後
+    expect(matchStatementUnit({ date: "2026-03-31", amount: 52_300 }, u)).toBeNull(); // 利用の期間の中
+    expect(matchStatementUnit({ date: "2026-06-15", amount: 52_300 }, u)).toBeNull(); // 76 日後
+    expect(matchStatementUnit({ date: "2026-04-27", amount: 52_301 }, u)).toBeNull();
+    expect(matchStatementUnit({ date: "2026-04-27", amount: 0 }, unit({ netTotal: 0 }))).toBeNull();
+  });
+
+  it("請求額が分かる明細は、請求額と比べる (分割払いで、利用の合計と違う)。支払日が分かる時は、その 3 日前〜10 日後", () => {
+    const u = unit({ netTotal: 100_000, statementTotal: 36_240, paymentDate: "2026-04-27" });
+    expect(matchStatementUnit({ date: "2026-04-27", amount: 36_240 }, u)).toBe("statement_total");
+    expect(matchStatementUnit({ date: "2026-04-24", amount: 36_240 }, u)).toBe("statement_total");
+    expect(matchStatementUnit({ date: "2026-05-07", amount: 36_240 }, u)).toBe("statement_total"); // 連休の後
+    expect(matchStatementUnit({ date: "2026-04-23", amount: 36_240 }, u)).toBeNull();
+    expect(matchStatementUnit({ date: "2026-05-08", amount: 36_240 }, u)).toBeNull();
+    // 利用の合計と同じ金額でも根拠にする (一括払いだけの月は、請求額と同じ)
+    expect(matchStatementUnit({ date: "2026-04-27", amount: 100_000 }, u)).toBe("import");
+  });
+
+  it("根拠: 請求額と同じ明細を、利用の合計と同じ明細より先に。同じ順位なら利用日が新しい方", () => {
+    const march = unit({ importId: "mar", netTotal: 30_000 });
+    const april = unit({ importId: "apr", dateFrom: "2026-04-01", dateTo: "2026-04-30", netTotal: 30_000 });
+    const stated = unit({ importId: "st", dateFrom: "2026-02-01", dateTo: "2026-04-10", netTotal: 99_999, statementTotal: 30_000 });
+    expect(findSettlementEvidence({ date: "2026-05-27", amount: 30_000 }, [march, april], none)).toMatchObject({
+      basis: "import",
+      importId: "apr",
+      from: "2026-04-01",
+      to: "2026-04-30",
+      count: 12,
+      total: 30_000,
+    });
+    expect(findSettlementEvidence({ date: "2026-05-27", amount: 30_000 }, [march, april, stated], none)).toMatchObject({
+      basis: "statement_total",
+      importId: "st",
+    });
+    expect(findSettlementEvidence({ date: "2026-05-27", amount: 30_001 }, [march, april, stated], none)).toBeNull();
+  });
+
+  it("明細を月ごとに取り込んでいない時: 締め日で区切った 1 か月の利用の合計と同じ金額 (月末締め・翌月 27 日払い)", () => {
+    const rows = usage([
+      ["2026-02-27", 9_999],
+      ["2026-03-03", 12_000],
+      ["2026-03-15", 3_300],
+      ["2026-03-20", -1_100], // 返金
+      ["2026-03-31", 8_800],
+      ["2026-04-02", 7_000],
+    ]);
+    const found = findSettlementEvidence({ date: "2026-04-27", amount: 23_000 }, [], indexCardUsage(rows));
+    expect(found).toEqual({
+      cardAccountId: "card",
+      cardAccountName: "事業用カード",
+      basis: "period",
+      importId: null,
+      from: "2026-03-03",
+      to: "2026-03-31",
+      count: 4,
+      total: 23_000,
+    });
+    expect(settlementEvidenceText(found!)).toBe(
+      "カード「事業用カード」の 2026-03-03〜2026-03-31 の利用 4 件の合計 23,000 円と同じ金額です。",
+    );
+  });
+
+  it("締め日が月の途中の会社 (15 日締め・翌月 10 日払い) でも、区切って合う期間があれば見つける", () => {
+    const rows = usage([
+      ["2026-03-10", 5_000], // 前の期間
+      ["2026-03-16", 12_000],
+      ["2026-03-30", 3_300],
+      ["2026-04-15", 8_800],
+      ["2026-04-16", 7_000], // 次の期間
+    ]);
+    expect(findSettlementEvidence({ date: "2026-05-11", amount: 24_100 }, [], indexCardUsage(rows))).toMatchObject({
+      basis: "period",
+      from: "2026-03-16",
+      to: "2026-04-15",
+      count: 3,
+    });
+  });
+
+  it("1 件だけの期間・締めてから 10 日未満の出金・66 日より後の出金は、根拠にしない", () => {
+    expect(findSettlementEvidence({ date: "2026-04-27", amount: 3_000 }, [], indexCardUsage(usage([["2026-03-10", 3_000]])))).toBeNull();
+    const two = indexCardUsage(usage([["2026-03-10", 3_000], ["2026-03-12", 2_000]]));
+    expect(findSettlementEvidence({ date: "2026-03-20", amount: 5_000 }, [], two)).toBeNull(); // 8 日後
+    expect(findSettlementEvidence({ date: "2026-03-22", amount: 5_000 }, [], two)).toMatchObject({ basis: "period", count: 2 });
+    expect(findSettlementEvidence({ date: "2026-05-16", amount: 5_000 }, [], two)).toMatchObject({ basis: "period" });
+    expect(findSettlementEvidence({ date: "2026-06-20", amount: 5_000 }, [], two)).toBeNull();
+  });
+
+  it("カードが 2 枚ある時は、合う方のカードを根拠にする", () => {
+    const rows = [
+      ...usage([["2026-03-05", 1_000], ["2026-03-06", 2_000]]),
+      ...usage([["2026-03-05", 4_000], ["2026-03-06", 5_000]], "card2"),
+    ];
+    expect(findSettlementEvidence({ date: "2026-04-10", amount: 9_000 }, [], indexCardUsage(rows))).toMatchObject({
+      cardAccountId: "card2",
+      cardAccountName: "もう 1 枚のカード",
+      total: 9_000,
+    });
+  });
+
+  it("根拠の文", () => {
+    const base = { cardAccountId: "card", cardAccountName: "事業用カード", importId: "i", from: "2026-03-01", to: "2026-03-31", count: 12, total: 52_300 };
+    expect(settlementEvidenceText({ ...base, basis: "statement_total" })).toBe(
+      "カード「事業用カード」の明細 (2026-03-01〜2026-03-31 の利用 12 件) の今回の請求額 52,300 円と同じ金額です。",
+    );
+    expect(settlementEvidenceText({ ...base, basis: "import", from: "2026-03-31" })).toBe(
+      "カード「事業用カード」の明細 (2026-03-31 の利用 12 件) の合計 52,300 円と同じ金額です。",
+    );
+  });
+});
+
+describe("金額で突き合わせる (DB)", () => {
+  let t: TestDb;
+  beforeEach(() => {
+    t = installTestDb();
+    t.raw.exec(
+      `INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES
+         ('bank', '事業用口座', 'サンプル銀行', 'bank'),
+         ('card', '事業用カード', 'サンプルカード', 'credit_card')`,
+    );
+  });
+  afterEach(() => t.close());
+  const bankRows = () => t.all<BankTransaction>("SELECT * FROM bank_transactions WHERE bank_account_id = 'bank' ORDER BY date, description");
+
+  it("摘要から読めない引き落としを、カードの明細の合計と同じ金額で見つける。同じ金額でも ATM・デビット・入金は候補にしない", async () => {
+    await importBankTransactions("card", [
+      parsed("2026-03-03", "架空の文具店", 12_000),
+      parsed("2026-03-15", "架空のクラウド", 3_300),
+      parsed("2026-03-31", "架空の本屋", 8_800),
+    ]);
+    await importBankTransactions("bank", [
+      parsed("2026-04-27", "口座振替３ カクウフアイナンス", 24_100),
+      parsed("2026-04-27", "カード ATM", 24_100),
+      parsed("2026-04-28", "Vデビット カクウストア", 24_100),
+      parsed("2026-04-28", "振込 カ）カクウ", 24_100, { is_income: true }),
+      parsed("2026-04-30", "電気料金", 8_800),
+    ]);
+    const evidence = await loadSettlementEvidence(bankRows());
+    const byText = new Map(bankRows().map((r) => [r.id, r.description]));
+    expect([...evidence.keys()].map((id) => byText.get(id))).toEqual(["口座振替３ カクウフアイナンス"]);
+    expect([...evidence.values()][0]).toMatchObject({
+      cardAccountId: "card",
+      cardAccountName: "事業用カード",
+      basis: "import",
+      from: "2026-03-03",
+      to: "2026-03-31",
+      count: 3,
+      total: 24_100,
+    });
+  });
+
+  it("カードの明細に書かれていた請求額・支払日で突き合わせる (分割払い)", async () => {
+    await importBankTransactions(
+      "card",
+      [parsed("2026-03-03", "架空の家電店", 48_000), parsed("2026-03-15", "架空のクラウド", 3_300)],
+      { statementTotal: 19_540, paymentDate: "2026-04-27" },
+    );
+    await importBankTransactions("bank", [
+      parsed("2026-04-27", "口座振替３ カクウフアイナンス", 19_540),
+      parsed("2026-05-27", "口座振替３ カクウフアイナンス", 19_540), // 次の月の同じ金額は、支払日から離れている
+    ]);
+    const evidence = await loadSettlementEvidence(bankRows());
+    expect(evidence.size).toBe(1);
+    expect(evidence.get(bankRows()[0].id)).toMatchObject({ basis: "statement_total", total: 19_540, count: 2 });
+  });
+
+  it("取り込みの記録が無い明細 (この機能の前に取り込んだ) でも、締め日で区切った合計で見つける。除外した明細も請求に数える", async () => {
+    await importBankTransactions("card", [
+      parsed("2026-03-03", "架空の文具店", 12_000),
+      parsed("2026-03-15", "家事の買い物", 3_300),
+      parsed("2026-03-31", "架空の本屋", 8_800),
+    ]);
+    t.raw.exec("UPDATE bank_transactions SET import_id = NULL; DELETE FROM bank_statement_imports");
+    t.raw.exec("UPDATE bank_transactions SET status = 'ignored' WHERE description = '家事の買い物'");
+    await importBankTransactions("bank", [parsed("2026-04-27", "口座振替３ カクウフアイナンス", 24_100)]);
+    const evidence = await loadSettlementEvidence(bankRows());
+    expect([...evidence.values()]).toEqual([
+      expect.objectContaining({ basis: "period", importId: null, from: "2026-03-03", to: "2026-03-31", count: 3, total: 24_100 }),
+    ]);
+  });
+
+  it("カードの口座が無い・出金が無い時は、何も返さない", async () => {
+    t.raw.exec("DELETE FROM bank_accounts WHERE id = 'card'");
+    await importBankTransactions("bank", [parsed("2026-04-27", "口座振替", 24_100)]);
+    expect((await loadSettlementEvidence(bankRows())).size).toBe(0);
+    expect((await loadSettlementEvidence([])).size).toBe(0);
+  });
+
+  it("カードの明細の側から: 取り込みごとに、同じ金額の引き落としが銀行の明細にあるかを探す", async () => {
+    const march = await importBankTransactions("card", [parsed("2026-03-03", "架空の文具店", 12_000), parsed("2026-03-31", "架空の本屋", 8_800)]);
+    const april = await importBankTransactions("card", [parsed("2026-04-05", "架空のクラウド", 3_300)]);
+    const may = await importBankTransactions("card", [parsed("2026-05-05", "架空のクラウド", 3_300)], { statementTotal: 3_300, paymentDate: "2026-06-29" });
+    await importBankTransactions("bank", [
+      parsed("2026-04-27", "口座振替３ カクウフアイナンス", 20_800),
+      parsed("2026-05-27", "口座振替３ カクウフアイナンス", 3_000), // 4 月分とは金額が違う
+      parsed("2026-05-28", "電気料金", 8_800),
+    ]);
+    const imports = await loadStatementImports("card");
+    const result = await loadImportSettlements(imports, "事業用カード");
+    expect(result.get(march.importId!)).toMatchObject({
+      match: { accountName: "事業用口座", basis: "import", tx: { date: "2026-04-27", amount: 20_800 } },
+    });
+    // 4 月分 (最後の利用日 4/5 → 4/6〜6/19 の出金 3 件): 銀行の明細は取り込んであるが、同じ金額の出金が無い
+    expect(result.get(april.importId!)).toEqual({ match: null, withdrawalsInWindow: 3 });
+    // 5 月分: 支払日の前後の銀行の明細を、まだ取り込んでいない
+    expect(result.get(may.importId!)).toEqual({ match: null, withdrawalsInWindow: 0 });
+  });
+
+  it("銀行の口座が無い時は、何も返さない", async () => {
+    const r = await importBankTransactions("card", [parsed("2026-03-03", "架空の文具店", 12_000)]);
+    t.raw.exec("DELETE FROM bank_accounts WHERE id = 'bank'");
+    expect((await loadImportSettlements(await loadStatementImports("card"), "事業用カード")).size).toBe(0);
+    expect(r.importId).not.toBeNull();
   });
 });

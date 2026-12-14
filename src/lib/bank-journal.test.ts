@@ -7,10 +7,13 @@ import {
   looksLikeSubsidyText,
   importBankTransactions,
   journalizeBankTransaction,
+  loadStatementImports,
   ruleTextFromDescription,
+  matchStatementRows,
   selectNewTransactions,
   suggestJournalChoice,
   taxCodeForBankChoice,
+  undoStatementImport,
 } from "@/lib/bank-journal";
 import type { ParsedTransaction } from "@/lib/csv-import";
 import type { BankTransaction } from "@/types";
@@ -57,6 +60,39 @@ describe("selectNewTransactions — 取込済みの明細を飛ばす", () => {
     ]);
     expect(fresh).toEqual([]);
   });
+  it("残高のある行は、日付・金額・向き・残高で比べる (摘要の書き方が変わっても、二重に取り込まない)", () => {
+    const existing = [
+      { id: "a", date: "2025-04-27", description: "口座振替３", amount: 59_260, is_income: false, balance_after: 320_740 },
+      { id: "b", date: "2025-04-28", description: "カ－ド", amount: 10_000, is_income: false, balance_after: 310_740 },
+    ];
+    const csv = [
+      parsed("2025-04-27", "口座振替３ カクウカ－ドサ－ビス", 59_260, { balance_after: 320_740 }),
+      parsed("2025-04-28", "カ－ド", 10_000, { balance_after: 310_740 }),
+      // 同じ日・同じ摘要・同じ金額でも、残高が違えば別の明細 (ATM で 2 回引き出した)
+      parsed("2025-04-28", "カ－ド", 10_000, { balance_after: 300_740 }),
+    ];
+    const r = matchStatementRows(csv, existing);
+    expect(r.fresh.map((t) => t.balance_after)).toEqual([300_740]);
+    // 摘要が「いまの摘要 + 続き」になった明細は、摘要を新しい方に直す
+    expect(r.refresh).toEqual([{ id: "a", description: "口座振替３ カクウカ－ドサ－ビス" }]);
+  });
+  it("向き・金額・残高のどれかが違えば、別の明細", () => {
+    const existing = [{ date: "2025-04-01", description: "振込", amount: 1_000, is_income: false, balance_after: 9_000 }];
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_000, { is_income: true, balance_after: 9_000 })], existing)).toHaveLength(1);
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_001, { balance_after: 9_000 })], existing)).toHaveLength(1);
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_000, { balance_after: 8_000 })], existing)).toHaveLength(1);
+    expect(selectNewTransactions([parsed("2025-04-02", "振込", 1_000, { balance_after: 9_000 })], existing)).toHaveLength(1);
+  });
+  it("どちらかに残高が無い時は、日付・摘要・金額・向きで比べる (残高の列が無い CSV で取り込み直した)", () => {
+    const withBalance = [{ date: "2025-04-01", description: "振込", amount: 1_000, is_income: false, balance_after: 9_000 }];
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_000)], withBalance)).toEqual([]);
+    const withoutBalance = [{ date: "2025-04-01", description: "振込", amount: 1_000, is_income: false, balance_after: null }];
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_000, { balance_after: 9_000 })], withoutBalance)).toEqual([]);
+    // 摘要が違えば別の明細 (残高で確かめられないので、摘要を見る)
+    expect(selectNewTransactions([parsed("2025-04-01", "振込 カ）カクウ", 1_000)], withBalance)).toHaveLength(1);
+    // 件数で比べる: 取込済み 1 件に、CSV の 2 件
+    expect(selectNewTransactions([parsed("2025-04-01", "振込", 1_000), parsed("2025-04-01", "振込", 1_000)], withBalance)).toHaveLength(1);
+  });
 });
 
 describe("明細の取り込み・仕訳化 (DB)", () => {
@@ -85,15 +121,121 @@ describe("明細の取り込み・仕訳化 (DB)", () => {
       parsed("2025-04-01", "コンビニ", 500),
       parsed("2025-04-02", "電車", 300),
     ];
-    expect(await importBankTransactions("bank", csv)).toEqual({ added: 3, skipped: 0 });
-    expect(await importBankTransactions("bank", csv)).toEqual({ added: 0, skipped: 3 });
+    expect(await importBankTransactions("bank", csv)).toMatchObject({ added: 3, skipped: 0 });
+    expect(await importBankTransactions("bank", csv)).toEqual({ added: 0, skipped: 3, importId: null, updated: 0 });
     // 期間が重なる次の CSV: 新しい 1 件だけ入る
     expect(
       await importBankTransactions("bank", [...csv, parsed("2025-04-03", "書籍", 1980)]),
-    ).toEqual({ added: 1, skipped: 3 });
+    ).toMatchObject({ added: 1, skipped: 3 });
     expect(txRows()).toHaveLength(4);
     // 別の口座は別物
-    expect(await importBankTransactions("card", csv)).toEqual({ added: 3, skipped: 0 });
+    expect(await importBankTransactions("card", csv)).toMatchObject({ added: 3, skipped: 0 });
+  });
+
+  it("摘要の続きの列を読むようになった CSV を取り込み直すと、取込済みの明細の摘要を直す (二重には入れない)", async () => {
+    await importBankTransactions("bank", [
+      parsed("2025-04-27", "口座振替３", 59_260, { balance_after: 320_740 }),
+      parsed("2025-04-28", "カ－ド", 10_000, { balance_after: 310_740 }),
+    ]);
+    const again = await importBankTransactions("bank", [
+      parsed("2025-04-27", "口座振替３ カクウカ－ドサ－ビス", 59_260, { balance_after: 320_740 }),
+      parsed("2025-04-28", "カ－ド", 10_000, { balance_after: 310_740 }),
+      parsed("2025-04-10", "振込９ カ）カクウシヨウジ", 110_000, { is_income: true, balance_after: 380_000 }),
+    ]);
+    expect(again).toMatchObject({ added: 1, skipped: 2, updated: 1 });
+    expect(txRows().map((r) => [r.date, r.description, r.amount])).toEqual([
+      ["2025-04-10", "振込９ カ）カクウシヨウジ", 110_000],
+      ["2025-04-27", "口座振替３ カクウカ－ドサ－ビス", 59_260],
+      ["2025-04-28", "カ－ド", 10_000],
+    ]);
+  });
+
+  it("取り込みごとに記録を残す (件数・期間・合計・CSV の名前)。1 件も入らなかった取り込みは残さない", async () => {
+    const csv = [
+      parsed("2025-04-03", "書籍", 1_980),
+      parsed("2025-04-01", "コンビニ", 500),
+      parsed("2025-04-02", "売上入金", 30_000, { is_income: true }),
+    ];
+    const first = await importBankTransactions("bank", csv, { fileName: "架空の明細.csv", formatName: "サンプル銀行" });
+    expect(first.importId).toBeTruthy();
+    expect(await importBankTransactions("bank", csv, { fileName: "架空の明細.csv" })).toEqual({ added: 0, skipped: 3, importId: null, updated: 0 });
+    // 期間が重なる CSV: 新しい 1 件だけが、2 つ目の取り込みに入る
+    const second = await importBankTransactions("bank", [...csv, parsed("2025-04-04", "電車", 300)], { fileName: "架空の明細 (2).csv" });
+
+    const imports = await loadStatementImports("bank");
+    expect(imports.map((m) => m.id).sort()).toEqual([first.importId, second.importId].sort());
+    expect(imports.find((m) => m.id === first.importId)).toMatchObject({
+      file_name: "架空の明細.csv",
+      format_name: "サンプル銀行",
+      row_count: 3,
+      added_count: 3,
+      date_from: "2025-04-01",
+      date_to: "2025-04-03",
+      total_out: 2_480,
+      total_in: 30_000,
+      statement_total: null,
+      payment_date: null,
+      remaining: 3,
+      handled: 0,
+    });
+    expect(imports.find((m) => m.id === second.importId)).toMatchObject({ row_count: 4, added_count: 1, remaining: 1, handled: 0 });
+    expect(t.all("SELECT import_id FROM bank_transactions WHERE description = '電車'")).toEqual([{ import_id: second.importId }]);
+    // ほかの口座の記録は出ない
+    expect(await loadStatementImports("card")).toEqual([]);
+  });
+
+  it("カードの明細の合計・支払日を記録に残す", async () => {
+    const r = await importBankTransactions("card", [parsed("2025-04-01", "架空ストア", 12_000)], {
+      formatName: "サンプルカード",
+      statementTotal: 12_000,
+      paymentDate: "2025-05-27",
+    });
+    expect((await loadStatementImports("card"))[0]).toMatchObject({ id: r.importId, statement_total: 12_000, payment_date: "2025-05-27" });
+  });
+
+  it("取り込みを取り消す: その取り込みで入った、まだ何もしていない明細だけを消す", async () => {
+    const before = await importBankTransactions("bank", [parsed("2025-03-31", "前の取り込み", 100)]);
+    const csv = [
+      parsed("2025-04-01", "コンビニ", 500),
+      parsed("2025-04-02", "電車", 1_100, { suggested_account_name: "旅費交通費" }),
+      parsed("2025-04-03", "除外する明細", 300),
+    ];
+    const { importId } = await importBankTransactions("bank", csv);
+    await t.raw.exec("UPDATE bank_transactions SET status = 'ignored' WHERE description = '除外する明細'");
+
+    expect(await undoStatementImport(importId!)).toEqual({ removed: 3, kept: 0 });
+    expect(txRows().map((r) => r.description)).toEqual(["前の取り込み"]);
+    // 記録も消える (前の取り込みは残る)
+    expect((await loadStatementImports("bank")).map((m) => m.id)).toEqual([before.importId]);
+    // 同じ CSV をもう一度取り込める
+    expect(await importBankTransactions("bank", csv)).toMatchObject({ added: 3, skipped: 0 });
+  });
+
+  it("取り込みを取り消しても、仕訳にした明細は残す (記録も残り、残りの件数が分かる)", async () => {
+    const { importId } = await importBankTransactions("bank", [
+      parsed("2025-04-01", "コンビニ", 500),
+      parsed("2025-04-02", "電車", 1_100, { suggested_account_name: "旅費交通費" }),
+    ]);
+    const tx = txRows().find((r) => r.description === "電車")!;
+    const journalId = await journalizeBankTransaction(tx, { account_type: "bank" });
+
+    expect(await undoStatementImport(importId!)).toEqual({ removed: 1, kept: 1 });
+    expect(txRows()).toMatchObject([{ description: "電車", status: "matched", journal_id: journalId }]);
+    expect(t.scalar("SELECT COUNT(*) FROM journals")).toBe(1);
+    expect(await loadStatementImports("bank")).toMatchObject([{ id: importId, added_count: 2, remaining: 1, handled: 1 }]);
+    // もう一度取り消しても、何も消えない
+    expect(await undoStatementImport(importId!)).toEqual({ removed: 0, kept: 1 });
+  });
+
+  it("この機能の前に取り込んだ明細 (import_id が無い) は、どの取り込みにも数えない", async () => {
+    t.raw.exec(
+      "INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, status) VALUES ('old', 'bank', '2025-01-05', '前からある明細', 800, 0, 'unmatched')",
+    );
+    expect(await loadStatementImports("bank")).toEqual([]);
+    const { importId } = await importBankTransactions("bank", [parsed("2025-01-05", "前からある明細", 800), parsed("2025-01-06", "新しい明細", 900)]);
+    expect(await loadStatementImports("bank")).toMatchObject([{ id: importId, row_count: 2, added_count: 1, remaining: 1 }]);
+    await undoStatementImport(importId!);
+    expect(txRows().map((r) => r.id)).toEqual(["old"]);
   });
 
   it("出金: 経費 / 普通預金。消費税は税区分に従う", async () => {

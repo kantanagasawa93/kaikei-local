@@ -16,8 +16,10 @@ import {
   ASSET_ACCOUNT_CODES,
   DISPOSAL_COST_PAID_LABEL,
   DISPOSAL_KIND_LABEL,
+  DISPOSAL_KIND_SHORT,
   DISPOSAL_RECEIVE_LABEL,
   EXPENSE_RULE_LABEL,
+  SETTLEMENT_PAID_LABEL,
   LUMP_SUM_LIMIT,
   SMALL_BUSINESS_ANNUAL_CAP,
   USEFUL_LIFE_PRESETS,
@@ -28,11 +30,13 @@ import {
   createSubsidyJournal,
   depreciableCost,
   depreciationPlan,
+  disposalKindOf,
   disposalProblem,
   disposeFixedAsset,
   findPurchaseJournalCandidates,
   findStalePostings,
   fixedAssetInputProblem,
+  loadLoanBalance,
   planDisposal,
   postDepreciation,
   privateTransferPartOf,
@@ -51,6 +55,7 @@ import {
   type DisposalReceiveTo,
   type FixedAssetInput,
   type PurchaseJournalCandidate,
+  type SettlementPaidFrom,
 } from "@/lib/fixed-assets";
 import { createJournal } from "@/lib/journal-save";
 import { extractTaxFromIncluded } from "@/lib/tax-classes";
@@ -188,6 +193,10 @@ interface DisposalForm {
   privateTaxable: boolean;
   /** 売った相手・下取りに出した店 (譲渡所得の内訳書に書く) */
   buyer: string;
+  /** 返した時 (残価設定ローン): 据え置いた額・追加で払った精算金と、その払い方 */
+  residual: string;
+  settlement: string;
+  settlementPaidFrom: SettlementPaidFrom;
 }
 
 const emptyDisposalForm = (): DisposalForm => ({
@@ -199,9 +208,18 @@ const emptyDisposalForm = (): DisposalForm => ({
   costPaidFrom: "deducted",
   privateTaxable: false,
   buyer: "",
+  residual: "",
+  settlement: "",
+  settlementPaidFrom: "110",
 });
 
 const yen = (v: number) => v.toLocaleString("ja-JP");
+
+/** 「返した (残価設定ローン)」のように、かっこで終わる言葉に補足を足す (かっこを 2 つ並べない) */
+function withDetail(label: string, detail: string | null): string {
+  if (!detail) return label;
+  return label.endsWith(")") ? `${label.slice(0, -1)}・${detail})` : `${label} (${detail})`;
+}
 
 export default function FixedAssetsPage() {
   const [assets, setAssets] = useState<FixedAsset[]>([]);
@@ -222,6 +240,8 @@ export default function FixedAssetsPage() {
   const [disposing, setDisposing] = useState<FixedAsset | null>(null);
   const [disposalForm, setDisposalForm] = useState<DisposalForm>(emptyDisposalForm);
   const [disposingBusy, setDisposingBusy] = useState(false);
+  /** 長期借入金の帳簿の残高 (ローンの返済に充てる・返す時に、残高と照らす)。読めない時は null */
+  const [loanBalance, setLoanBalance] = useState<number | null>(null);
 
   const load = useCallback(async () => {
     const [{ data: assetRows }, { data: recordRows }] = await Promise.all([
@@ -411,16 +431,30 @@ export default function FixedAssetsPage() {
   function openDispose(a: FixedAsset) {
     setDisposalForm(emptyDisposalForm());
     setDisposing(a);
+    setLoanBalance(null);
+    loadLoanBalance()
+      .then(setLoanBalance)
+      .catch(() => setLoanBalance(null));
   }
 
   const disposalInput: DisposalInput = {
     kind: disposalForm.kind,
     date: disposalForm.date,
-    price: disposalForm.kind === "scrap" ? 0 : disposalForm.price.trim() === "" ? NaN : num(disposalForm.price),
+    price:
+      disposalForm.kind === "scrap" || disposalForm.kind === "return"
+        ? 0
+        : disposalForm.price.trim() === ""
+          ? NaN
+          : num(disposalForm.price),
     // 下取りは未収入金で受けるので、受け取った所は使わない
     receiveTo: disposalForm.kind === "sale" ? disposalForm.receiveTo : undefined,
     cost: disposalForm.kind === "scrap" ? 0 : num(disposalForm.cost),
-    costPaidFrom: disposalForm.costPaidFrom,
+    // 返した時は受け取る代金が無いので、「代金から差し引かれた」は選べない
+    costPaidFrom:
+      disposalForm.kind === "return" && disposalForm.costPaidFrom === "deducted" ? "110" : disposalForm.costPaidFrom,
+    residual: disposalForm.kind === "return" ? (disposalForm.residual.trim() === "" ? NaN : num(disposalForm.residual)) : undefined,
+    settlement: disposalForm.kind === "return" ? num(disposalForm.settlement) : undefined,
+    settlementPaidFrom: disposalForm.settlementPaidFrom,
     privateTaxable: disposalForm.kind !== "scrap" && disposalForm.privateTaxable,
     buyer: disposalForm.kind === "scrap" ? "" : disposalForm.buyer.trim(),
   };
@@ -666,7 +700,7 @@ export default function FixedAssetsPage() {
                   const disposal = disposalYearMonth(a);
                   const disposed = a.status !== "active" && !!a.disposed_at;
                   const statusLabel = disposed
-                    ? { sale: "売却済み", trade_in: "下取り済み", scrap: "除却済み" }[a.disposal_kind ?? "sale"] ?? "手放した"
+                    ? `${DISPOSAL_KIND_SHORT[disposalKindOf(a)]}済み`
                     : a.expense_rule === "lump_sum"
                       ? "一括償却"
                       : a.expense_rule === "small_business"
@@ -696,8 +730,11 @@ export default function FixedAssetsPage() {
                         {disposed && (
                           <div className="mt-1 rounded-md border bg-muted/30 px-2 py-1 text-xs space-y-0.5">
                             <p>
-                              {a.disposed_at} に{DISPOSAL_KIND_LABEL[a.disposal_kind ?? "sale"]}
-                              {a.disposal_kind !== "scrap" ? ` (代金 ${yen(Number(a.disposal_price) || 0)} 円)` : ""}
+                              {a.disposed_at} に
+                              {withDetail(
+                                DISPOSAL_KIND_LABEL[disposalKindOf(a)],
+                                a.disposal_kind !== "scrap" ? `代金 ${yen(Number(a.disposal_price) || 0)} 円` : null
+                              )}
                               {disposalBook !== null ? ` ・ 手放した時の帳簿価額 ${yen(disposalBook)} 円` : ""}
                               {disposal && disposal.year === year ? ` ・ ${year}年は ${monthsInService(a, year)} か月分を償却` : ""}
                             </p>
@@ -719,7 +756,8 @@ export default function FixedAssetsPage() {
                             )}
                             {a.disposal_kind !== "scrap" && (a.disposal_buyer ?? "").trim() !== "" && (
                               <p className="text-muted-foreground [overflow-wrap:anywhere]">
-                                {a.disposal_kind === "trade_in" ? "下取りに出した店" : "売った相手"}: {a.disposal_buyer}
+                                {a.disposal_kind === "trade_in" ? "下取りに出した店" : a.disposal_kind === "return" ? "返した相手" : "売った相手"}:{" "}
+                                {a.disposal_buyer}
                               </p>
                             )}
                             <Button
@@ -784,7 +822,7 @@ export default function FixedAssetsPage() {
                               size="sm"
                               variant="ghost"
                               onClick={() => openDispose(a)}
-                              title="手放す (売った・下取り・廃車)"
+                              title="手放す (売った・下取り・返した・廃車)"
                               aria-label="手放す"
                             >
                               <PackageMinus className="h-3 w-3" />
@@ -1139,7 +1177,7 @@ export default function FixedAssetsPage() {
       <Dialog open={disposing !== null} onOpenChange={(o) => !o && setDisposing(null)}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
-            <DialogTitle>手放す (売った・下取り・廃車)</DialogTitle>
+            <DialogTitle>手放す (売った・下取り・返した・廃車)</DialogTitle>
           </DialogHeader>
           {disposing && (
             <div className="space-y-3">
@@ -1176,7 +1214,56 @@ export default function FixedAssetsPage() {
                     onChange={(e) => setDisposalForm({ ...disposalForm, date: e.target.value })}
                   />
                 </div>
-                {disposalForm.kind !== "scrap" && (
+                {disposalForm.kind === "return" && (
+                  <>
+                    <div className="space-y-1">
+                      <Label htmlFor="fd-residual">据え置いた額 (最終回の支払額)</Label>
+                      <Input
+                        id="fd-residual"
+                        inputMode="numeric"
+                        value={disposalForm.residual}
+                        onChange={(e) => setDisposalForm({ ...disposalForm, residual: e.target.value })}
+                        placeholder="例: 1500000"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="fd-settlement">追加で払った精算金</Label>
+                      <Input
+                        id="fd-settlement"
+                        inputMode="numeric"
+                        value={disposalForm.settlement}
+                        onChange={(e) => setDisposalForm({ ...disposalForm, settlement: e.target.value })}
+                        placeholder="無ければ空のまま"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="fd-settlement-paid">精算金の払い方</Label>
+                      <select
+                        id="fd-settlement-paid"
+                        className={SELECT_CLASS}
+                        value={disposalForm.settlementPaidFrom}
+                        disabled={num(disposalForm.settlement) === 0}
+                        onChange={(e) =>
+                          setDisposalForm({ ...disposalForm, settlementPaidFrom: e.target.value as SettlementPaidFrom })
+                        }
+                      >
+                        {(Object.keys(SETTLEMENT_PAID_LABEL) as SettlementPaidFrom[]).map((k) => (
+                          <option key={k} value={k}>
+                            {SETTLEMENT_PAID_LABEL[k]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="col-span-2 -mt-1 text-xs text-muted-foreground">
+                      残価設定ローン (最終回の支払いを据え置くローン) で買った車を返して、最終回の支払いに充てた時に選びます。
+                      車を、据え置いた額で譲渡したことになります。査定が据え置いた額に届かず (走行距離の超過・キズなど)
+                      精算金を払った時は、その分だけ安く譲渡したものとして計算します。乗り続ける時 (据え置いた額を払う・ローンを組み直す)
+                      は、台帳はそのままで、払った額を明細取込で「長期借入金」として仕訳します。リースの車 (台帳に載せていない車)
+                      の返却は、ここには入れません。
+                    </p>
+                  </>
+                )}
+                {disposalForm.kind !== "scrap" && disposalForm.kind !== "return" && (
                   <div className="space-y-1">
                     <Label htmlFor="fd-price">{disposalForm.kind === "trade_in" ? "下取りの額 (税込)" : "売った額 (税込)"}</Label>
                     <Input
@@ -1210,10 +1297,27 @@ export default function FixedAssetsPage() {
                     </p>
                   </div>
                 )}
+                {loanBalance !== null &&
+                  (disposalForm.kind === "return" || (disposalForm.kind === "sale" && disposalForm.receiveTo === "241")) &&
+                  (() => {
+                    const repaid = disposalForm.kind === "return" ? num(disposalForm.residual) : num(disposalForm.price);
+                    return (
+                      <p
+                        className={`col-span-2 text-xs ${repaid > loanBalance ? "text-amber-800" : "text-muted-foreground"}`}
+                      >
+                        帳簿の長期借入金の残高は {yen(loanBalance)} 円です (ほかの借入金も含みます)。
+                        {repaid > loanBalance
+                          ? ` 返済に充てる額 (${yen(repaid)} 円) の方が多くなっています。車を買った時のローンの額 (明細取込の「ローンで払った額」) と、毎月の返済のうち元本の額を確かめてください (このまま進めると、長期借入金がマイナスになります)。`
+                          : repaid > 0
+                            ? ` 返済に充てた後は ${yen(loanBalance - repaid)} 円になります。`
+                            : ""}
+                      </p>
+                    );
+                  })()}
                 {disposalForm.kind !== "scrap" && (
                   <>
                     <div className="space-y-1">
-                      <Label htmlFor="fd-cost">売るためにかかった費用 (税込)</Label>
+                      <Label htmlFor="fd-cost">{disposalForm.kind === "return" ? "返すためにかかった費用 (税込)" : "売るためにかかった費用 (税込)"}</Label>
                       <Input
                         id="fd-cost"
                         inputMode="numeric"
@@ -1227,26 +1331,34 @@ export default function FixedAssetsPage() {
                       <select
                         id="fd-cost-paid"
                         className={SELECT_CLASS}
-                        value={disposalForm.costPaidFrom}
+                        value={
+                          disposalForm.kind === "return" && disposalForm.costPaidFrom === "deducted" ? "110" : disposalForm.costPaidFrom
+                        }
                         disabled={num(disposalForm.cost) === 0}
                         onChange={(e) =>
                           setDisposalForm({ ...disposalForm, costPaidFrom: e.target.value as DisposalCostPaidFrom })
                         }
                       >
-                        {(Object.keys(DISPOSAL_COST_PAID_LABEL) as DisposalCostPaidFrom[]).map((k) => (
-                          <option key={k} value={k}>
-                            {DISPOSAL_COST_PAID_LABEL[k]}
-                          </option>
-                        ))}
+                        {(Object.keys(DISPOSAL_COST_PAID_LABEL) as DisposalCostPaidFrom[])
+                          .filter((k) => !(disposalForm.kind === "return" && k === "deducted"))
+                          .map((k) => (
+                            <option key={k} value={k}>
+                              {DISPOSAL_COST_PAID_LABEL[k]}
+                            </option>
+                          ))}
                       </select>
                     </div>
                     <p className="col-span-2 -mt-1 text-xs text-muted-foreground">
-                      仲介手数料・出品の手数料・名義変更の代行料・陸送費など、売るために直接かかった費用 (譲渡費用) です。
-                      事業の経費にはせず、譲渡所得から差し引きます。{disposalForm.kind === "trade_in" ? "下取りの額" : "売った額"}
-                      には、差し引かれる前の額を入れてください。
+                      {disposalForm.kind === "return"
+                        ? "陸送費・名義変更の代行料など、返すために直接かかった費用 (譲渡費用) です。事業の経費にはせず、譲渡所得から差し引きます。精算金は、ここではなく上の欄に入れます。"
+                        : `仲介手数料・出品の手数料・名義変更の代行料・陸送費など、売るために直接かかった費用 (譲渡費用) です。事業の経費にはせず、譲渡所得から差し引きます。${
+                            disposalForm.kind === "trade_in" ? "下取りの額" : "売った額"
+                          }には、差し引かれる前の額を入れてください。`}
                     </p>
                     <div className="col-span-2 space-y-1">
-                      <Label htmlFor="fd-buyer">{disposalForm.kind === "trade_in" ? "下取りに出した店" : "売った相手"}</Label>
+                      <Label htmlFor="fd-buyer">
+                        {disposalForm.kind === "trade_in" ? "下取りに出した店" : disposalForm.kind === "return" ? "返した相手 (ローン会社・販売店)" : "売った相手"}
+                      </Label>
                       <Input
                         id="fd-buyer"
                         value={disposalForm.buyer}
@@ -1294,6 +1406,20 @@ export default function FixedAssetsPage() {
                     </p>
                   ) : (
                     <>
+                      {disposalInput.kind === "return" && (
+                        <p>
+                          返した車の代金 (譲渡価額): 据え置いた額 {yen(disposalPreview.residual)} 円
+                          {disposalPreview.settlement > 0 ? ` − 精算金 ${yen(disposalPreview.settlement)} 円` : ""} ={" "}
+                          {yen(Number(disposalPreview.after.disposal_price) || 0)} 円。長期借入金は、据え置いた額{" "}
+                          {yen(disposalPreview.residual)} 円を減らします
+                          {disposalPreview.settlement > 0
+                            ? disposalForm.settlementPaidFrom === "personal"
+                              ? " (精算金は個人のお金で払ったので、事業主借にします)"
+                              : " (精算金の分は、払った口座・現金から)"
+                            : ""}
+                          。
+                        </p>
+                      )}
                       <p>
                         代金 {yen(Number(disposalPreview.after.disposal_price) || 0)} 円 − 帳簿価額 {yen(disposalPreview.bookValue)} 円 ={" "}
                         {disposalPreview.difference >= 0 ? "益" : "損"} {yen(Math.abs(disposalPreview.difference))} 円。
@@ -1301,7 +1427,7 @@ export default function FixedAssetsPage() {
                       </p>
                       {disposalPreview.cost > 0 && (
                         <p>
-                          売るためにかかった費用 {yen(disposalPreview.cost)} 円は、事業の経費にせず事業主貸にします
+                          {disposalInput.kind === "return" ? "返すためにかかった費用" : "売るためにかかった費用"} {yen(disposalPreview.cost)} 円は、事業の経費にせず事業主貸にします
                           {disposalForm.costPaidFrom === "personal" ? " (個人のお金で払ったので、仕訳には出ません)" : ""}。
                           確定申告で、譲渡所得から差し引きます。
                         </p>
@@ -1342,7 +1468,7 @@ export default function FixedAssetsPage() {
                       {disposalPreview.taxableSale > 0 && (
                         <p>
                           消費税: 代金のうち事業で使う割合の分 {yen(disposalPreview.taxableSale)} 円を、課税売上 (10%) に入れます
-                          (消費税の計算が台帳から数えます。仕訳の税区分は対象外。売るためにかかった費用は差し引きません)。
+                          (消費税の計算が台帳から数えます。仕訳の税区分は対象外。{disposalInput.kind === "return" ? "返す" : "売る"}ためにかかった費用は差し引きません)。
                         </p>
                       )}
                       {disposalInput.kind === "trade_in" && (

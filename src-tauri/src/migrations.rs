@@ -869,3 +869,47 @@ ALTER TABLE tax_returns ADD COLUMN deduction_detail TEXT;
 ALTER TABLE tax_returns ADD COLUMN loss_carryback INTEGER DEFAULT 0;
 "#;
 
+
+/// v21 — 家事按分を摘要の文字で絞る / 明細取込の履歴 (Round 41)
+///
+/// biz_allocations:
+///   match_text — 科目の中で、摘要 (仕訳の摘要・行のメモ) にこの文字を含む分だけを按分する。NULL・空 = 科目の全部
+///                (同じ科目に文字のある按分がある時は、それに当たらなかった分)。
+///                租税公課の中の自動車税・保険料の中の自動車保険のように、科目の一部だけが家事と共用の時に使う
+///
+/// bank_statement_imports — 明細取込で取り込んだ CSV ごとの記録。取り込みを取り消す時と、取り込む前の検算の結果を
+///                          後から見る時に使う:
+///   format_name     — 読み取った形式 (銀行・カードの名前、または「汎用 (列の名前から判別)」)
+///   row_count       — CSV から読めた明細の件数 / added_count — そのうち新しく入れた件数 (取込済みと重なった分を除く)
+///   date_from / date_to — 明細の日付の範囲
+///   total_out / total_in — 出金 (カードは利用) と入金 (カードは返金) の合計 (CSV 全体)
+///   statement_total — カードの今回の請求額。CSV の見出しの前・合計の行に書かれた額、無ければ行ごとの
+///                     「当月の請求額」の列の合計 (どちらも無い CSV は NULL)。利用金額の合計 (total_out) とは、
+///                     分割・リボ払い・繰り越しがあると違う
+///   payment_date    — カードの明細に書かれていた支払日 (CSV に書かれている時だけ)
+///
+/// bank_transactions:
+///   import_id — どの取り込みで入った明細か (この列が出来る前に取り込んだ明細は NULL)
+pub const SCHEMA_V21_SQL: &str = r#"
+ALTER TABLE biz_allocations ADD COLUMN match_text TEXT;
+
+CREATE TABLE IF NOT EXISTS bank_statement_imports (
+  id TEXT PRIMARY KEY,
+  bank_account_id TEXT NOT NULL REFERENCES bank_accounts(id) ON DELETE CASCADE,
+  file_name TEXT,
+  format_name TEXT,
+  row_count INTEGER NOT NULL DEFAULT 0,
+  added_count INTEGER NOT NULL DEFAULT 0,
+  date_from TEXT,
+  date_to TEXT,
+  total_out INTEGER NOT NULL DEFAULT 0,
+  total_in INTEGER NOT NULL DEFAULT 0,
+  statement_total INTEGER,
+  payment_date TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_bank_imports_acc ON bank_statement_imports(bank_account_id, created_at);
+
+ALTER TABLE bank_transactions ADD COLUMN import_id TEXT REFERENCES bank_statement_imports(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_bank_tx_import ON bank_transactions(import_id);
+"#;

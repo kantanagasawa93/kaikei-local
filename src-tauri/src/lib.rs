@@ -1360,6 +1360,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V20_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 21,
+            description: "allocation_match_text_statement_imports",
+            sql: migrations::SCHEMA_V21_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

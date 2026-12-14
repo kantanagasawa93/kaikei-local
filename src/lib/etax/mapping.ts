@@ -54,7 +54,15 @@ import type {
   FixedAsset,
   FixedAssetDepreciation,
 } from "@/types";
-import { straightLineRate, monthsInService, depreciableCost, subsidyOf, disposalYearMonth } from "@/lib/depreciation";
+import {
+  straightLineRate,
+  monthsInService,
+  depreciableCost,
+  subsidyOf,
+  disposalYearMonth,
+  disposalKindOf,
+  DISPOSAL_KIND_SHORT,
+} from "@/lib/depreciation";
 import {
   classifyAccountCode,
   DEFAULT_ACCOUNT_DIRECTORY,
@@ -614,7 +622,7 @@ export function fixedAssetsToDepreciationItems(
     const subsidy = subsidyOf(a);
     const disposalNote =
       disposal && disposal.year === year
-        ? `${disposal.month}月${a.disposal_kind === "trade_in" ? "下取り" : a.disposal_kind === "scrap" ? "除却" : "売却"}`
+        ? `${disposal.month}月${DISPOSAL_KIND_SHORT[disposalKindOf(a)]}`
         : undefined;
     const ruleNote = a.expense_rule === "lump_sum" ? "一括償却資産" : a.expense_rule === "small_business" ? "措法28の2" : undefined;
     const notes = [ruleNote, disposalNote, subsidy > 0 ? subsidyNote(subsidy) : undefined].filter(Boolean) as string[];

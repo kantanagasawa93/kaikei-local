@@ -7,6 +7,10 @@
  *   - 「仕訳作成」を素早く 2 回押すと仕訳が 2 本できた → 処理中・仕訳済みは拒否
  *   - DB エラーを見ておらず、明細の無い仕訳が残ったまま「仕訳済み」になり得た
  *   - 消費税額を税区分に関係なく 10/110 で計算していた (対象外・軽減 8% でも 10%)
+ *
+ * 取り込みの記録 (Round 41): 取り込んだ CSV ごとに bank_statement_imports に 1 行を残し、入れた明細に import_id を付ける。
+ * 読み方が違っていた・口座を選びまちがえた時に、その取り込みで入った明細だけを取り消せる (undoStatementImport)。
+ * 取り消すのは、まだ何もしていない明細だけ (仕訳にした・領収書に結び付けた明細は残す)。
  */
 
 import { db } from "@/lib/localDb";
@@ -29,59 +33,175 @@ import type { AutoRule, BankAccount, BankTransaction, FixedAsset } from "@/types
 // 取り込み
 // ---------------------------------------------------------------------------
 
-/** 同じ明細かどうかを決めるキー (残高は銀行 CSV にしか無いので、あれば含める)。 */
-function txKey(t: {
+type StatementRowKey = {
   date: string;
   description: string;
   amount: number;
   is_income: boolean | number;
   balance_after: number | null;
-}): string {
-  return [t.date, t.description, t.amount, t.is_income ? 1 : 0, t.balance_after ?? ""].join("\u0000");
+};
+
+const hasBalance = (t: Pick<StatementRowKey, "balance_after">) => t.balance_after !== null && t.balance_after !== undefined;
+/** 残高のある行: 同じ日・金額・向きで、取引後の残高まで同じなら同じ明細 (摘要は見ない) */
+const balanceKey = (t: StatementRowKey) => [t.date, t.amount, t.is_income ? 1 : 0, t.balance_after].join("\u0000");
+/** 残高の無い行: 同じ日・摘要・金額・向き */
+const textKey = (t: StatementRowKey) => [t.date, t.description, t.amount, t.is_income ? 1 : 0].join("\u0000");
+
+/** 取込済みの明細 (id があれば、摘要を直す対象にできる) */
+type ExistingStatementRow = Pick<BankTransaction, "date" | "description" | "amount" | "is_income" | "balance_after"> & {
+  id?: string;
+};
+
+export interface StatementMatch<T> {
+  /** まだ DB に無い明細 */
+  fresh: T[];
+  /**
+   * 取込済みの明細のうち、CSV の摘要が「いまの摘要 + 続き」になっているもの。
+   * 摘要の続きの列 (三菱UFJ銀行の「摘要内容」など) を読んでいなかった時に取り込んだ明細の摘要を、新しい方に直す
+   */
+  refresh: { id: string; description: string }[];
 }
 
 /**
- * 取り込む明細のうち、まだ DB に無い分だけを返す (純関数)。
+ * 取り込む明細を、取込済みの明細と突き合わせる (純関数)。
+ *   1. 残高のある行どうしは、日付・金額・向き・残高で比べる (摘要は見ない)。同じ日に同じ金額が 2 回あっても、残高が違う。
+ *      摘要の書き方が変わっても (読む列が増えた・銀行が書き方を変えた) 二重に取り込まない
+ *   2. 残った行は、日付・摘要・金額・向きで比べる。どちらかに残高が無い時だけ (両方に残高があって違うなら、別の明細)
  * 同じ日・同じ摘要・同じ金額の明細が本当に 2 件あることもあるので、件数で比べる:
  * CSV に 3 件・DB に 1 件なら 2 件を新規として扱う。
  */
-export function selectNewTransactions<T extends ParsedTransaction>(
-  parsed: T[],
-  existing: Pick<BankTransaction, "date" | "description" | "amount" | "is_income" | "balance_after">[],
-): T[] {
-  const remaining = new Map<string, number>();
-  for (const e of existing) {
-    const k = txKey(e);
-    remaining.set(k, (remaining.get(k) ?? 0) + 1);
-  }
-  const out: T[] = [];
+export function matchStatementRows<T extends ParsedTransaction>(parsed: T[], existing: ExistingStatementRow[]): StatementMatch<T> {
+  const used = new Array<boolean>(existing.length).fill(false);
+  const byBalance = new Map<string, number[]>();
+  const byText = new Map<string, number[]>();
+  const push = (map: Map<string, number[]>, key: string, i: number) => {
+    const list = map.get(key);
+    if (list) list.push(i);
+    else map.set(key, [i]);
+  };
+  existing.forEach((e, i) => {
+    if (hasBalance(e)) push(byBalance, balanceKey(e), i);
+    push(byText, textKey(e), i);
+  });
+  const take = (list: number[] | undefined, ok: (i: number) => boolean): number => {
+    if (!list) return -1;
+    const found = list.find((i) => !used[i] && ok(i));
+    if (found === undefined) return -1;
+    used[found] = true;
+    return found;
+  };
+
+  const refresh: StatementMatch<T>["refresh"] = [];
+  const rest: T[] = [];
   for (const p of parsed) {
-    const k = txKey(p);
-    const left = remaining.get(k) ?? 0;
-    if (left > 0) {
-      remaining.set(k, left - 1);
+    const i = hasBalance(p) ? take(byBalance.get(balanceKey(p)), () => true) : -1;
+    if (i < 0) {
+      rest.push(p);
       continue;
     }
-    out.push(p);
+    const e = existing[i];
+    if (e.id && e.description && p.description !== e.description && p.description.startsWith(`${e.description} `)) {
+      refresh.push({ id: e.id, description: p.description });
+    }
   }
-  return out;
+  const fresh: T[] = [];
+  for (const p of rest) {
+    const withBalance = hasBalance(p);
+    if (take(byText.get(textKey(p)), (i) => !withBalance || !hasBalance(existing[i])) >= 0) continue;
+    fresh.push(p);
+  }
+  return { fresh, refresh };
+}
+
+/** 取り込む明細のうち、まだ DB に無い分だけを返す (純関数。matchStatementRows の fresh) */
+export function selectNewTransactions<T extends ParsedTransaction>(parsed: T[], existing: ExistingStatementRow[]): T[] {
+  return matchStatementRows(parsed, existing).fresh;
 }
 
 /** CSV から読んだ明細を口座に取り込む。既に入っている明細は飛ばす。 */
+/** 取り込んだ CSV ごとの記録 (bank_statement_imports) */
+export interface StatementImport {
+  id: string;
+  bank_account_id: string;
+  file_name: string | null;
+  format_name: string | null;
+  /** CSV から読めた明細の件数 */
+  row_count: number;
+  /** そのうち、新しく入れた件数 (取込済みと重なった分を除く) */
+  added_count: number;
+  date_from: string | null;
+  date_to: string | null;
+  /** 出金 (カードは利用)・入金 (カードは返金) の合計 (CSV 全体) */
+  total_out: number;
+  total_in: number;
+  /** カードの明細に書かれていた合計・支払日 (書かれていた時だけ) */
+  statement_total: number | null;
+  payment_date: string | null;
+  created_at: string;
+}
+
+/** 取り込みの記録に残す、CSV のこと */
+export interface StatementImportMeta {
+  fileName?: string | null;
+  formatName?: string | null;
+  statementTotal?: number | null;
+  paymentDate?: string | null;
+}
+
+/** 取り込みの記録と、いま残っている明細の数 */
+export interface StatementImportRow extends StatementImport {
+  /** この取り込みで入った明細のうち、いま残っている数 */
+  remaining: number;
+  /** そのうち、仕訳にした・領収書に結び付けた明細 (取り消しても残る) */
+  handled: number;
+}
+
+/**
+ * 明細を取り込む。既に入っている明細は飛ばす (matchStatementRows)。
+ * 新しく入れた明細があれば、取り込みの記録を 1 行残す (importId)。
+ * updated: 取込済みの明細のうち、摘要に続きの列を足した件数 (取り込みの取り消しでは戻さない)
+ */
 export async function importBankTransactions(
   bankAccountId: string,
   parsed: ParsedTransaction[],
-): Promise<{ added: number; skipped: number }> {
-  if (parsed.length === 0) return { added: 0, skipped: 0 };
+  meta: StatementImportMeta = {},
+): Promise<{ added: number; skipped: number; importId: string | null; updated: number }> {
+  if (parsed.length === 0) return { added: 0, skipped: 0, importId: null, updated: 0 };
   const dates = parsed.map((p) => p.date).sort();
   const { data, error } = await db
     .from("bank_transactions")
-    .select("date, description, amount, is_income, balance_after")
+    .select("id, date, description, amount, is_income, balance_after")
     .eq("bank_account_id", bankAccountId)
     .gte("date", dates[0])
     .lte("date", dates[dates.length - 1]);
   if (error) throw error;
-  const fresh = selectNewTransactions(parsed, (data as BankTransaction[] | null) ?? []);
+  const { fresh, refresh } = matchStatementRows(parsed, (data as BankTransaction[] | null) ?? []);
+  let updated = 0;
+  for (const r of refresh) {
+    const { error: refreshError } = await db.from("bank_transactions").update({ description: r.description }).eq("id", r.id);
+    if (refreshError) throw refreshError;
+    updated += 1;
+  }
+  if (fresh.length === 0) return { added: 0, skipped: parsed.length, importId: null, updated };
+
+  // 取り込みの記録を先に作る (明細に import_id を付けるため)。件数は、入れ終わってから書く
+  const importId = crypto.randomUUID();
+  const sumOf = (income: boolean) => parsed.reduce((s, t) => s + (t.is_income === income ? t.amount : 0), 0);
+  const { error: importError } = await db.from("bank_statement_imports").insert({
+    id: importId,
+    bank_account_id: bankAccountId,
+    file_name: meta.fileName ?? null,
+    format_name: meta.formatName ?? null,
+    row_count: parsed.length,
+    added_count: 0,
+    date_from: dates[0],
+    date_to: dates[dates.length - 1],
+    total_out: sumOf(false),
+    total_in: sumOf(true),
+    statement_total: meta.statementTotal ?? null,
+    payment_date: meta.paymentDate ?? null,
+  });
+  if (importError) throw importError;
 
   let added = 0;
   for (let i = 0; i < fresh.length; i += 200) {
@@ -94,9 +214,13 @@ export async function importBankTransactions(
       is_income: t.is_income,
       category: t.suggested_account_name,
       status: "unmatched",
+      import_id: importId,
     }));
     const { error: insertError } = await db.from("bank_transactions").insert(batch);
     if (insertError) {
+      // 入った分は、取り込みの記録に残す (その分だけを取り消せる)。1 件も入っていなければ、記録ごと消す
+      if (added > 0) await db.from("bank_statement_imports").update({ added_count: added }).eq("id", importId);
+      else await db.from("bank_statement_imports").delete().eq("id", importId);
       throw new Error(
         `${added} 件まで取り込んだところで失敗しました（もう一度取り込むと、残りだけが追加されます）: ${
           (insertError as Error).message ?? insertError
@@ -105,7 +229,79 @@ export async function importBankTransactions(
     }
     added += batch.length;
   }
-  return { added, skipped: parsed.length - fresh.length };
+  const { error: countError } = await db.from("bank_statement_imports").update({ added_count: added }).eq("id", importId);
+  if (countError) throw countError;
+  return { added, skipped: parsed.length - fresh.length, importId, updated };
+}
+
+type ImportedTxState = { id: string; import_id: string | null; status: string; journal_id: string | null };
+
+/** 仕訳にした・領収書に結び付けた明細 (取り込みを取り消しても残す) */
+const isHandledTx = (t: Pick<ImportedTxState, "status" | "journal_id">) => t.status === "matched" || !!t.journal_id;
+
+/** 口座の取り込みの記録 (新しい順)。明細が 1 件も残っていない記録は出さない */
+export async function loadStatementImports(bankAccountId: string): Promise<StatementImportRow[]> {
+  const { data, error } = await db
+    .from("bank_statement_imports")
+    .select("*")
+    .eq("bank_account_id", bankAccountId)
+    .order("created_at", { ascending: false });
+  if (error) throw error;
+  const imports = (data as StatementImport[] | null) ?? [];
+  if (imports.length === 0) return [];
+
+  const counts = new Map<string, { remaining: number; handled: number }>();
+  for (let i = 0; i < imports.length; i += 200) {
+    const { data: txData, error: txError } = await db
+      .from("bank_transactions")
+      .select("id, import_id, status, journal_id")
+      .in(
+        "import_id",
+        imports.slice(i, i + 200).map((m) => m.id),
+      );
+    if (txError) throw txError;
+    for (const t of (txData as ImportedTxState[] | null) ?? []) {
+      if (!t.import_id) continue;
+      const c = counts.get(t.import_id) ?? { remaining: 0, handled: 0 };
+      c.remaining += 1;
+      if (isHandledTx(t)) c.handled += 1;
+      counts.set(t.import_id, c);
+    }
+  }
+  return imports
+    .map((m) => ({ ...m, ...(counts.get(m.id) ?? { remaining: 0, handled: 0 }) }))
+    .filter((m) => m.remaining > 0);
+}
+
+/**
+ * 取り込みを取り消す: その取り込みで入った明細のうち、まだ何もしていないもの (未処理・除外) を消す。
+ * 仕訳にした・領収書に結び付けた明細は残す (kept)。全部を消せた時は、取り込みの記録も消す。
+ * 同じ CSV をもう一度取り込めば、消した明細は戻る。
+ */
+export async function undoStatementImport(importId: string): Promise<{ removed: number; kept: number }> {
+  const { data, error } = await db
+    .from("bank_transactions")
+    .select("id, import_id, status, journal_id")
+    .eq("import_id", importId);
+  if (error) throw error;
+  const rows = (data as ImportedTxState[] | null) ?? [];
+  const removable = rows.filter((t) => !isHandledTx(t)).map((t) => t.id);
+  let removed = 0;
+  for (let i = 0; i < removable.length; i += 200) {
+    const ids = removable.slice(i, i + 200);
+    // 選んだ後に仕訳にされた明細は消さない (status を条件に付ける)
+    const { error: deleteError } = await db.from("bank_transactions").delete().in("id", ids).neq("status", "matched");
+    if (deleteError) {
+      throw new Error(`${removed} 件まで取り消したところで失敗しました: ${(deleteError as Error).message ?? deleteError}`);
+    }
+    removed += ids.length;
+  }
+  const kept = rows.length - removable.length;
+  if (kept === 0) {
+    const { error: recordError } = await db.from("bank_statement_imports").delete().eq("id", importId);
+    if (recordError) throw recordError;
+  }
+  return { removed, kept };
 }
 
 // ---------------------------------------------------------------------------
