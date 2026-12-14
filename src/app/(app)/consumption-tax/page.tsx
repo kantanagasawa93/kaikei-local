@@ -8,6 +8,9 @@
  * 計算していて、税率も 10% だけ・2 割特例は本則課税と同じ計算だった。
  *
  * 課税方式・中間納付は年ごとに覚える (課税方式は選ぶとすぐ保存)。金額を手で変えた時は「試算」として扱い、保存しない。
+ *
+ * 簡易課税で売上が 2 種類以上の事業にまたがる時は、売上の科目ごとに事業区分を決める (これも年ごとに覚える)。
+ * 事業区分ごとの売上・消費税額と、使える計算 (原則計算・75% の特例計算) を、付表 5-3 と同じ並びで出す。
  */
 
 import { useEffect, useMemo, useState } from "react";
@@ -25,9 +28,12 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  ASSET_SALE_KUBUN,
+  BUSINESS_KUBUNS,
   SIMPLIFIED_BUSINESS_TYPES,
   aggregateConsumption,
   aggregateNotes,
+  businessKubunOf,
   businessTypeOf,
   computeConsumptionTax,
   inputFromAggregate,
@@ -37,7 +43,10 @@ import {
   methodOfChoice,
   saveConsumptionChoice,
   saveConsumptionInterim,
+  scaleSalesByKubun,
+  simplifiedOptionLabel,
   specialRuleFor,
+  type BusinessKubun,
   type ConsumptionInterim,
   type ConsumptionAggregate,
   type ConsumptionChoice,
@@ -46,7 +55,9 @@ import {
   type ConsumptionNote,
   type ConsumptionTaxResult,
   type RateAmounts,
+  type SimplifiedBusinessType,
 } from "@/lib/consumption-tax";
+import { DEFAULT_ACCOUNT_DIRECTORY, loadAccountDirectory, type AccountDirectory } from "@/lib/accounts";
 import { todayLocal } from "@/lib/date-utils";
 import { listInvoiceReviewRows } from "@/lib/invoice-review";
 import { toast } from "@/lib/toast";
@@ -59,6 +70,8 @@ interface Loaded {
   interim: ConsumptionInterim | null;
   /** 登録番号が見当たらない 1 万円以上の領収書の仕訳 (帳簿の見直し → インボイス)。数えられない時は null */
   invoiceReview: { count: number; total: number } | null;
+  /** 科目の名前 (売上の科目ごとの事業区分に出す) */
+  accounts: AccountDirectory;
 }
 
 /** 手で入れた金額 (税込)。試算用で、保存しない */
@@ -102,17 +115,18 @@ export default function ConsumptionTaxPage() {
     let cancelled = false;
     (async () => {
       try {
-        const [agg, choice, interim, invoiceRows] = await Promise.all([
+        const [agg, choice, interim, invoiceRows, accounts] = await Promise.all([
           aggregateConsumption(year),
           loadConsumptionChoice(year),
           loadConsumptionInterim(year).catch(() => null),
           listInvoiceReviewRows(year).catch(() => null),
+          loadAccountDirectory().catch(() => DEFAULT_ACCOUNT_DIRECTORY),
         ]);
         if (cancelled) return;
         const invoiceReview = invoiceRows
           ? { count: invoiceRows.length, total: invoiceRows.reduce((t, r) => t + r.amount, 0) }
           : null;
-        setLoaded({ year, agg, choice, interim, invoiceReview });
+        setLoaded({ year, agg, choice, interim, invoiceReview, accounts });
         setManual(null);
         setLoadError(null);
       } catch (e) {
@@ -129,31 +143,82 @@ export default function ConsumptionTaxPage() {
   const data = loaded && loaded.year === year ? loaded : null;
   const special = specialRuleFor(year);
 
+  // 課税売上を手で変えた試算では、事業区分ごとの売上を、帳簿と同じ割合で按分し直す (scaleSalesByKubun)
+  const manualSalesChanged =
+    !!manual &&
+    !!data &&
+    (manual.sales.standard !== data.agg.taxableSales.standard || manual.sales.reduced !== data.agg.taxableSales.reduced);
+
   const results = useMemo(() => {
     if (!data) return null;
-    const base = inputFromAggregate(data.agg, data.choice.businessType, data.interim ?? undefined);
-    const input = manual ? { ...base, taxableSales: manual.sales, taxablePurchases: manual.purchases } : base;
+    const base = inputFromAggregate(
+      data.agg,
+      data.choice.businessType,
+      data.interim ?? undefined,
+      data.choice.kubunByAccount,
+    );
+    const input = manual
+      ? {
+          ...base,
+          taxableSales: manual.sales,
+          taxablePurchases: manual.purchases,
+          salesByKubun:
+            manualSalesChanged && base.salesByKubun
+              ? scaleSalesByKubun(
+                  base.salesByKubun,
+                  manual.sales,
+                  businessTypeOf(data.choice.businessType).kubun as BusinessKubun,
+                )
+              : base.salesByKubun,
+        }
+      : base;
     return {
       standard: computeConsumptionTax("standard", input),
       simplified: computeConsumptionTax("simplified", input),
       special: computeConsumptionTax("special", input),
     } satisfies Record<ConsumptionMethod, ConsumptionTaxResult>;
-  }, [data, manual]);
+  }, [data, manual, manualSalesChanged]);
 
-  async function choose(type: ConsumptionChoiceType, businessType?: string) {
+  async function saveChoice(next: {
+    type: ConsumptionChoiceType;
+    businessType: SimplifiedBusinessType;
+    kubunByAccount?: Record<string, BusinessKubun>;
+  }) {
     if (!data || saving) return;
     const previous = data;
-    const next = { type, businessType: businessTypeOf(businessType ?? data.choice.businessType).value };
+    // 主な事業区分と同じ区分にした科目は覚えない (主な事業区分を変えた時に付いていく。saveConsumptionChoice と同じ)
+    const mainKubun = businessTypeOf(next.businessType).kubun;
+    const entries = Object.entries(next.kubunByAccount ?? {}).filter(([, k]) => k !== mainKubun);
+    const kubunByAccount = entries.length > 0 ? Object.fromEntries(entries) : undefined;
     setSaving(true);
-    setLoaded({ ...data, choice: { ...next, source: "saved" } });
+    setLoaded({ ...data, choice: { type: next.type, businessType: next.businessType, kubunByAccount, source: "saved" } });
     try {
-      await saveConsumptionChoice(year, next);
+      await saveConsumptionChoice(year, { type: next.type, businessType: next.businessType, kubunByAccount });
     } catch (e) {
       setLoaded(previous);
       toast.error(`課税方式を保存できませんでした: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setSaving(false);
     }
+  }
+
+  async function choose(type: ConsumptionChoiceType, businessType?: string) {
+    if (!data) return;
+    await saveChoice({
+      type,
+      businessType: businessTypeOf(businessType ?? data.choice.businessType).value,
+      kubunByAccount: data.choice.kubunByAccount,
+    });
+  }
+
+  /** 売上の科目の事業区分を変える (value が空 = 主な事業区分と同じ) */
+  async function setAccountKubun(accountCode: string, value: string) {
+    if (!data || data.choice.type !== "simplified") return;
+    const map: Record<string, BusinessKubun> = { ...(data.choice.kubunByAccount ?? {}) };
+    const k = Number(value) as BusinessKubun;
+    if (value !== "" && BUSINESS_KUBUNS.includes(k)) map[accountCode] = k;
+    else delete map[accountCode];
+    await saveChoice({ type: "simplified", businessType: data.choice.businessType, kubunByAccount: map });
   }
 
   const method = data ? methodOfChoice(data.choice.type) : null;
@@ -190,7 +255,7 @@ export default function ConsumptionTaxPage() {
   // 集計についての注意は集計の表の下に、計算についての注意は計算結果の下に出す
   const aggNotes: ConsumptionNote[] = data && data.choice.type !== "exempt" ? aggregateNotes(data.agg, method) : [];
   const notCovered = [
-    "貸倒れ",
+    "貸倒れにした売掛金を後で回収した時 (貸倒回収)",
     ...(method === "standard"
       ? [
           "個別対応方式",
@@ -199,8 +264,18 @@ export default function ConsumptionTaxPage() {
             : []),
         ]
       : []),
-    ...(method === "simplified" ? ["事業が 2 種類以上ある時の、事業ごとの計算"] : []),
   ];
+
+  // ── 簡易課税: 売上の科目ごとの事業区分 ──
+  const mainBusiness = data ? businessTypeOf(data.choice.businessType) : null;
+  const salesAccounts = data
+    ? data.agg.salesByAccount.filter((r) => r.amounts.standard !== 0 || r.amounts.reduced !== 0)
+    : [];
+  const taxableAssetSales = data ? data.agg.assetSales.filter((a) => !a.exempt && a.amount > 0) : [];
+  const hasAccountKubun = !!data && Object.keys(data.choice.kubunByAccount ?? {}).length > 0;
+  // 売上の科目が 1 つだけで、資産の売却も無い時は、主な事業区分を選ぶだけで足りる
+  const showAccountKubun =
+    !!data && data.choice.type === "simplified" && (salesAccounts.length >= 2 || taxableAssetSales.length > 0 || hasAccountKubun);
 
   // ── 中間納付 ──
   const savedInterim = data?.interim ?? null;
@@ -331,6 +406,56 @@ export default function ConsumptionTaxPage() {
                 </div>
               )}
 
+              {showAccountKubun && mainBusiness && (
+                <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                  <p className="font-medium">売上の科目ごとの事業区分</p>
+                  <p className="text-xs text-muted-foreground">
+                    2 種類以上の事業をしている時は、売上の科目ごとに事業区分を選びます (選ばない科目は、上の事業区分)。
+                    1 つの科目に 2 種類の事業の売上が混ざっている時は、売上の科目を分けて仕訳してください
+                    (分けていない売上は、その中で一番低いみなし仕入率で計算する決まりです)。
+                  </p>
+                  <ul className="divide-y divide-border">
+                    {salesAccounts.map((row) => {
+                      const name = data.accounts.get(row.accountCode)?.name ?? row.accountCode;
+                      const total = row.amounts.standard + row.amounts.reduced;
+                      return (
+                        <li key={row.accountCode} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
+                          <span className="min-w-0 [overflow-wrap:anywhere]">
+                            {name}
+                            <span className="ml-2 text-xs text-muted-foreground tabular-nums">税込 {yen(total)}</span>
+                          </span>
+                          <select
+                            aria-label={`${name} の事業区分`}
+                            className={nativeSelect}
+                            value={data.choice.kubunByAccount?.[row.accountCode] ?? ""}
+                            disabled={saving}
+                            onChange={(e) => void setAccountKubun(row.accountCode, e.target.value)}
+                          >
+                            <option value="">上の事業区分と同じ ({mainBusiness.label.split(" ")[0]})</option>
+                            {SIMPLIFIED_BUSINESS_TYPES.filter((b) => b.kubun !== mainBusiness.kubun).map((b) => (
+                              <option key={b.value} value={b.kubun}>
+                                {b.label}
+                              </option>
+                            ))}
+                          </select>
+                        </li>
+                      );
+                    })}
+                    {taxableAssetSales.map((a) => (
+                      <li key={`asset-${a.name}`} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2">
+                        <span className="min-w-0 [overflow-wrap:anywhere]">
+                          固定資産の売却・下取り ({a.name})
+                          <span className="ml-2 text-xs text-muted-foreground tabular-nums">税込 {yen(a.amount)}</span>
+                        </span>
+                        <span className="text-xs text-muted-foreground">
+                          {businessKubunOf(ASSET_SALE_KUBUN).label.split(" ")[0]} (事業用の資産の売却は、どの事業でも第四種)
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               <p className="text-xs text-muted-foreground">
                 {data.choice.source === "carried"
                   ? `${data.choice.carriedFrom} 年分の選択を引き継いでいます。`
@@ -389,6 +514,13 @@ export default function ConsumptionTaxPage() {
                       }
                       value={yen(-result.credit.total)}
                     />
+                    {result.badDebtTax.total > 0 && (
+                      <ResultRow
+                        label="貸倒れに係る税額"
+                        detail="回収できなくなった売掛金 (税区分「貸倒れ」) に含まれる消費税 (国税分)"
+                        value={yen(-result.badDebtTax.total)}
+                      />
+                    )}
                     {result.nationalRefund > 0 ? (
                       <ResultRow label="還付される税額 (国税)" value={yen(-result.nationalRefund)} />
                     ) : (
@@ -418,7 +550,64 @@ export default function ConsumptionTaxPage() {
                   </dl>
                 )}
 
-                <Notes notes={result.notes} />
+                {!result.unavailable && result.simplified && (
+                  <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
+                    <p className="font-medium">事業区分ごとの計算 (付表 5-3)</p>
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="border-b text-left text-xs text-muted-foreground">
+                          <th className="py-1.5 pr-3 font-normal">事業区分</th>
+                          <th className="py-1.5 pr-3 text-right font-normal">課税売上高 (税抜)</th>
+                          <th className="py-1.5 pr-3 text-right font-normal">売上割合</th>
+                          <th className="py-1.5 text-right font-normal">消費税額</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {result.simplified.rows.map((r) => (
+                          <tr key={r.kubun} className="border-b last:border-0">
+                            <td className="py-1.5 pr-3">
+                              {businessKubunOf(r.kubun).label.split(" ")[0]}
+                              <span className="ml-2 text-xs text-muted-foreground">みなし仕入率 {r.deemedRate}%</span>
+                            </td>
+                            <td className="py-1.5 pr-3 text-right tabular-nums whitespace-nowrap">{yen(r.sales.total)}</td>
+                            <td className="py-1.5 pr-3 text-right tabular-nums whitespace-nowrap">
+                              {(r.ratioTenths / 10).toFixed(1)}%
+                            </td>
+                            <td className="py-1.5 text-right tabular-nums whitespace-nowrap">{yen(r.tax.total)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    <p className="text-xs text-muted-foreground">
+                      使える計算のうち、控除が一番多いものを選んでいます (どれを使うかは、申告書で選べます)。
+                    </p>
+                    <ul className="space-y-1">
+                      {result.simplified.options.map((o) => {
+                        const chosen = o === result.simplified?.chosen;
+                        return (
+                          <li
+                            key={`${o.kind}-${o.kubuns.join("-")}`}
+                            className="flex flex-wrap items-baseline justify-between gap-x-3"
+                          >
+                            <span className={chosen ? "font-medium" : "text-muted-foreground"}>
+                              {simplifiedOptionLabel(o)}
+                              {chosen && (
+                                <Badge variant="secondary" className="ml-2">
+                                  この計算
+                                </Badge>
+                              )}
+                            </span>
+                            <span className={`tabular-nums whitespace-nowrap ${chosen ? "font-medium" : "text-muted-foreground"}`}>
+                              控除 {yen(o.credit.total)}
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+
+                <Notes notes={result.simplified ? result.notes.filter((n) => n.kind !== "simplified-breakdown") : result.notes} />
 
                 {!result.unavailable && (
                   <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3 text-sm">
@@ -616,6 +805,11 @@ export default function ConsumptionTaxPage() {
                       ここで変えた金額は保存しません (帳簿は変わりません)。
                     </span>
                   </div>
+                  {manualSalesChanged && method === "simplified" && (showAccountKubun || taxableAssetSales.length > 0) && (
+                    <p className="mt-2 text-xs text-muted-foreground">
+                      課税売上を変えた試算では、事業区分ごとの売上が、帳簿と同じ割合のまま増減したものとして計算します。
+                    </p>
+                  )}
                 </details>
               )}
             </CardContent>

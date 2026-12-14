@@ -14,6 +14,7 @@ import { DEFAULT_ACCOUNTS, getAccountByCode } from "@/lib/accounts";
 import { bookValueAtDisposal, bookValueAtYearEnd, disposalYearMonth, monthsInService } from "@/lib/depreciation";
 import {
   ASSET_ACCOUNT_CODES,
+  DISPOSAL_COST_PAID_LABEL,
   DISPOSAL_KIND_LABEL,
   DISPOSAL_RECEIVE_LABEL,
   EXPENSE_RULE_LABEL,
@@ -34,6 +35,7 @@ import {
   fixedAssetInputProblem,
   planDisposal,
   postDepreciation,
+  privateTransferPartOf,
   purchaseTaxCodeForAssetAccount,
   repostDepreciation,
   smallBusinessLimit,
@@ -43,6 +45,7 @@ import {
   transferPartOf,
   updateFixedAsset,
   usedAssetUsefulLife,
+  type DisposalCostPaidFrom,
   type DisposalInput,
   type DisposalKind,
   type DisposalReceiveTo,
@@ -178,7 +181,25 @@ interface DisposalForm {
   date: string;
   price: string;
   receiveTo: DisposalReceiveTo;
+  /** 売るためにかかった費用 (譲渡費用) と払い方 */
+  cost: string;
+  costPaidFrom: DisposalCostPaidFrom;
+  /** 家事で使っていた割合の分も譲渡所得に入れる (レジャーなどにも使っていた資産) */
+  privateTaxable: boolean;
+  /** 売った相手・下取りに出した店 (譲渡所得の内訳書に書く) */
+  buyer: string;
 }
+
+const emptyDisposalForm = (): DisposalForm => ({
+  kind: "sale",
+  date: todayLocal(),
+  price: "",
+  receiveTo: "110",
+  cost: "",
+  costPaidFrom: "deducted",
+  privateTaxable: false,
+  buyer: "",
+});
 
 const yen = (v: number) => v.toLocaleString("ja-JP");
 
@@ -199,12 +220,7 @@ export default function FixedAssetsPage() {
   const [postMsg, setPostMsg] = useState<string | null>(null);
   /** 手放す資産と、その入力 */
   const [disposing, setDisposing] = useState<FixedAsset | null>(null);
-  const [disposalForm, setDisposalForm] = useState<DisposalForm>({
-    kind: "sale",
-    date: todayLocal(),
-    price: "",
-    receiveTo: "110",
-  });
+  const [disposalForm, setDisposalForm] = useState<DisposalForm>(emptyDisposalForm);
   const [disposingBusy, setDisposingBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -393,7 +409,7 @@ export default function FixedAssetsPage() {
   }
 
   function openDispose(a: FixedAsset) {
-    setDisposalForm({ kind: "sale", date: todayLocal(), price: "", receiveTo: "110" });
+    setDisposalForm(emptyDisposalForm());
     setDisposing(a);
   }
 
@@ -401,7 +417,12 @@ export default function FixedAssetsPage() {
     kind: disposalForm.kind,
     date: disposalForm.date,
     price: disposalForm.kind === "scrap" ? 0 : disposalForm.price.trim() === "" ? NaN : num(disposalForm.price),
-    receiveTo: disposalForm.receiveTo,
+    // 下取りは未収入金で受けるので、受け取った所は使わない
+    receiveTo: disposalForm.kind === "sale" ? disposalForm.receiveTo : undefined,
+    cost: disposalForm.kind === "scrap" ? 0 : num(disposalForm.cost),
+    costPaidFrom: disposalForm.costPaidFrom,
+    privateTaxable: disposalForm.kind !== "scrap" && disposalForm.privateTaxable,
+    buyer: disposalForm.kind === "scrap" ? "" : disposalForm.buyer.trim(),
   };
   const disposalError = disposing ? disposalProblem(disposing, disposalInput) : null;
   const disposalPreview = disposing && !disposalError ? planDisposal(disposing, disposalInput) : null;
@@ -656,6 +677,7 @@ export default function FixedAssetsPage() {
                             ? "償却中"
                             : "償却済み";
                   const transfer = disposed ? transferPartOf(a) : null;
+                  const privateTransfer = disposed ? privateTransferPartOf(a) : null;
                   const disposalBook = disposed ? bookValueAtDisposal(a) : null;
                   return (
                     <TableRow key={a.id}>
@@ -682,7 +704,22 @@ export default function FixedAssetsPage() {
                             {transfer && (
                               <p className="text-muted-foreground">
                                 確定申告の譲渡所得 ({transfer.term === "long" ? "長期" : "短期"}・事業で使う割合の分): 収入 {yen(transfer.revenue)} 円 − 取得費{" "}
-                                {yen(transfer.cost)} 円 = {yen(transfer.revenue - transfer.cost)} 円 (特別控除の前)
+                                {yen(transfer.cost)} 円
+                                {(transfer.expense ?? 0) > 0 ? ` − 譲渡費用 ${yen(transfer.expense ?? 0)} 円` : ""} ={" "}
+                                {yen(transfer.revenue - transfer.cost - (transfer.expense ?? 0))} 円 (特別控除の前)
+                              </p>
+                            )}
+                            {privateTransfer && (
+                              <p className="text-muted-foreground">
+                                家事で使っていた割合の分も譲渡所得に: 収入 {yen(privateTransfer.revenue)} 円 − 取得費{" "}
+                                {yen(privateTransfer.cost)} 円
+                                {(privateTransfer.expense ?? 0) > 0 ? ` − 譲渡費用 ${yen(privateTransfer.expense ?? 0)} 円` : ""} ={" "}
+                                {yen(privateTransfer.revenue - privateTransfer.cost - (privateTransfer.expense ?? 0))} 円
+                              </p>
+                            )}
+                            {a.disposal_kind !== "scrap" && (a.disposal_buyer ?? "").trim() !== "" && (
+                              <p className="text-muted-foreground [overflow-wrap:anywhere]">
+                                {a.disposal_kind === "trade_in" ? "下取りに出した店" : "売った相手"}: {a.disposal_buyer}
                               </p>
                             )}
                             <Button
@@ -1167,9 +1204,75 @@ export default function FixedAssetsPage() {
                       ))}
                     </select>
                     <p className="text-xs text-muted-foreground">
-                      明細取込でこの入金を仕訳すると二重になります。明細取込では「仕訳しない」にしてください。
+                      {disposalForm.receiveTo === "241"
+                        ? "代金がローン会社へ直接払われた時に選びます (長期借入金を減らします)。代金の一部が口座に入った時は、明細取込でその入金を「長期借入金」で仕訳すると、借入金の残高が合います。"
+                        : "明細取込でこの入金を仕訳すると二重になります。明細取込では「仕訳しない」にしてください。"}
                     </p>
                   </div>
+                )}
+                {disposalForm.kind !== "scrap" && (
+                  <>
+                    <div className="space-y-1">
+                      <Label htmlFor="fd-cost">売るためにかかった費用 (税込)</Label>
+                      <Input
+                        id="fd-cost"
+                        inputMode="numeric"
+                        value={disposalForm.cost}
+                        onChange={(e) => setDisposalForm({ ...disposalForm, cost: e.target.value })}
+                        placeholder="無ければ空のまま"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="fd-cost-paid">費用の払い方</Label>
+                      <select
+                        id="fd-cost-paid"
+                        className={SELECT_CLASS}
+                        value={disposalForm.costPaidFrom}
+                        disabled={num(disposalForm.cost) === 0}
+                        onChange={(e) =>
+                          setDisposalForm({ ...disposalForm, costPaidFrom: e.target.value as DisposalCostPaidFrom })
+                        }
+                      >
+                        {(Object.keys(DISPOSAL_COST_PAID_LABEL) as DisposalCostPaidFrom[]).map((k) => (
+                          <option key={k} value={k}>
+                            {DISPOSAL_COST_PAID_LABEL[k]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <p className="col-span-2 -mt-1 text-xs text-muted-foreground">
+                      仲介手数料・出品の手数料・名義変更の代行料・陸送費など、売るために直接かかった費用 (譲渡費用) です。
+                      事業の経費にはせず、譲渡所得から差し引きます。{disposalForm.kind === "trade_in" ? "下取りの額" : "売った額"}
+                      には、差し引かれる前の額を入れてください。
+                    </p>
+                    <div className="col-span-2 space-y-1">
+                      <Label htmlFor="fd-buyer">{disposalForm.kind === "trade_in" ? "下取りに出した店" : "売った相手"}</Label>
+                      <Input
+                        id="fd-buyer"
+                        value={disposalForm.buyer}
+                        onChange={(e) => setDisposalForm({ ...disposalForm, buyer: e.target.value })}
+                        placeholder="名前と所在地 (譲渡所得の内訳書に書きます)"
+                      />
+                    </div>
+                    {businessRatioOf(disposing) < 100 && !["160", "161", "164"].includes(disposing.asset_account_code) && (
+                      <div className="col-span-2 space-y-1">
+                        <label className="flex items-start gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            className="mt-1"
+                            checked={disposalForm.privateTaxable}
+                            onChange={(e) => setDisposalForm({ ...disposalForm, privateTaxable: e.target.checked })}
+                          />
+                          <span>家事で使っていた割合 ({100 - businessRatioOf(disposing)}%) の分も、譲渡所得に入れる</span>
+                        </label>
+                        <p className="pl-6 text-xs text-muted-foreground">
+                          通勤・買い物・送り迎えなど、生活に通常必要な範囲で使っていた分は、税金がかからないので印を付けません
+                          (損も無かったものとされます)。レジャーなどにも使っていた資産は、家事の分も課税されるので印を付けます。
+                          どちらか迷う時は、税務署か税理士に確かめてください。
+                        </p>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 
@@ -1196,11 +1299,19 @@ export default function FixedAssetsPage() {
                         {disposalPreview.difference >= 0 ? "益" : "損"} {yen(Math.abs(disposalPreview.difference))} 円。
                         事業の所得ではないので、{disposalPreview.difference >= 0 ? "事業主借" : "事業主貸"}で受けます。
                       </p>
+                      {disposalPreview.cost > 0 && (
+                        <p>
+                          売るためにかかった費用 {yen(disposalPreview.cost)} 円は、事業の経費にせず事業主貸にします
+                          {disposalForm.costPaidFrom === "personal" ? " (個人のお金で払ったので、仕訳には出ません)" : ""}。
+                          確定申告で、譲渡所得から差し引きます。
+                        </p>
+                      )}
                       {disposalPreview.transfer ? (
                         <p>
                           確定申告の譲渡所得 (総合課税・{disposalPreview.transfer.term === "long" ? "長期 = 5 年を超えて持っていた" : "短期 = 5 年以内"}):
                           収入 {yen(disposalPreview.transfer.revenue)} 円 − 取得費 {yen(disposalPreview.transfer.cost)} 円
-                          {businessRatioOf(disposing) < 100 ? ` (事業で使う割合 ${businessRatioOf(disposing)}% の分。家事の分は入れていません)` : ""}。
+                          {(disposalPreview.transfer.expense ?? 0) > 0 ? ` − 譲渡費用 ${yen(disposalPreview.transfer.expense ?? 0)} 円` : ""}
+                          {businessRatioOf(disposing) < 100 ? ` (事業で使う割合 ${businessRatioOf(disposing)}% の分)` : ""}。
                           特別控除 50 万円を差し引いてから、ほかの所得と合わせます (確定申告ページで計算します)。
                         </p>
                       ) : (
@@ -1210,10 +1321,28 @@ export default function FixedAssetsPage() {
                           </p>
                         )
                       )}
+                      {disposalPreview.privateTransfer ? (
+                        <p>
+                          家事で使っていた割合の分: 収入 {yen(disposalPreview.privateTransfer.revenue)} 円 − 取得費{" "}
+                          {yen(disposalPreview.privateTransfer.cost)} 円
+                          {(disposalPreview.privateTransfer.expense ?? 0) > 0
+                            ? ` − 譲渡費用 ${yen(disposalPreview.privateTransfer.expense ?? 0)} 円`
+                            : ""}
+                          。取得費は、取得価額 {yen(disposalPreview.privateTransfer.acquisitionCost ?? 0)} 円から、耐用年数の 1.5
+                          倍の年数 (旧定額法) で減った分を引いた額です。損が出た時は、ほかの譲渡の益からだけ差し引けます。
+                        </p>
+                      ) : (
+                        disposalPreview.transfer &&
+                        businessRatioOf(disposing) < 100 && (
+                          <p className="text-muted-foreground">
+                            家事で使っていた割合の分は、譲渡所得に入れません (生活に通常必要な範囲で使っていた前提)。
+                          </p>
+                        )
+                      )}
                       {disposalPreview.taxableSale > 0 && (
                         <p>
                           消費税: 代金のうち事業で使う割合の分 {yen(disposalPreview.taxableSale)} 円を、課税売上 (10%) に入れます
-                          (消費税の計算が台帳から数えます。仕訳の税区分は対象外)。
+                          (消費税の計算が台帳から数えます。仕訳の税区分は対象外。売るためにかかった費用は差し引きません)。
                         </p>
                       )}
                       {disposalInput.kind === "trade_in" && (

@@ -3,7 +3,10 @@ import { installTestDb, type TestDb } from "@/test-stubs/test-db";
 import {
   bookValueAtDisposal,
   bookValueAtYearEnd,
+  elapsedYearsForTransfer,
   monthsInService,
+  nonBusinessDepreciation,
+  oldStraightLineRateMilli,
   straightLineYear,
 } from "@/lib/depreciation";
 import {
@@ -163,7 +166,7 @@ describe("手放した時の仕訳と譲渡所得 (純関数)", () => {
       ["162", 0, 1_747_500, "OUT"],
       ["290", 0, 252_500, "OUT"],
     ]);
-    expect(plan.transfer).toEqual({
+    expect(plan.transfer).toMatchObject({
       name: "乗用車 (架空)",
       term: "short",
       revenue: 1_600_000,
@@ -220,6 +223,194 @@ describe("手放した時の仕訳と譲渡所得 (純関数)", () => {
   });
 });
 
+describe("譲渡費用・家事で使っていた割合の分・ローンの返済 (純関数)", () => {
+  const lines = (plan: ReturnType<typeof planDisposal>) =>
+    plan.lines.map((l) => [l.account_code, l.debit_amount, l.credit_amount]);
+  const balanced = (plan: ReturnType<typeof planDisposal>) =>
+    plan.lines.reduce((a, l) => a + l.debit_amount - l.credit_amount, 0) === 0;
+
+  it("代金から差し引かれた譲渡費用: 受け取った額を口座に、費用は事業主貸 (事業の経費にしない)。譲渡所得からは事業の割合の分を引く", () => {
+    const plan = planDisposal(car(), { kind: "sale", date: "2026-06-30", price: 2_000_000, cost: 55_000 });
+    expect(lines(plan)).toEqual([
+      ["110", 1_945_000, 0],
+      ["190", 55_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+    ]);
+    expect(balanced(plan)).toBe(true);
+    expect(plan.cost).toBe(55_000);
+    expect(plan.transfer).toMatchObject({ revenue: 1_600_000, cost: 1_398_000, expense: 44_000 });
+    // 消費税の課税売上は、費用を差し引く前の代金
+    expect(plan.taxableSale).toBe(1_600_000);
+    expect(plan.after).toMatchObject({ disposal_cost: 55_000, disposal_private_taxable: 0, disposal_buyer: null });
+    // どの行も消費税は対象外 (課税売上は台帳から数える)
+    expect(plan.lines.every((l) => l.tax_code === "OUT")).toBe(true);
+  });
+
+  it("譲渡費用を事業用の口座・現金から別に払った時は、払った所の貸方に出す。個人のお金で払った時は帳簿に出さない", () => {
+    const base = { kind: "sale" as const, date: "2026-06-30", price: 2_000_000, cost: 55_000 };
+    const fromBank = planDisposal(car(), { ...base, costPaidFrom: "110" });
+    expect(lines(fromBank)).toEqual([
+      ["110", 2_000_000, 0],
+      ["190", 55_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+      ["110", 0, 55_000],
+    ]);
+    const fromCash = planDisposal(car(), { ...base, costPaidFrom: "100", receiveTo: "190" });
+    expect(lines(fromCash)).toEqual([
+      ["190", 2_055_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+      ["100", 0, 55_000],
+    ]);
+    const personal = planDisposal(car(), { ...base, costPaidFrom: "personal" });
+    expect(lines(personal)).toEqual([
+      ["110", 2_000_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+    ]);
+    for (const plan of [fromBank, fromCash, personal]) {
+      expect(balanced(plan)).toBe(true);
+      // 払い方が違っても、譲渡所得から差し引く費用は同じ
+      expect(plan.transfer).toMatchObject({ expense: 44_000 });
+    }
+  });
+
+  it("下取り (損) で費用を差し引かれた時: 未収入金は差し引かれた後の額。損と費用はどちらも事業主貸", () => {
+    const plan = planDisposal(car(), { kind: "trade_in", date: "2026-06-30", price: 1_000_000, cost: 30_000 });
+    expect(lines(plan)).toEqual([
+      ["122", 970_000, 0],
+      ["190", 777_500, 0],
+      ["162", 0, 1_747_500],
+    ]);
+    expect(balanced(plan)).toBe(true);
+    expect(plan.transfer).toMatchObject({ revenue: 800_000, cost: 1_398_000, expense: 24_000 });
+  });
+
+  it("売った代金をローンの残りの返済に充てた時は、長期借入金を減らす", () => {
+    const plan = planDisposal(car(), { kind: "sale", date: "2026-06-30", price: 2_000_000, receiveTo: "241" });
+    expect(lines(plan)).toEqual([
+      ["241", 2_000_000, 0],
+      ["162", 0, 1_747_500],
+      ["290", 0, 252_500],
+    ]);
+    expect(balanced(plan)).toBe(true);
+  });
+
+  it("廃車は、譲渡費用・家事の分・売った相手を使わない", () => {
+    const plan = planDisposal(car(), { kind: "scrap", date: "2026-06-30", price: 0, cost: 10_000, privateTaxable: true, buyer: "架空モータース" });
+    expect(plan.cost).toBe(0);
+    expect(plan.privateTransfer).toBeNull();
+    expect(plan.after).toMatchObject({ disposal_cost: 0, disposal_private_taxable: 0, disposal_buyer: null });
+  });
+
+  it("家事の分も譲渡所得に入れる: 取得費は、耐用年数の 1.5 倍の年数の旧定額法で減価した後の額", () => {
+    const plan = planDisposal(car(), {
+      kind: "sale",
+      date: "2026-06-30",
+      price: 2_000_000,
+      cost: 55_000,
+      privateTaxable: true,
+      buyer: " 架空モータース ",
+    });
+    // 家事の分 (20%): 収入 40 万 / 取得価額 60 万 / 減価の額 = 60 万 × 0.9 × 0.111 (6 年 × 1.5 = 9 年) × 2 年 (2 年 5 か月) = 119,880
+    expect(plan.privateTransfer).toEqual({
+      name: "乗用車 (架空) (家事の分)",
+      term: "short",
+      revenue: 400_000,
+      cost: 480_120,
+      privateUse: true,
+      disposedAt: "2026-06-30",
+      acquiredAt: "2024-01-10",
+      acquisitionCost: 600_000,
+      assetKind: "車両運搬具",
+      expense: 11_000,
+      buyer: "架空モータース",
+    });
+    // 事業の分と家事の分で、収入・費用を二重にも取りこぼしにもしない
+    expect((plan.transfer?.revenue ?? 0) + (plan.privateTransfer?.revenue ?? 0)).toBe(2_000_000);
+    expect((plan.transfer?.expense ?? 0) + (plan.privateTransfer?.expense ?? 0)).toBe(55_000);
+    expect(plan.transfer).toMatchObject({ buyer: "架空モータース", acquisitionCost: 2_400_000 });
+    expect(plan.after).toMatchObject({ disposal_private_taxable: 1, disposal_buyer: "架空モータース" });
+    // 仕訳は、家事の分を入れても変わらない (帳簿の外の計算)
+    expect(lines(plan)).toEqual(lines(planDisposal(car(), { kind: "sale", date: "2026-06-30", price: 2_000_000, cost: 55_000 })));
+  });
+
+  it("事業専用 (100%) の資産・入れることにしていない資産は、家事の分を作らない", () => {
+    const input = { kind: "sale" as const, date: "2026-06-30", price: 2_000_000 };
+    expect(planDisposal(car({ business_ratio: 100 }), { ...input, privateTaxable: true }).privateTransfer).toBeNull();
+    expect(planDisposal(car(), input).privateTransfer).toBeNull();
+  });
+
+  it("その年の譲渡所得には、事業の分と家事の分を別の 1 件として入れる", () => {
+    const asset = sold({ disposal_cost: 55_000, disposal_private_taxable: 1 });
+    const { parts } = transferPartsForYear([asset], 2026);
+    expect(parts.map((p) => [p.name, Boolean(p.privateUse), p.revenue, p.cost, p.expense])).toEqual([
+      ["乗用車 (架空)", false, 1_600_000, 1_398_000, 44_000],
+      ["乗用車 (架空) (家事の分)", true, 400_000, 480_120, 11_000],
+    ]);
+    // DB から読んだ真偽値 (0 / 1) でも同じ
+    expect(transferPartsForYear([sold({ disposal_private_taxable: 0 })], 2026).parts).toHaveLength(1);
+  });
+
+  it("入力の確かめ: 費用が代金より多い・下取りをローンの返済に充てる・マイナスの費用", () => {
+    const input = { kind: "sale" as const, date: "2026-06-30", price: 100_000 };
+    expect(disposalProblem(car(), { ...input, cost: 100_001 })).toMatch(/差し引かれる前の額/);
+    expect(disposalProblem(car(), { ...input, cost: 100_000 })).toBeNull();
+    // 別に払った費用は、代金より多くてもよい (売るのに費用の方がかかった)
+    expect(disposalProblem(car(), { ...input, cost: 150_000, costPaidFrom: "110" })).toBeNull();
+    expect(disposalProblem(car(), { ...input, cost: -1 })).toMatch(/費用を 0 以上の整数/);
+    expect(disposalProblem(car(), { ...input, cost: 1.5 })).toMatch(/費用を 0 以上の整数/);
+    expect(disposalProblem(car(), { ...input, kind: "trade_in", receiveTo: "241" })).toMatch(/ローンの返済には充てられません/);
+    // 廃車は費用を見ない
+    expect(disposalProblem(car(), { kind: "scrap", date: "2026-06-30", price: 0, cost: -5 })).toBeNull();
+  });
+});
+
+describe("事業に使っていない資産の減価の額 (取得費の計算。国税庁 No.3261)", () => {
+  it("旧定額法の償却率 (耐用年数 × 1.5 の年数で引く)", () => {
+    expect([2, 3, 6, 9, 10, 15, 33, 50].map(oldStraightLineRateMilli)).toEqual([500, 333, 166, 111, 100, 66, 31, 20]);
+    expect(oldStraightLineRateMilli(1)).toBeNull();
+    expect(oldStraightLineRateMilli(51)).toBeNull();
+    expect(oldStraightLineRateMilli(9.5)).toBeNull();
+  });
+
+  it("経過年数: 6 か月以上の端数は 1 年、6 か月未満は切り捨て", () => {
+    expect(elapsedYearsForTransfer("2021-06-17", "2025-12-16")).toBe(4); // 4 年 5 か月
+    expect(elapsedYearsForTransfer("2021-06-17", "2025-12-17")).toBe(5); // 4 年 6 か月
+    expect(elapsedYearsForTransfer("2021-06-17", "2026-06-16")).toBe(5); // 4 年 11 か月
+    expect(elapsedYearsForTransfer("2021-06-17", "2026-06-17")).toBe(5);
+    expect(elapsedYearsForTransfer("2024-01-10", "2024-07-09")).toBe(0); // 5 か月
+    expect(elapsedYearsForTransfer("2024-01-10", "2024-07-10")).toBe(1); // 6 か月
+    expect(elapsedYearsForTransfer("2024-01-10", "2024-01-10")).toBe(0);
+    expect(elapsedYearsForTransfer("2024-01-10", "2023-01-10")).toBe(0);
+    expect(elapsedYearsForTransfer("", "2024-01-10")).toBe(0);
+  });
+
+  it("減価の額 = 取得価額 × 0.9 × 償却率 × 経過年数。取得価額の 95% まで", () => {
+    // 耐用年数 6 年の車: 6 × 1.5 = 9 年 → 0.111。4 年 6 か月 → 5 年
+    expect(nonBusinessDepreciation(3_000_000, 6, "2021-06-17", "2025-12-17")).toBe(1_498_500);
+    // 10 年持つと 0.9 × 0.111 × 10 = 99.9% で 95% を超える → 95%
+    expect(nonBusinessDepreciation(3_000_000, 6, "2014-01-10", "2024-01-10")).toBe(2_850_000);
+    // 耐用年数 4 年のパソコン: 4 × 1.5 = 6 年 → 0.166
+    expect(nonBusinessDepreciation(200_000, 4, "2024-01-10", "2026-01-10")).toBe(59_760);
+    // 耐用年数 5 年: 5 × 1.5 = 7.5 → 1 年未満を切り捨てて 7 年 → 0.142
+    expect(nonBusinessDepreciation(1_000_000, 5, "2024-01-10", "2025-01-10")).toBe(127_800);
+    // 買ってすぐ (6 か月未満) は減価なし
+    expect(nonBusinessDepreciation(3_000_000, 6, "2024-01-10", "2024-03-01")).toBe(0);
+  });
+
+  it("償却しない資産は 0。耐用年数 × 1.5 が表に無い (50 年超) 時は計算できない", () => {
+    expect(nonBusinessDepreciation(3_000_000, null, "2021-06-17", "2025-12-17")).toBe(0);
+    expect(nonBusinessDepreciation(3_000_000, 0, "2021-06-17", "2025-12-17")).toBe(0);
+    expect(nonBusinessDepreciation(0, 6, "2021-06-17", "2025-12-17")).toBe(0);
+    expect(nonBusinessDepreciation(3_000_000, 34, "2021-06-17", "2025-12-17")).toBeNull();
+    // 33 年 × 1.5 = 49.5 → 49 年 → 0.021。3,000,000 × 0.9 × 0.021 × 5 年
+    expect(nonBusinessDepreciation(3_000_000, 33, "2021-06-17", "2025-12-17")).toBe(283_500);
+  });
+});
+
 describe("手放す・取り消す (DB)", () => {
   let t: TestDb;
   beforeEach(() => {
@@ -272,6 +463,60 @@ describe("手放す・取り消す (DB)", () => {
     expect(records().map((r) => r.fiscal_year)).toEqual([2024, 2025]);
     expect(t.all("SELECT id FROM journals WHERE id = ?", a.disposal_journal_id)).toEqual([]);
     expect(t.all("SELECT id FROM journals WHERE id = ?", recs[2].posted_journal_id)).toEqual([]);
+  });
+
+  it("譲渡費用・家事の分・売った相手を台帳に保存し、取り消すと空に戻る。仕訳は貸借が合う", async () => {
+    const id = await createFixedAsset(base);
+    await disposeFixedAsset(id, {
+      kind: "sale",
+      date: "2026-06-30",
+      price: 2_000_000,
+      receiveTo: "241",
+      cost: 55_000,
+      costPaidFrom: "110",
+      privateTaxable: true,
+      buyer: "架空モータース",
+    });
+    const a = loadAsset(id);
+    expect(a).toMatchObject({
+      status: "sold",
+      disposal_price: 2_000_000,
+      disposal_cost: 55_000,
+      disposal_private_taxable: 1,
+      disposal_buyer: "架空モータース",
+    });
+    const journalLines = t.all<{ account_code: string; debit_amount: number; credit_amount: number; tax_code: string }>(
+      "SELECT account_code, debit_amount, credit_amount, tax_code FROM journal_lines WHERE journal_id = ? ORDER BY account_code",
+      a.disposal_journal_id,
+    );
+    // 帳簿価額は台帳の計算 (1,747,500)。売った額との差 (益 252,500) は事業主借
+    expect(journalLines.map((l) => [l.account_code, l.debit_amount, l.credit_amount])).toEqual([
+      ["110", 0, 55_000],
+      ["162", 0, 1_747_500],
+      ["190", 55_000, 0],
+      ["241", 2_000_000, 0],
+      ["290", 0, 252_500],
+    ]);
+    expect(journalLines.reduce((s, l) => s + l.debit_amount - l.credit_amount, 0)).toBe(0);
+    expect(journalLines.every((l) => l.tax_code === "OUT")).toBe(true);
+    // DB から読んだ行でも、家事の分の譲渡所得が出る
+    const { parts } = transferPartsForYear([a], 2026);
+    expect(parts.map((p) => [Boolean(p.privateUse), p.revenue, p.expense, p.buyer])).toEqual([
+      [false, 1_600_000, 44_000, "架空モータース"],
+      [true, 400_000, 11_000, "架空モータース"],
+    ]);
+
+    await cancelDisposal(id);
+    expect(loadAsset(id)).toMatchObject({
+      status: "active",
+      disposed_at: null,
+      disposal_price: 0,
+      disposal_cost: 0,
+      disposal_private_taxable: 0,
+      disposal_buyer: null,
+    });
+    // 手放した時の仕訳も、手放した月までの償却の仕訳も消える
+    expect(t.scalar<number>("SELECT COUNT(*) FROM journals")).toBe(0);
   });
 
   it("手放した年の償却を年末に仕訳化していたら、手放した月までの額で作り直す", async () => {

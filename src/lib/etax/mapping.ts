@@ -26,16 +26,27 @@ import type { SubsidyStatement } from "./kob210";
 import {
   DEFAULT_SHUMOKU,
   combineWithTransfer,
+  parseDeductionDetail,
   parseLossDetail,
   parseTransferDetail,
   slipKind,
   totalSlips,
-  transferIncomeForReturn,
+  transferForReturn,
 } from "@/lib/income-tax-return";
-import { calculateSalaryIncome, incomeAdjustmentForPension } from "@/lib/tax-calculator";
+import { computeFamilyDeductions } from "@/lib/family-deductions";
+import { calculateSalaryIncome, incomeAdjustmentForChildren, incomeAdjustmentForPension } from "@/lib/tax-calculator";
+import { birthdayToWareki } from "./codes";
 import type { ShohiCommonData } from "./shohi-common";
-import type { ShohiPurchaseTableData, ShohiRateTableData, ShohiSpecialTableData } from "./shohi-fuhyo";
-import { settleThirdPeriod, type LossReturnData, type TransferIncomeRow } from "./koa020";
+import type { ShohiPurchaseTableData, ShohiRateTableData } from "./shohi-fuhyo";
+import {
+  settleThirdPeriod,
+  type FuyoShinzokuInfo,
+  type HaigushaInfo,
+  type HonninInfo,
+  type KifuInfo,
+  type LossReturnData,
+  type TransferIncomeRow,
+} from "./koa020";
 import { specialRuleFor, type ConsumptionTaxResult } from "@/lib/consumption-tax";
 import type {
   TaxReturn,
@@ -146,6 +157,12 @@ export function taxReturnToIncomeReturnData(
   // 第一表「その他」の青色申告特別控除額 (ABB00800) にも、実際に引いた額を書く
   // (決算書の AMF00510 と同じ額になる。koa210.ts computeBlueProfitLoss)
   const blueSpecial = Math.min(Math.max(0, tr.blue_special_deduction), Math.max(0, tr.income_total));
+  // 家族の控除・寄附金控除 (migration v20。それより前の行は 0)
+  const amount = (v: number | null | undefined) => Math.max(0, Math.round(v ?? 0));
+  const specificRelative = amount(tr.specific_relative_deduction);
+  const disability = amount(tr.disability_deduction);
+  const widow = amount(tr.single_parent_deduction);
+  const donation = amount(tr.donation_deduction);
   // 所得控除合計 (basic + その他)
   const kojoGoukei =
     tr.basic_deduction +
@@ -154,8 +171,12 @@ export function taxReturnToIncomeReturnData(
     tr.earthquake_insurance_deduction +
     tr.spouse_deduction +
     tr.dependents_deduction +
+    specificRelative +
+    disability +
+    widow +
     tr.medical_deduction +
-    tr.small_business_deduction;
+    tr.small_business_deduction +
+    donation;
 
   // 事業所得 = 売上 − 経費 − 青色申告特別控除
   const businessIncome = tr.income_total - blueSpecial;
@@ -168,14 +189,75 @@ export function taxReturnToIncomeReturnData(
   const transfer = parseTransferDetail(tr.transfer_detail);
   // 合計 (⑫)。事業の赤字は給与・年金の所得・総合譲渡から差し引く (損益通算)。引き切れない赤字はマイナスのまま書く
   // (第四表 (一) の「損失額又は所得金額の合計額」と同じ額)。長期の譲渡所得は損益通算の後に 1/2
-  const goukei = combineWithTransfer(businessIncome + salaryIncome + pensionIncome, transfer).total;
+  const ordinary = businessIncome + salaryIncome + pensionIncome;
+  const combined = combineWithTransfer(ordinary, transfer);
+  const goukei = combined.total;
   const totalIncome = tr.total_income ?? Math.max(0, goukei);
+  // 第一表の総合譲渡 (ケ・コ・⑪)。収入ではなく、特別控除の後の所得を書く (経常所得の赤字を差し引く年は、差し引いた後)
+  const forReturn = transferForReturn(ordinary, transfer);
+  // 第二表の内訳。必要経費等 = 取得費 + 譲渡費用。家事の分の損のうち無かったものとされた額は、必要経費等から除いて
+  // 差引金額を第四表・第一表の額と合わせる (差引金額 = 収入 − 必要経費等)
   const transferRows: TransferIncomeRow[] = transfer
     ? [
-        { kind: "譲渡（短期）", income: transfer.shortRevenue, expense: transfer.shortCost },
-        { kind: "譲渡（長期）", income: transfer.longRevenue, expense: transfer.longCost },
+        { kind: "譲渡（短期）", income: transfer.shortRevenue, expense: transfer.shortRevenue - transfer.shortNet },
+        { kind: "譲渡（長期）", income: transfer.longRevenue, expense: transfer.longRevenue - transfer.longNet },
       ].filter((r) => r.income > 0 || r.expense > 0)
     : [];
+
+  // 家族と寄附金 (確定申告ページで登録した内容)。控除の額は tax_returns の列、○ を付ける欄はここから決める
+  const detail = parseDeductionDetail(tr.deduction_detail);
+  const family = detail.family;
+  const fam = family ? computeFamilyDeductions(family, tr.year, totalIncome) : null;
+  const spouse = family?.spouse ?? null;
+  const spouseBirthday = spouse ? birthdayToWareki(spouse.birthday) : null;
+  // 配偶者: 控除を受ける人と、控除は受けないが同一生計配偶者の人 (本人の所得が 1,000 万円を超える年。住民税の「同一」)
+  const haigusha: HaigushaInfo | undefined =
+    spouse && fam && spouseBirthday && (fam.spouse > 0 || fam.spouseSameLivelihood)
+      ? {
+          name: spouse.name,
+          birthday: spouseBirthday,
+          shogaisha: fam.disabilityDetail.spouse > 0 && spouse.disability === "general",
+          tokubetsu_shogaisha: fam.disabilityDetail.spouse > 0 && spouse.disability === "special",
+          douikyo: fam.spouse === 0 && fam.spouseSameLivelihood,
+        }
+      : undefined;
+  const fuyoShinzoku: FuyoShinzokuInfo[] = [];
+  (family?.dependents ?? []).forEach((d, i) => {
+    const r = fam?.dependentResults[i];
+    const birthday = birthdayToWareki(d.birthday);
+    if (!r || r.kind === null || !birthday) return;
+    fuyoShinzoku.push({
+      name: d.name,
+      zokugara: d.relation,
+      birthday,
+      shogaisha: r.disability > 0 && d.disability === "general",
+      tokubetsu_shogaisha: r.disability > 0 && d.disability === "special",
+      tokutei_shinzoku_man: r.specificRelative > 0 ? Math.round(r.specificRelative / 10_000) : undefined,
+      under16: r.kind === "under16",
+    });
+  });
+  const honnin: HonninInfo | undefined =
+    family && fam && (fam.widowKind !== null || family.self.disability !== "none")
+      ? {
+          kafu: fam.widowKind === "widow",
+          kafu_genin: fam.widowKind === "widow" ? family.self.widowCause : undefined,
+          hitorioya: fam.widowKind === "single_parent",
+          shogaisha: family.self.disability === "general",
+          tokubetsu_shogaisha: family.self.disability === "special",
+        }
+      : undefined;
+  // 寄附金: 申告書の欄は 1 つなので、寄附先が複数の時は「○○ ほか 2 件」と合計を書く
+  const donations = detail.donations;
+  const donationTotal = donations.reduce((a, d) => a + d.amount, 0);
+  const furusatoTotal = donations.filter((d) => d.furusato).reduce((a, d) => a + d.amount, 0);
+  const kifu: KifuInfo | undefined =
+    donation > 0 && donations.length > 0
+      ? {
+          name: donations.length > 1 ? `${donations[0].name} ほか${donations.length - 1}件` : donations[0].name,
+          address: donations[0].address,
+          amount: donationTotal,
+        }
+      : undefined;
 
   // 公的年金等以外の合計所得金額 (公的年金等控除の区分を決めた額)。給与所得は、給与と年金の両方がある時の
   // 所得金額調整控除を差し引く前の額で数える (income-tax-return.ts と同じ)
@@ -198,15 +280,45 @@ export function taxReturnToIncomeReturnData(
   // 予定納税額 (ABB00730) と、第 3 期分の税額 (ABB00750 納める税金 / ABB00760 還付される税金)
   const yotei = Math.max(0, Math.round(opts?.yoteiNouzei ?? 0));
 
+  // 所得金額調整控除を受けた時の、給与の「区分」: 1 子ども・特別障害者等 / 2 給与と年金の両方 / 3 どちらも
+  const childAdjustment =
+    Boolean(tr.income_adjustment_child) && salaryRevenue > 0 && incomeAdjustmentForChildren(salaryRevenue) > 0;
+  const adjusted = amount(tr.income_adjustment) > 0;
+  const kyuyoKubun: 1 | 2 | 3 | undefined = !adjusted
+    ? undefined
+    : childAdjustment && pensionAdjustment > 0
+      ? 3
+      : childAdjustment
+        ? 1
+        : pensionAdjustment > 0
+          ? 2
+          : undefined;
+
   // 第四表 (損失申告用): 純損失の年 (青色) か、前の年の損失を差し引く年
   const netLoss = tr.return_type === "blue" ? Math.max(0, Math.round(tr.net_loss ?? (goukei < 0 ? -goukei : 0))) : 0;
+  // 翌年以後に繰り越す額は、前の年に繰り戻して還付を受ける分 (繰戻し還付) を除く
+  const carriedForward = Math.max(0, netLoss - amount(tr.loss_carryback));
   const carried = parseLossDetail(tr.loss_carryforward_detail);
   const carryUsed = Math.max(0, Math.round(tr.loss_carryforward_used ?? 0));
   const sonshitsu: LossReturnData | undefined =
     netLoss > 0 || carried.some((c) => c.available > 0)
       ? {
-          keijo_shotoku: goukei,
-          aoiro_sonshitsu: netLoss || undefined,
+          keijo_shotoku: transfer ? ordinary : goukei,
+          keijo_after: transfer ? combined.ordinary : undefined,
+          jouto: transfer
+            ? {
+                short_net: transfer.shortAfterOffset,
+                long_net: transfer.longAfterOffset,
+                short_deduction: transfer.shortDeduction,
+                long_deduction: transfer.longDeduction,
+                short: transfer.short,
+                long: transfer.long,
+                short_after: combined.short,
+                long_after: combined.long,
+              }
+            : undefined,
+          aoiro_sonshitsu: carriedForward || undefined,
+          junsonshitsu: netLoss || undefined,
           carried,
           income_after_carryforward: Math.max(0, totalIncome - carryUsed),
         }
@@ -217,10 +329,12 @@ export function taxReturnToIncomeReturnData(
 
     // 収入金額等
     eigyo_income: tr.revenue_total,
+    kyuyo_kubun: salaryRevenue > 0 ? kyuyoKubun : undefined,
     kyuyo_income: salaryRevenue > 0 ? salaryRevenue : undefined,
     koteki_nenkin: pensionRevenue > 0 ? pensionRevenue : undefined,
-    soku_jouto_tanki: transfer && transfer.shortRevenue > 0 ? transfer.shortRevenue : undefined,
-    soku_jouto_choki: transfer && transfer.longRevenue > 0 ? transfer.longRevenue : undefined,
+    // 総合譲渡の短期 (ケ)・長期 (コ) は、特別控除の後の所得 (収入ではない)。0 の欄は出さない
+    soku_jouto_tanki: transfer && forReturn.short !== 0 ? forReturn.short : undefined,
+    soku_jouto_choki: transfer && forReturn.long !== 0 ? forReturn.long : undefined,
 
     // 所得金額等。tax_returns.income_total は「売上 − 経費」(青色申告特別控除前) なので、
     // 申告書の所得金額 (①・⑫) には控除後の金額を入れる。控除前のままだと
@@ -229,8 +343,8 @@ export function taxReturnToIncomeReturnData(
     kyuyo_shotoku: salaryRevenue > 0 ? salaryIncome : undefined,
     koteki_nenkin_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
     zatsu_shotoku: pensionRevenue > 0 ? pensionIncome : undefined,
-    // 総合譲渡・一時 (⑪) = 短期 + 長期 × 1/2 (特別控除の後・経常所得との損益通算の前)
-    soku_jouto_ichiji: transfer ? transferIncomeForReturn(transfer) : undefined,
+    // 総合譲渡・一時 (⑪) = ケ + コ × 1/2 (譲渡が全体で赤字の年は、ケ + コ)
+    soku_jouto_ichiji: transfer ? forReturn.income : undefined,
     goukei_shotoku: goukei,
 
     // 所得控除
@@ -239,8 +353,15 @@ export function taxReturnToIncomeReturnData(
     shokibo_kojo: tr.small_business_deduction,
     seimei_kojo: tr.life_insurance_deduction,
     jishin_kojo: tr.earthquake_insurance_deduction,
+    kifu_kojo: donation > 0 ? donation : undefined,
+    kafu_hitori_kojo: widow > 0 ? widow : undefined,
+    hitorioya: fam?.widowKind === "single_parent",
+    kinro_shogai_kojo: disability > 0 ? disability : undefined,
     haigu_kojo: tr.spouse_deduction,
+    haigu_tokubetsu: fam?.spouseKind === "special",
     fuyou_kojo: tr.dependents_deduction,
+    tokutei_shinzoku_kojo: specificRelative > 0 ? specificRelative : undefined,
+    tokutei_shinzoku_ninzu: fam ? fam.dependentResults.filter((r) => r.specificRelative > 0).length : undefined,
     kiso_kojo: tr.basic_deduction,
     kojo_goukei: kojoGoukei,
 
@@ -258,13 +379,21 @@ export function taxReturnToIncomeReturnData(
 
     // その他
     koteki_igai_goukei: pensionRevenue > 0 ? kotekiIgai : undefined,
+    // 配偶者の合計所得金額: 配偶者控除・配偶者特別控除を受ける年だけ
+    haigusha_shotoku: spouse && fam && fam.spouse > 0 ? spouse.income : undefined,
     aoiro_tokubetsu_kojo: blueSpecial || undefined,
     kurikoshi_sonshitsu: carryUsed > 0 ? carryUsed : undefined,
     shotoku_kingaku_chosei: Math.max(0, Math.round(tr.income_adjustment ?? 0)) || undefined,
+    kurimodoshi: Math.min(netLoss, amount(tr.loss_carryback)) || undefined,
 
     sonshitsu,
 
     jouto_ichiji: transferRows.length > 0 ? transferRows : undefined,
+    kifu,
+    honnin,
+    furusato_kifu: donation > 0 && furusatoTotal > 0 ? furusatoTotal : undefined,
+    haigusha,
+    fuyo_shinzoku: fuyoShinzoku.length > 0 ? fuyoShinzoku : undefined,
   };
 }
 
@@ -851,8 +980,9 @@ function shohiCommonFromResult(result: ConsumptionTaxResult, year: number): Shoh
     // 消費税額 → 第一表 ②・第二表 ⑪⑮⑯
     shohizei: result.salesTax.total,
     shohizei_by_rate: { reduced: result.salesTax.reduced, standard: result.salesTax.standard },
-    // 控除対象仕入税額 → 第一表 ④⑦
+    // 控除対象仕入税額 → 第一表 ④ / 貸倒れに係る税額 → ⑥ (控除税額小計 ⑦ は ④ + ⑥)
     kojo_zeigaku: result.credit.total,
+    kashidaore_zeigaku: result.badDebtTax.total > 0 ? result.badDebtTax.total : undefined,
     // 控除不足還付税額 (控除の方が多い時) → 第一表 ⑧⑰
     kojo_fusoku_kanpu: result.nationalRefund > 0 ? result.nationalRefund : undefined,
     // 差引税額 → 第一表 ⑨⑱
@@ -882,6 +1012,7 @@ function rateTableFromResult(result: ConsumptionTaxResult): ShohiRateTableData {
     taika: rateAmounts(result.salesExcluded),
     salesTax: rateAmounts(result.salesTax),
     credit: rateAmounts(result.credit),
+    badDebtTax: result.badDebtTax.total > 0 ? rateAmounts(result.badDebtTax) : undefined,
     refund: result.nationalRefund > 0 ? result.nationalRefund : undefined,
     due: result.nationalDue,
     localRefund: result.localRefund > 0 ? result.localRefund : undefined,
@@ -954,15 +1085,24 @@ export function consumptionResultToSpecialData(
       taxBase: rateAmounts(result.taxBase),
       salesTax: rateAmounts(result.salesTax),
       credit: rateAmounts(result.credit),
+      badDebtTax: result.badDebtTax.total > 0 ? rateAmounts(result.badDebtTax) : undefined,
     },
   };
+}
+
+/** 売上割合 (%) の 10 倍 → "75.3" (書式は ZZZ.Z) */
+function ratioText(tenths: number): string {
+  const v = Math.min(1000, Math.max(0, Math.floor(tenths)));
+  return `${Math.floor(v / 10)}.${v % 10}`;
 }
 
 /**
  * 簡易課税の計算結果 → 消費税の申告書 (簡易課税用)。
  *
- * @param c.jigyoKubun 事業区分 (第 1 種〜第 6 種)。計算に使ったものと同じ区分を渡す
- *   (SIMPLIFIED_BUSINESS_TYPES の kubun)
+ * 売上のある事業区分が 2 つ以上の時 (result.simplified) は、付表 5-3 の「3」(事業区分ごとの売上・消費税額) と
+ * 二面 (原則計算・特例計算・選んだ計算) を書き、第一表の参考事項に区分ごとの課税売上高・売上割合・特例計算の有無を書く。
+ *
+ * @param c.jigyoKubun 主な事業区分 (第 1 種〜第 6 種)。1 種類の事業の時は、計算に使った区分 (result.businessKubun) を優先する
  */
 export function consumptionResultToSimplifiedData(
   result: ConsumptionTaxResult,
@@ -971,13 +1111,39 @@ export function consumptionResultToSimplifiedData(
   if (result.method !== "simplified") {
     throw new Error("簡易課税の計算結果ではありません (簡易課税用の申告書は、簡易課税の時だけ作れます)。");
   }
+  const multi = result.simplified;
+  const single = multi?.options.find((o) => o.kind === "single");
   return {
     ...shohiCommonFromResult(result, c.year),
-    jigyo_kubun: c.jigyoKubun,
+    jigyo_kubun: result.businessKubun ?? c.jigyoKubun,
+    jigyo_uriage: multi
+      ? multi.rows.map((r) => ({ kubun: r.kubun, sales: r.sales.total, ratio: ratioText(r.ratioTenths) }))
+      : [{ kubun: result.businessKubun ?? c.jigyoKubun, sales: result.salesExcluded.total, ratio: "100.0" }],
+    tokurei_keisan: multi ? multi.chosen.kind !== "principle" : undefined,
     // この課税期間の課税売上高 (第一表 ⑮) = 課税売上 (税抜) + 免税売上
     kazei_uriage: result.salesExcluded.total + nonNegative(c.exportSales),
     fuhyo43: rateTableFromResult(result),
-    // 付表 5-3: 1 種類の事業の専業者 (控除対象仕入税額の計算の基礎となる消費税額 × みなし仕入率)
-    fuhyo53: { salesTax: rateAmounts(result.salesTax), credit: rateAmounts(result.credit) },
+    // 付表 5-3: 1 種類の事業の専業者は ⑤ (基礎となる消費税額 × みなし仕入率)、2 種類以上の事業は ⑥〜㊲
+    fuhyo53: {
+      salesTax: rateAmounts(result.salesTax),
+      credit: rateAmounts(result.credit),
+      multi: multi
+        ? {
+            salesTotal: rateAmounts(multi.salesTotal),
+            taxTotal: rateAmounts(multi.taxTotal),
+            rows: multi.rows.map((r) => ({
+              kubun: r.kubun,
+              sales: rateAmounts(r.sales),
+              ratio: ratioText(r.ratioTenths),
+              tax: rateAmounts(r.tax),
+            })),
+            principle: rateAmounts(multi.options.find((o) => o.kind === "principle")!.credit),
+            single: single ? { kubun: single.kubuns[0], credit: rateAmounts(single.credit) } : undefined,
+            pairs: multi.options
+              .filter((o) => o.kind === "pair")
+              .map((o) => ({ kubuns: [o.kubuns[0], o.kubuns[1]], credit: rateAmounts(o.credit) })),
+          }
+        : undefined,
+    },
   };
 }

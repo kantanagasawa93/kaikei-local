@@ -1354,6 +1354,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V19_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 20,
+            description: "bad_debt_tax_classes_disposal_cost_family_deductions",
+            sql: migrations::SCHEMA_V20_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

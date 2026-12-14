@@ -22,7 +22,7 @@
  */
 
 import type { EtaxContext } from "./types";
-import { EMBEDDED_FORM_VERSIONS, isoToWareki, yearToWareki } from "./codes";
+import { EMBEDDED_FORM_VERSIONS, isoToWareki, yearMonthToWareki } from "./codes";
 import { type XmlNode, el, elc, ref } from "./xml-builder";
 import { itRef } from "./it-section";
 import { chunk, etaxText, formAttrs, genMmdd, genTel, genYymm, genYymmdd, group, isValidWareki, yen } from "./parts";
@@ -426,9 +426,9 @@ function decimal(value: number, digits: number): string {
 }
 
 function depreciationRow(item: DepreciationItem): XmlNode {
-  // 取得年月 (gen:yymm)。XSD が受け付ける元号は昭和・平成・令和だけ
+  // 取得年月 (gen:yymm)。XSD が受け付ける元号は昭和・平成・令和だけ。元号は年ではなく年月で決める (2019 年 4 月は平成 31 年)
   const [y, m] = item.acquired.split("-").map((v) => parseInt(v, 10));
-  const acquired = y && m >= 1 && m <= 12 ? { ...yearToWareki(y), mm: m } : null;
+  const acquired = y && m >= 1 && m <= 12 ? { ...yearMonthToWareki(y, m), mm: m } : null;
   const acquiredOk = acquired && ["昭和", "平成", "令和"].includes(acquired.era) && acquired.yy >= 1 && acquired.yy <= 99;
 
   const usefulYears = Math.round(item.useful_years);

@@ -39,7 +39,7 @@ export {
   type YoteiNouzei,
 } from "./storage";
 export { buildEtaxConfirmationPdf, type EtaxPdfInput } from "./pdf";
-export { crossCheckShotoku, crossCheckFixedAssets } from "./cross-check";
+export { crossCheckCarriedLosses, crossCheckShotoku, crossCheckFixedAssets } from "./cross-check";
 export { buildKOB210Part, type SubsidyStatement } from "./kob210";
 export {
   taxReturnToIncomeReturnData,

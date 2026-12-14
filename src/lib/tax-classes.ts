@@ -18,6 +18,10 @@ export const TAX_CLASSES: TaxClass[] = [
   // (基準期間の課税売上高が 1 億円以下などの事業者。2029-09 まで) ので、この税区分にしない
   { code: "P10N",  name: "課対仕入10%(インボイスなし)",     rate: 10, kind: "taxable_purchase", reduced: false, sort_order: 102, no_invoice: true },
   { code: "P08RN", name: "課対仕入8%(軽)(インボイスなし)", rate: 8,  kind: "taxable_purchase", reduced: true,  sort_order: 104, no_invoice: true },
+  // 貸倒れ (課税売上の売掛金などが回収できなくなった)。貸倒金の行に付ける。売上にも仕入にも数えず、含まれる消費税額を
+  // 申告書 ⑥「貸倒れに係る税額」として差し引く (migration v20。DB の kind は CHECK 制約の都合で out_of_scope)
+  { code: "BD10",  name: "貸倒れ10%",    rate: 10, kind: "out_of_scope", reduced: false, sort_order: 110, bad_debt: true },
+  { code: "BD08R", name: "貸倒れ8%(軽)", rate: 8,  kind: "out_of_scope", reduced: true,  sort_order: 112, bad_debt: true },
 ];
 
 /** インボイスのある課税仕入の税区分 → インボイスの無い同じ税率の税区分 (見直しの付け替え用) */

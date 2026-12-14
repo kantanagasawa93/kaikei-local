@@ -1,14 +1,21 @@
 import { describe, it, expect } from "vitest";
 import {
   applyLossCarryforward,
+  carriedLossMismatches,
   carriedLossesFromReturns,
   computeIncomeTaxReturn,
+  donationDeductionOf,
+  estimateLossCarryback,
   looksLikeBusinessPayment,
+  parseDeductionDetail,
   parseLossDetail,
   taxReturnColumns,
   totalSlips,
+  type Donation,
   type IncomeTaxReturnInput,
 } from "@/lib/income-tax-return";
+import { EMPTY_FAMILY, type FamilyInfo } from "@/lib/family-deductions";
+import { crossCheckCarriedLosses } from "@/lib/etax/cross-check";
 import type { WithholdingSlip } from "@/types";
 
 function slip(p: Partial<WithholdingSlip>): WithholdingSlip {
@@ -407,5 +414,272 @@ describe("配偶者控除の上限 (本人の合計所得金額)", () => {
     expect(at(9_200_000, 380_000).some((n) => n.includes("320,000 円 まで"))).toBe(true);
     expect(at(9_200_000, 260_000)).toEqual([]);
     expect(at(10_500_000, 130_000).some((n) => n.includes("受けられません"))).toBe(true);
+  });
+});
+
+describe("家族の情報から計算する控除 (配偶者・扶養・特定親族・障害者・寡婦/ひとり親)", () => {
+  /** 配偶者 (所得なし・41 歳) + 16 歳の子 + アルバイトの所得が 100 万円の 20 歳の子 (架空) */
+  const family: FamilyInfo = {
+    self: { disability: "none", status: "none" },
+    spouse: { name: "山田花子", birthday: "1985-04-02", income: 0, disability: "none", livesTogether: true },
+    dependents: [
+      { name: "山田一郎", relation: "子", birthday: "2010-05-01", income: 0, disability: "none", livesTogether: true },
+      { name: "山田二郎", relation: "子", birthday: "2006-04-02", income: 1_000_000, disability: "none", livesTogether: true },
+    ],
+  };
+  const donations: Donation[] = [
+    { name: "架空市", address: "東京都千代田区千代田1-1-1", amount: 50_000, furusato: true },
+    { name: "認定NPO法人サンプル", amount: 10_000, furusato: false },
+  ];
+
+  it("合計所得金額から家族の控除と寄附金控除を計算し、税額まで (手計算)", () => {
+    const i = input({ revenue: 8_000_000, expense: 3_000_000, extraSocialInsurance: 500_000, family, donations });
+    const r = computeIncomeTaxReturn(i);
+    expect(r.totalIncome).toBe(4_350_000);
+    expect(r.basicDeduction).toBe(1_040_000);
+    expect(r).toMatchObject({
+      spouseDeduction: 380_000,
+      dependentsDeduction: 380_000,
+      specificRelativeDeduction: 410_000,
+      disabilityDeduction: 0,
+      widowDeduction: 0,
+      donationTotal: 60_000,
+      furusatoTotal: 50_000,
+      donationDeduction: 58_000,
+    });
+    // 1,040,000 + 500,000 + 380,000 + 380,000 + 410,000 + 58,000
+    expect(r.deductionTotal).toBe(2_768_000);
+    expect(r.taxableIncome).toBe(1_582_000);
+    expect(r.incomeTax).toBe(79_100);
+    expect(r.reconstructionTax).toBe(1_661);
+    expect(r.taxDue).toBe(80_700);
+    const text = r.info.join("\n");
+    expect(text).toContain("配偶者控除 380,000 円・扶養控除 380,000 円・特定親族特別控除 410,000 円");
+    expect(text).toContain("マイナンバーは保存していない");
+    expect(text).toContain("寄附金控除 58,000 円");
+    expect(text).toContain("ワンストップ特例");
+
+    const cols = taxReturnColumns(i, r);
+    expect(cols).toMatchObject({
+      spouse_deduction: 380_000,
+      dependents_deduction: 380_000,
+      specific_relative_deduction: 410_000,
+      disability_deduction: 0,
+      single_parent_deduction: 0,
+      donation_deduction: 58_000,
+      loss_carryback: 0,
+    });
+    // 保存した行から、家族と寄附金を読み直せる (次に開いた時・翌年に引き継ぐ時)
+    expect(parseDeductionDetail(cols.deduction_detail)).toMatchObject({ family, donations });
+  });
+
+  it("家族を登録している年は、画面で入れた配偶者控除・扶養控除の額を使わない", () => {
+    const self: FamilyInfo = { ...EMPTY_FAMILY, self: { disability: "general", status: "none" } };
+    const r = computeIncomeTaxReturn(input({ revenue: 5_000_000, expense: 0, spouse: 380_000, dependents: 760_000, family: self }));
+    expect(r).toMatchObject({ spouseDeduction: 0, dependentsDeduction: 0, disabilityDeduction: 270_000 });
+    expect(r.family).not.toBeNull();
+    // 何も入っていない家族は「登録していない」扱いで、画面の額を使う
+    const empty = computeIncomeTaxReturn(
+      input({ revenue: 5_000_000, expense: 0, spouse: 380_000, dependents: 760_000, family: EMPTY_FAMILY }),
+    );
+    expect(empty).toMatchObject({ spouseDeduction: 380_000, dependentsDeduction: 760_000, disabilityDeduction: 0, family: null });
+    expect(taxReturnColumns(input({ family: EMPTY_FAMILY }), empty).deduction_detail).toBe('{"family":null,"donations":[]}');
+  });
+
+  it("本人の所得で変わる: 1,000 万円を超えると配偶者控除が無くなり、理由を出す", () => {
+    const r = computeIncomeTaxReturn(input({ revenue: 12_000_000, expense: 0, family }));
+    expect(r.totalIncome).toBe(11_350_000);
+    expect(r.spouseDeduction).toBe(0);
+    expect(r.dependentsDeduction).toBe(380_000);
+    // 決まりどおりで控除が無いことは、警告 (notes) ではなく「計算に入れたこと」(info) に出す
+    expect(r.info.some((n) => n.includes("1,000 万円を超える"))).toBe(true);
+    expect(r.notes).toEqual([]);
+  });
+
+  it("寡婦控除・ひとり親控除は、合計所得金額 500 万円まで。保存する列は single_parent_deduction", () => {
+    const widow: FamilyInfo = { ...EMPTY_FAMILY, self: { disability: "none", status: "widow", widowCause: 1 } };
+    const i = input({ revenue: 4_000_000, expense: 0, family: widow });
+    const r = computeIncomeTaxReturn(i);
+    expect(r.widowDeduction).toBe(270_000);
+    expect(taxReturnColumns(i, r).single_parent_deduction).toBe(270_000);
+    expect(r.info.some((n) => n.includes("寡婦控除 270,000 円"))).toBe(true);
+    const over = computeIncomeTaxReturn(input({ revenue: 6_000_000, expense: 0, family: widow }));
+    expect(over.widowDeduction).toBe(0);
+    expect(over.info.some((n) => n.includes("500 万円を超える"))).toBe(true);
+    expect(over.notes).toEqual([]);
+    const single: FamilyInfo = {
+      self: { disability: "none", status: "single_parent" },
+      spouse: null,
+      dependents: [family.dependents[0]],
+    };
+    expect(computeIncomeTaxReturn(input({ revenue: 4_000_000, expense: 0, family: single })).widowDeduction).toBe(350_000);
+  });
+
+  it("23 歳未満の扶養親族がいれば、印を付けなくても所得金額調整控除 (給与 850 万円超) を引く", () => {
+    const slips = [slip({ payment_amount: 10_000_000 })];
+    const withFamily = computeIncomeTaxReturn(input({ slips, family }));
+    expect(withFamily.incomeAdjustmentChild).toBe(true);
+    expect(withFamily.incomeAdjustment.child).toBe(150_000);
+    expect(withFamily.notes.some((n) => n.includes("所得金額調整控除 (最大 15 万円)"))).toBe(false);
+    const without = computeIncomeTaxReturn(input({ slips }));
+    expect(without.incomeAdjustment.child).toBe(0);
+    expect(without.notes.some((n) => n.includes("所得金額調整控除 (最大 15 万円)"))).toBe(true);
+    // 配偶者だけ (子も特別障害者もいない) は当てはまらない
+    const spouseOnly = computeIncomeTaxReturn(input({ slips, family: { ...family, dependents: [] } }));
+    expect(spouseOnly.incomeAdjustment.child).toBe(0);
+  });
+});
+
+describe("寄附金控除 (所得税法 78 条)", () => {
+  it("(寄附金の合計と、総所得金額等の 40% の少ない方) − 2,000 円", () => {
+    expect(donationDeductionOf(50_000, 3_000_000)).toBe(48_000);
+    expect(donationDeductionOf(2_000, 3_000_000)).toBe(0);
+    expect(donationDeductionOf(1_500, 3_000_000)).toBe(0);
+    expect(donationDeductionOf(2_000_000, 3_000_000)).toBe(1_198_000);
+    expect(donationDeductionOf(1_200_000, 3_000_000)).toBe(1_198_000);
+    expect(donationDeductionOf(50_000, 0)).toBe(0);
+    expect(donationDeductionOf(50_000, -100)).toBe(0);
+    expect(donationDeductionOf(0, 3_000_000)).toBe(0);
+  });
+
+  it("所得の 40% を超える寄附は、超えた分を控除に入れないことを知らせる。繰越損失を引いた後の所得で見る", () => {
+    const r = computeIncomeTaxReturn(
+      input({
+        revenue: 2_650_000,
+        expense: 0, // 事業所得 2,000,000
+        carriedLosses: [{ year: 2025, available: 1_000_000 }],
+        donations: [{ name: "架空市", amount: 3_000_000, furusato: true }],
+      }),
+    );
+    expect(r.incomeAfterCarryforward).toBe(1_000_000);
+    expect(r.donationDeduction).toBe(398_000);
+    // 法律どおりの上限なので、警告 (notes) ではなく「計算に入れたこと」(info) に出す
+    expect(r.notes).toEqual([]);
+    const text = r.info.join("\n");
+    expect(text).toContain("寄附金控除 398,000 円 を差し引きました (寄附金 400,000 円 − 2,000 円)");
+    expect(text).toContain("総所得金額等 (1,000,000 円) の 40% までです (寄附金 3,000,000 円 のうち 400,000 円)");
+  });
+
+  it("赤字の年・2,000 円以下の寄附は、控除にならなかったことを知らせる (警告にはしない)", () => {
+    const loss = computeIncomeTaxReturn(
+      input({ revenue: 0, expense: 500_000, donations: [{ name: "架空市", amount: 30_000, furusato: true }] }),
+    );
+    expect(loss.donationDeduction).toBe(0);
+    expect(loss.notes).toEqual([]);
+    expect(loss.info.join("\n")).toContain(
+      "寄附金 30,000 円 は、寄附金控除になりませんでした。寄附金控除に入れられるのは、総所得金額等 (0 円) の 40% までです (寄附金 30,000 円 のうち 0 円)",
+    );
+    const small = computeIncomeTaxReturn(
+      input({ revenue: 3_000_000, expense: 0, donations: [{ name: "架空団体", amount: 1_500, furusato: false }] }),
+    );
+    expect(small.donationDeduction).toBe(0);
+    expect(small.notes).toEqual([]);
+    expect(small.info.join("\n")).toContain("寄附金 1,500 円 は、寄附金控除になりませんでした (2,000 円 を超えた分が控除になります)");
+  });
+
+  it("金額の無い寄附は数えない・保存しない", () => {
+    const i = input({ revenue: 3_000_000, expense: 0, donations: [{ name: "下書き", amount: 0, furusato: true }] });
+    const r = computeIncomeTaxReturn(i);
+    expect(r).toMatchObject({ donationTotal: 0, donationDeduction: 0 });
+    expect(parseDeductionDetail(taxReturnColumns(i, r).deduction_detail).donations).toEqual([]);
+  });
+
+  it("保存した家族・寄附金を読む (壊れた値・古い行は空)", () => {
+    expect(parseDeductionDetail(null)).toEqual({ family: null, donations: [] });
+    expect(parseDeductionDetail("{")).toEqual({ family: null, donations: [] });
+    expect(parseDeductionDetail("null")).toEqual({ family: null, donations: [] });
+    expect(
+      parseDeductionDetail(
+        JSON.stringify({
+          family: { self: {}, spouse: null, dependents: [] },
+          donations: [null, { name: "架空市", amount: "5000", furusato: 1 }, { name: "x", amount: -3 }],
+        }),
+      ),
+    ).toEqual({ family: null, donations: [{ name: "架空市", address: undefined, amount: 5_000, furusato: true }] });
+  });
+});
+
+describe("純損失の繰戻し還付 (所得税法 140 条)", () => {
+  it("還付の見込み = 前の年の税額 − (前の年の課税所得 − 繰り戻す額) の税額。前の年の所得税額まで", () => {
+    // 課税所得 400 万円の税額 372,500 円 → 300 万円の税額 202,500 円
+    expect(estimateLossCarryback(4_000_000, 372_500, 1_000_000)).toEqual({ used: 1_000_000, refund: 170_000 });
+    // 前の年に税額控除で所得税が少なかった時は、その額まで
+    expect(estimateLossCarryback(4_000_000, 100_000, 1_000_000)).toEqual({ used: 1_000_000, refund: 100_000 });
+    // 繰り戻せるのは前の年の課税所得まで
+    expect(estimateLossCarryback(800_000, 40_000, 2_000_000)).toEqual({ used: 800_000, refund: 40_000 });
+    // 差し引いた後の課税所得は千円未満切捨て (2,765,433 → 2,765,000 円 → 税額 179,000 円)
+    expect(estimateLossCarryback(4_000_000, 372_500, 1_234_567)).toEqual({ used: 1_234_567, refund: 193_500 });
+    expect(estimateLossCarryback(0, 0, 500_000)).toEqual({ used: 0, refund: 0 });
+    expect(estimateLossCarryback(4_000_000, 372_500, 0)).toEqual({ used: 0, refund: 0 });
+  });
+
+  it("繰り戻す額は純損失まで。繰り戻した分は翌年に繰り越さない", () => {
+    const base = input({ revenue: 1_000_000, expense: 3_000_000 });
+    const part = computeIncomeTaxReturn({ ...base, lossCarryback: 500_000 });
+    expect(part).toMatchObject({ netLoss: 2_000_000, lossCarryback: 500_000 });
+    expect(part.info.some((n) => n.includes("赤字 1,500,000 円 は、翌年以後 3 年間に繰り越せます") && n.includes("還付請求書"))).toBe(true);
+    const cols = taxReturnColumns({ ...base, lossCarryback: 500_000 }, part);
+    expect(cols).toMatchObject({ net_loss: 2_000_000, loss_carryback: 500_000 });
+    expect(carriedLossesFromReturns(2027, [{ ...cols, loss_carryforward_detail: null }])).toEqual([
+      { year: 2026, available: 1_500_000 },
+    ]);
+
+    const all = computeIncomeTaxReturn({ ...base, lossCarryback: 2_000_000 });
+    expect(all.lossCarryback).toBe(2_000_000);
+    expect(all.info.some((n) => n.includes("全額を前の年に繰り戻します"))).toBe(true);
+    expect(
+      carriedLossesFromReturns(2027, [
+        { year: 2026, return_type: "blue", net_loss: 2_000_000, loss_carryback: 2_000_000, loss_carryforward_detail: null },
+      ]),
+    ).toEqual([]);
+
+    const over = computeIncomeTaxReturn({ ...base, lossCarryback: 3_000_000 });
+    expect(over.lossCarryback).toBe(2_000_000);
+    expect(over.notes.some((n) => n.includes("純損失 (2,000,000 円) まで"))).toBe(true);
+  });
+
+  it("純損失の無い年・白色申告の年は使えない", () => {
+    const profit = computeIncomeTaxReturn(input({ revenue: 3_000_000, expense: 0, lossCarryback: 100_000 }));
+    expect(profit.lossCarryback).toBe(0);
+    expect(profit.notes.some((n) => n.includes("繰戻し還付は使えません"))).toBe(true);
+    const white = computeIncomeTaxReturn(input({ returnType: "white", revenue: 0, expense: 1_000_000, lossCarryback: 100_000 }));
+    expect(white).toMatchObject({ netLoss: 0, lossCarryback: 0 });
+  });
+
+  it("前の年を後から繰戻しに変えたら、翌年分に入れてある繰越損失との食い違いを見つける", () => {
+    // 2026 年分: 赤字 800,000 を翌年に繰り越す前提で、2027 年分を計算済み (800,000 を差し引いた)
+    const y2026 = { year: 2026, return_type: "blue" as const, net_loss: 800_000, loss_carryback: 0, loss_carryforward_detail: null };
+    const entered = [{ year: 2026, available: 800_000 }];
+    expect(carriedLossMismatches(2027, entered, [y2026])).toEqual([]);
+
+    // その後、2026 年分を「全額を前の年に繰り戻す」に変えた → 2027 年分に残る額は 0 (もう一度は差し引けない)
+    const carriedBack = { ...y2026, loss_carryback: 800_000 };
+    expect(carriedLossesFromReturns(2027, [carriedBack])).toEqual([]);
+    expect(carriedLossMismatches(2027, entered, [carriedBack])).toEqual([{ year: 2026, entered: 800_000, fromReturns: 0 }]);
+    // 一部だけ繰り戻した時は、残りの額と比べる
+    expect(carriedLossMismatches(2027, entered, [{ ...y2026, loss_carryback: 300_000 }])).toEqual([
+      { year: 2026, entered: 800_000, fromReturns: 500_000 },
+    ]);
+    // 入れていない (0 円) のに、前の年の申告に赤字が残っている時も見つける
+    expect(carriedLossMismatches(2027, [], [y2026])).toEqual([{ year: 2026, entered: 0, fromReturns: 800_000 }]);
+
+    // アプリに申告の無い年 (控えの第四表を見て入れた額) は比べない
+    expect(carriedLossMismatches(2027, [{ year: 2025, available: 400_000 }, ...entered], [y2026])).toEqual([]);
+    expect(carriedLossMismatches(2027, entered, [])).toEqual([]);
+
+    // e-Tax ページの辻褄チェック: 計算し直すように知らせる
+    const saved = { year: 2027, loss_carryforward_detail: JSON.stringify([{ year: 2026, available: 800_000, used: 800_000 }]) };
+    expect(crossCheckCarriedLosses(saved, [y2026])).toEqual([]);
+    const issues = crossCheckCarriedLosses(saved, [carriedBack]);
+    expect(issues).toHaveLength(1);
+    expect(issues[0]).toContain("2026年分");
+    expect(issues[0]).toContain("800,000 円 として計算していますが");
+    expect(issues[0]).toContain("残っているのは 0 円");
+  });
+
+  it("繰戻しの列が無い古い行 (v19 までに保存) は、純損失をそのまま繰り越す", () => {
+    expect(
+      carriedLossesFromReturns(2027, [{ year: 2026, return_type: "blue", net_loss: 700_000, loss_carryforward_detail: null }]),
+    ).toEqual([{ year: 2026, available: 700_000 }]);
   });
 });

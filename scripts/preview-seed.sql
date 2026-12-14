@@ -14,6 +14,8 @@
 --   - 固定資産 (補助金・長い資産名・買った時の仕訳との結び付き・売った車・一括償却・少額特例) /
 --     自動登録ルール (見直したほうがよいもの) / 前の年の赤字 (純損失の繰越し)
 --   - 登録番号の無い 1 万円以上の領収書 (帳簿の見直し → インボイス)
+--   - 貸倒れ・2 つ目の売上科目 (簡易課税の事業区分) / 家族と寄附金のある前の年の申告 / 赤字の年と、その前の黒字の年
+--     (純損失の繰戻し還付) / 譲渡費用・家事の分・長い売った相手のある、手放した資産
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -219,7 +221,8 @@ INSERT INTO auto_rules (id, bank_account_id, is_income, match_text, match_type, 
 
 INSERT INTO tax_returns (id, year, return_type, status, revenue_total, expense_total, income_total, blue_special_deduction,
   total_income, net_loss, basic_deduction, taxable_income, income_tax, reconstruction_tax, withholding_total, tax_due) VALUES
- ('tr-2024', 2024, 'blue', 'calculated', 1800000, 2600000, -800000, 0, 0, 800000, 480000, 0, 0, 0, 0, 0);
+ ('tr-2024', 2024, 'blue', 'calculated', 1800000, 2600000, -800000, 0, 0, 800000, 480000, 0, 0, 0, 0, 0),
+ ('tr-2023', 2023, 'blue', 'calculated', 5000000, 1870000, 3130000, 650000, 2480000, 0, 480000, 2000000, 102500, 2152, 0, 104600);
 
 -- インボイスの見直し (帳簿の見直し → インボイス) と、車などを手放した時。
 --   r-iv1〜r-iv3: 登録番号 (T + 13 桁) の無い 1 万円以上の領収書 → 一覧に出る
@@ -270,5 +273,43 @@ INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquis
  ('fa5', 'カメラ (架空 フルサイズミラーレス 標準ズームレンズキット 予備バッテリー付き)', '163', '2026-05-20', 385000, NULL, 'straight_line', 100, 'active', NULL, NULL, 0, NULL, 'small_business');
 INSERT INTO fixed_asset_depreciations (id, fixed_asset_id, fiscal_year, depreciation_amount, book_value_after, posted_journal_id) VALUES
  ('fd3', 'fa3', 2025, 382708, 899584, 'fdj3');
+
+-- 貸倒れ・簡易課税の事業区分・家族と寄附金・純損失の繰戻し還付・譲渡費用。
+--   cs7: 雑収入の課税売上 → 簡易課税を選ぶと「売上の科目ごとの事業区分」に科目が 2 つ並ぶ (付表 5-3 の事業区分ごとの計算)
+--   cs8: 売掛金の貸倒れ (税区分 BD10) → 消費税ページの「貸倒れに係る税額」/ cs9: 貸倒金に税区分「貸倒れ」が無い → 注意
+--   ly0〜ly2: 2024 年の開始仕訳・売上・経費 (2024 年分は赤字。tr-2024 は 800,000 円。画面で計算し直すと、日付の例 d4 の
+--     3,300 円も 2024 年の経費に入るので 803,300 円になる) と、tr-2023 (2023 年分は青色の黒字)
+--     → 2024 年分の確定申告の「繰戻し還付」に、2023 年分の所得税からの還付の見込みが出る
+--   tr-2024 の家族 (配偶者・子・長い名前の母) と寄附金 → 2025 年分の確定申告に「2024年分の家族を写す」が出る
+--   fa3 (2025 年に売った前の車): 売った相手 (長い名前)・譲渡費用 (個人のお金で払った = 仕訳には出ない)・
+--     家事で使っていた割合の分も譲渡所得に入れる → 2025 年分の確定申告の「資産ごとの内訳」
+INSERT INTO journals (id, date, description, receipt_id) VALUES
+ ('cs7', '2026-07-31', '架空商事 コンサルティング料', NULL),
+ ('cs8', '2026-09-30', '架空デザイン事務所 売掛金の貸倒れ', NULL),
+ ('cs9', '2026-09-30', '架空デザイン事務所 貸倒れ (税区分を付けていない例)', NULL),
+ ('ly0', '2024-01-01', '開始仕訳 (架空: 事業用の口座に入れた元手)', NULL),
+ ('ly1', '2024-06-30', '架空商事 2024 年の売上', NULL),
+ ('ly2', '2024-09-30', '架空工房 2024 年の外注費', NULL);
+INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
+ ('cs7a', 'cs7', '110', '普通預金',  880000, 0, 'OUT', 0),  ('cs7b', 'cs7', '410', '雑収入', 0,  880000, 'S10', 80000),
+ ('cs8a', 'cs8', '617', '貸倒金',    110000, 0, 'BD10', 10000), ('cs8b', 'cs8', '120', '売掛金', 0, 110000, 'OUT', 0),
+ ('cs9a', 'cs9', '617', '貸倒金',     22000, 0, 'OUT', 0),  ('cs9b', 'cs9', '120', '売掛金', 0,  22000, 'OUT', 0),
+ ('ly0a', 'ly0', '110', '普通預金', 1500000, 0, 'OUT', 0),  ('ly0b', 'ly0', '300', '元入金', 0, 1500000, 'OUT', 0),
+ ('ly1a', 'ly1', '110', '普通預金', 1800000, 0, 'OUT', 0),  ('ly1b', 'ly1', '400', '売上高', 0, 1800000, 'S10', 163636),
+ ('ly2a', 'ly2', '614', '外注工賃', 2600000, 0, 'P10', 236363), ('ly2b', 'ly2', '110', '普通預金', 0, 2600000, 'OUT', 0);
+
+UPDATE tax_returns SET deduction_detail =
+  '{"family":{"self":{"disability":"none","status":"none"},' ||
+  '"spouse":{"name":"山田 花子","birthday":"1985-05-05","income":480000,"disability":"none","livesTogether":true,"businessEmployee":false},' ||
+  '"dependents":[' ||
+  '{"name":"山田 一郎","relation":"子","birthday":"2008-04-02","income":0,"disability":"none","livesTogether":true,"linealAscendant":false,"businessEmployee":false},' ||
+  '{"name":"山田 トメ (とても長い名前の例: 画面の欄からはみ出さないか)","relation":"母","birthday":"1950-01-01","income":300000,"disability":"general","livesTogether":true,"linealAscendant":true,"businessEmployee":false}' ||
+  ']},' ||
+  '"donations":[{"name":"架空市","address":"架空県架空市千代田1-1-1","amount":30000,"furusato":true}]}'
+ WHERE id = 'tr-2024';
+
+UPDATE fixed_assets SET disposal_cost = 33000, disposal_private_taxable = 1,
+  disposal_buyer = '架空中古車センター 千代田大手町店 (架空県架空市千代田1-1-1 とても長い売った相手の例)'
+ WHERE id = 'fa3';
 
 COMMIT;

@@ -38,6 +38,7 @@ import {
 } from "lucide-react";
 import type { TaxReturn, JournalLine, WithholdingSlip, FixedAsset, FixedAssetDepreciation } from "@/types";
 import { loadAccountDirectory, type AccountCategoryMap } from "@/lib/accounts";
+import { LOSS_CARRYFORWARD_YEARS } from "@/lib/income-tax-return";
 import {
   EMPTY_YOTEI_NOUZEI,
   aggregateBlueReturnData,
@@ -50,6 +51,7 @@ import {
   consumptionResultToSimplifiedData,
   consumptionResultToSpecialData,
   consumptionResultToStandardData,
+  crossCheckCarriedLosses,
   crossCheckFixedAssets,
   crossCheckShotoku,
   fixedAssetsToDepreciationItems,
@@ -131,7 +133,10 @@ async function loadShohiState(year: number): Promise<ShohiState> {
   if (!method) return { choice, agg: null, result: null, warnings: [] };
   // 中間納付額を読めない時は、0 円として申告書を作らないよう投げる
   const [agg, interim] = await Promise.all([aggregateConsumption(year), loadConsumptionInterim(year)]);
-  const result = computeConsumptionTax(method, inputFromAggregate(agg, choice.businessType, interim));
+  const result = computeConsumptionTax(
+    method,
+    inputFromAggregate(agg, choice.businessType, interim, choice.kubunByAccount),
+  );
   const warnings = [...result.notes, ...aggregateNotes(agg, method)].filter((n) => n.level === "warn").map((n) => n.text);
   return { choice, agg, result, warnings: Array.from(new Set(warnings)) };
 }
@@ -301,16 +306,23 @@ export default function EtaxPage() {
       const endDate = `${targetYear}-12-31`;
 
       // 期末の貸借対照表を作るので、その年の末日までの仕訳を全部読む
-      const [journalsRes, slipsRes, assetsRes, depsRes] = await Promise.all([
+      const [journalsRes, slipsRes, assetsRes, depsRes, priorsRes] = await Promise.all([
         supabase.from("journals").select("id, date").lte("date", endDate),
         supabase.from("withholding_slips").select("*").eq("year", targetYear),
         supabase.from("fixed_assets").select("*"),
         supabase.from("fixed_asset_depreciations").select("*").eq("fiscal_year", targetYear),
+        // 前の 3 年の申告 (繰り越した赤字が、前の年の申告と食い違っていないかを見る)
+        supabase
+          .from("tax_returns")
+          .select("*")
+          .gte("year", targetYear - LOSS_CARRYFORWARD_YEARS)
+          .lte("year", targetYear - 1),
       ]);
       const journalRows = rowsOf<{ id: string; date: string }>(journalsRes, "仕訳");
       const slips = rowsOf<WithholdingSlip>(slipsRes, "源泉徴収票");
       const assets = rowsOf<FixedAsset>(assetsRes, "固定資産");
       const deps = rowsOf<FixedAssetDepreciation>(depsRes, "減価償却の記録");
+      const priorReturns = rowsOf<TaxReturn>(priorsRes, "前の年の申告");
 
       const lineMap: Record<string, JournalLine[]> = {};
       // in() が長くなり過ぎないよう、分けて読む
@@ -364,6 +376,8 @@ export default function EtaxPage() {
       const subsidies = fixedAssetsToSubsidyStatements(assets, targetYear);
       const assetLines = journalsAll.flatMap((j) => (j.lines ?? []).map((l) => ({ ...l, date: j.date })));
       const warnings = [
+        // 税額が変わる食い違いを先に出す
+        ...crossCheckCarriedLosses(taxReturn, priorReturns),
         ...crossCheckShotoku(income, blue, { balanceSheet }),
         ...crossCheckFixedAssets(assets, assetLines, targetYear, subsidies),
       ];
@@ -893,8 +907,9 @@ export default function EtaxPage() {
           令和7年分以外の年分でも同じ様式で作るので、年分に合った様式かどうかも「内容確認」の表示で確かめてください。
         </p>
         <p>
-          還付を受ける口座・マイナンバーは、ファイルに入っていません。未署名なので、署名と送信は e-Tax
-          の側で行います。
+          還付を受ける口座・マイナンバー (本人・配偶者・親族) は、ファイルに入っていません。譲渡所得の内訳書・
+          住宅借入金等特別控除額の計算明細書・純損失の繰戻し還付請求書も入りません (当てはまる年は、ファイルを作った時に
+          案内します)。未署名なので、署名と送信は e-Tax の側で行います。
         </p>
       </div>
     </div>
@@ -935,6 +950,9 @@ function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
     ["課税標準額", yenText(result.taxBase.total)],
     ["消費税額 (国税)", yenText(result.salesTax.total)],
     ["控除対象仕入税額", yenText(result.credit.total), result.creditBasis ?? undefined],
+    ...(result.badDebtTax.total > 0
+      ? ([["貸倒れに係る税額", yenText(result.badDebtTax.total)]] as Array<[string, string, string?]>)
+      : []),
     result.nationalRefund > 0
       ? ["控除不足還付税額 (国税)", yenText(result.nationalRefund)]
       : ["差引税額 (国税)", yenText(result.nationalDue)],
@@ -980,9 +998,10 @@ function ShohiSummary({ year, shohi }: { year: number; shohi: ShohiState }) {
         {result.method === "standard"
           ? "申告書 (一般用) に付表 1-3・付表 2-3 を付けます。"
           : result.method === "simplified"
-            ? "申告書 (簡易課税用) に付表 4-3・付表 5-3 を付けます。"
+            ? "申告書 (簡易課税用) に付表 4-3・付表 5-3 を付けます (2 種類以上の事業がある時は、事業区分ごとの計算も)。"
             : "申告書 (一般用) に付表 6 を付け、控除税額の計算方法を「2 割特例」にします。"}
-        貸倒れ・返還等対価・個別対応方式・2 種類以上の事業 (簡易課税) は入っていません。
+        貸倒れに係る税額は入ります。売上の返品・値引きは、売上から差し引いた額で書いています (返還等対価の欄は使いません)。
+        貸倒れにした売掛金の回収 (貸倒回収)・個別対応方式は入っていません。
       </p>
     </div>
   );

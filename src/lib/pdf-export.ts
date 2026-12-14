@@ -83,8 +83,13 @@ export async function exportTaxReturnPdf(
   if ((taxReturn.loss_carryforward_used ?? 0) > 0) {
     rows1.push(["Net loss carried from prior years", -(taxReturn.loss_carryforward_used ?? 0)]);
   }
+  if ((taxReturn.transfer_income ?? 0) !== 0) {
+    rows1.push(["Capital gains (general, after special deduction)", taxReturn.transfer_income ?? 0]);
+  }
   if ((taxReturn.net_loss ?? 0) > 0) {
-    rows1.push(["Net loss to carry forward (Table 4)", taxReturn.net_loss ?? 0]);
+    const carryback = Math.min(taxReturn.net_loss ?? 0, taxReturn.loss_carryback ?? 0);
+    if (carryback > 0) rows1.push(["Net loss carried back to prior year", carryback]);
+    rows1.push(["Net loss to carry forward (Table 4)", (taxReturn.net_loss ?? 0) - carryback]);
   }
   for (const [label, amount] of rows1) {
     drawText(label, 60);
@@ -108,6 +113,14 @@ export async function exportTaxReturnPdf(
     ["Medical", taxReturn.medical_deduction],
     ["Small business mutual aid", taxReturn.small_business_deduction],
   ];
+  // 家族・寄附金の控除は、ある年だけ出す (行が増えてページの下にはみ出さないように)
+  const extraDeductions: [string, number][] = [
+    ["Specific relative special", taxReturn.specific_relative_deduction ?? 0],
+    ["Disability", taxReturn.disability_deduction ?? 0],
+    ["Widow / single parent", taxReturn.single_parent_deduction ?? 0],
+    ["Donations", taxReturn.donation_deduction ?? 0],
+  ];
+  rows2.push(...extraDeductions.filter(([, amount]) => amount > 0));
   for (const [label, amount] of rows2) {
     drawText(label, 60);
     drawText(`${amount.toLocaleString()} JPY`, 380);

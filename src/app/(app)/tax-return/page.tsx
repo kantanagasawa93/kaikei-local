@@ -27,19 +27,32 @@ import {
 } from "@/components/ui/table";
 import { getTaxBracketInfo } from "@/lib/tax-calculator";
 import {
+  carriedLossMismatches,
+  transferAssetName,
   carriedLossesFromReturns,
   computeIncomeTaxReturn,
+  estimateLossCarryback,
   HOUSING_LOAN_CREDIT_MAX,
   INCOME_ADJUSTMENT_SALARY_THRESHOLD,
   LOSS_CARRYFORWARD_YEARS,
+  parseDeductionDetail,
   parseLossDetail,
   parseTransferDetail,
   taxReturnColumns,
   totalSlips,
-  type CarriedLossInput,
+  type Donation,
   type IncomeTaxReturnInput,
   type SlipTotals,
 } from "@/lib/income-tax-return";
+import {
+  computeFamilyDeductions,
+  EMPTY_FAMILY,
+  incomeAdjustmentEligible,
+  isEmptyFamily,
+  type FamilyInfo,
+} from "@/lib/family-deductions";
+import { FamilyCard } from "@/components/tax-return/FamilyCard";
+import { DonationsCard } from "@/components/tax-return/DonationsCard";
 import { classifyAccountCode, loadAccountCategoryMap } from "@/lib/accounts";
 import { transferPartsForYear } from "@/lib/fixed-assets";
 import { toast } from "@/lib/toast";
@@ -77,11 +90,20 @@ export default function TaxReturnPage() {
   // 前の年から繰り越した純損失 (損失の生じた年 → その年の初めに残っている額)。利用者が直せる
   const [carriedLosses, setCarriedLosses] = useState<Record<number, number>>({});
   // 前の年までの申告 (このアプリで計算したもの) から求めた額
-  const [carriedFromReturns, setCarriedFromReturns] = useState<CarriedLossInput[]>([]);
+  // 前の 3 年の申告 (このアプリの計算)。繰り越した赤字が、前の年の申告と食い違っていないかを見る
+  const [priorReturns, setPriorReturns] = useState<TaxReturn[]>([]);
   // 繰越損失の欄を出す (前の年の申告に損失が無くても、利用者が入れられるように)
   const [showCarry, setShowCarry] = useState(false);
   // 繰越損失を入れる年 (3 年前・2 年前・前年)
   const carriedYears = Array.from({ length: LOSS_CARRYFORWARD_YEARS }, (_, i) => year - LOSS_CARRYFORWARD_YEARS + i);
+  // 家族 (本人の区分・配偶者・親族) と寄附金。入れていれば、配偶者控除・扶養控除などをここから計算する
+  const [family, setFamily] = useState<FamilyInfo>(EMPTY_FAMILY);
+  const [donations, setDonations] = useState<Donation[]>([]);
+  // この年の純損失のうち、前の年に繰り戻して還付を受ける額 (純損失の繰戻し還付)
+  const [lossCarryback, setLossCarryback] = useState(0);
+  const [showCarryback, setShowCarryback] = useState(false);
+  // 前の年の申告 (このアプリで計算したもの)。繰戻し還付の見込みと、家族の情報を写す時に使う
+  const [prevReturn, setPrevReturn] = useState<TaxReturn | null>(null);
 
   useEffect(() => {
     loadTaxReturn();
@@ -101,16 +123,16 @@ export default function TaxReturnPage() {
     setSlipTotals(slipsError ? null : totalSlips((slipRows ?? []) as WithholdingSlip[]));
 
     // 前の 3 年の申告から、繰り越されてくる純損失を求める
+    // (前の年に繰り戻した分 = loss_carryback は、繰り越されてこない)
     const { data: priorRows } = await supabase
       .from("tax_returns")
-      .select("year, return_type, net_loss, loss_carryforward_detail")
+      .select("*")
       .gte("year", year - LOSS_CARRYFORWARD_YEARS)
       .lte("year", year - 1);
-    const fromReturns = carriedLossesFromReturns(
-      year,
-      (priorRows ?? []) as Pick<TaxReturn, "year" | "return_type" | "net_loss" | "loss_carryforward_detail">[],
-    );
-    setCarriedFromReturns(fromReturns);
+    const priors = (priorRows ?? []) as TaxReturn[];
+    const fromReturns = carriedLossesFromReturns(year, priors);
+    setPriorReturns(priors);
+    setPrevReturn(priors.find((r) => Number(r.year) === year - 1 && r.status !== "draft") ?? null);
     // この年の申告に保存した額があれば、それを使う (利用者が直した額)。無ければ前の年の申告から求めた額
     const saved = data ? parseLossDetail(data.loss_carryforward_detail) : [];
     const initial = saved.length > 0 ? saved : fromReturns;
@@ -128,8 +150,17 @@ export default function TaxReturnPage() {
       setMedicalDeduction(data.medical_deduction);
       setSmallBusinessDeduction(data.small_business_deduction);
       setExtraWithholding(data.extra_withholding ?? 0);
-      setIncomeAdjustmentChild(Boolean(data.income_adjustment_child));
       setHousingLoanCredit(data.housing_loan_credit_input ?? 0);
+      const detail = parseDeductionDetail(data.deduction_detail);
+      // 保存した列は「要件に当てはまった」(家族の情報から分かった時も 1)。印 (利用者が自分で付けたもの) として
+      // 読み戻すのは、家族の情報からは分からない時だけ (家族を外した後も印が残ってしまうため)
+      setIncomeAdjustmentChild(
+        Boolean(data.income_adjustment_child) && !incomeAdjustmentEligible(detail.family, year),
+      );
+      setFamily(detail.family ?? EMPTY_FAMILY);
+      setDonations(detail.donations);
+      setLossCarryback(data.loss_carryback ?? 0);
+      setShowCarryback((data.loss_carryback ?? 0) > 0);
 
       // 経費内訳を読み込み
       const { data: expData } = await supabase
@@ -152,6 +183,11 @@ export default function TaxReturnPage() {
       setExtraWithholding(0);
       setIncomeAdjustmentChild(false);
       setHousingLoanCredit(0);
+      // 家族は年ごとに所得・年齢が変わるので、勝手には引き継がない (家族の欄に「前の年の家族を写す」を出す)
+      setFamily(EMPTY_FAMILY);
+      setDonations([]);
+      setLossCarryback(0);
+      setShowCarryback(false);
     }
     setWarnings([]);
     setInfos([]);
@@ -272,6 +308,10 @@ export default function TaxReturnPage() {
       smallBusiness: smallBusinessDeduction,
       incomeAdjustmentChild,
       housingLoanCredit,
+      family: isEmptyFamily(family) ? null : family,
+      donations,
+      // 繰戻し還付は青色申告だけ (白色に切り替えた時に、前に入れた額を持ち越さない)
+      lossCarryback: returnType === "blue" ? lossCarryback : 0,
       carriedLosses: carriedYears
         .map((y) => ({ year: y, available: carriedLosses[y] ?? 0 }))
         .filter((l) => l.available > 0),
@@ -336,11 +376,31 @@ export default function TaxReturnPage() {
 
   const bracketInfo = taxReturn ? getTaxBracketInfo(taxReturn.taxable_income) : null;
   const transferDetail = taxReturn ? parseTransferDetail(taxReturn.transfer_detail) : null;
-  const carriedDiffers = carriedYears.some(
-    (y) => (carriedLosses[y] ?? 0) !== (carriedFromReturns.find((l) => l.year === y)?.available ?? 0),
+  // 入れてある繰越損失が、前の年の申告 (このアプリの計算) から求めた額と違う年 (アプリに申告の無い年は比べない)
+  const carriedMismatches = carriedLossMismatches(
+    year,
+    carriedYears.map((y) => ({ year: y, available: carriedLosses[y] ?? 0 })),
+    priorReturns,
   );
+  const familyRegistered = !isEmptyFamily(family);
+  // 家族を入れている時は、所得金額調整控除 (子ども・特別障害者等) に当てはまるかも家族の情報から分かる
+  const adjustmentFromFamily = familyRegistered && incomeAdjustmentEligible(family, year);
   const showAdjustment =
     incomeAdjustmentChild || (slipTotals?.salaryRevenue ?? 0) > INCOME_ADJUSTMENT_SALARY_THRESHOLD;
+  // 保存した申告の家族・寄附金 (計算結果の表示に使う。画面で直している途中の値ではない)
+  const savedDetail = taxReturn ? parseDeductionDetail(taxReturn.deduction_detail) : null;
+  const savedFamilyResult =
+    taxReturn && savedDetail?.family
+      ? computeFamilyDeductions(savedDetail.family, taxReturn.year, taxReturn.total_income ?? 0)
+      : null;
+  const prevFamily = prevReturn ? parseDeductionDetail(prevReturn.deduction_detail).family : null;
+  // 繰戻し還付の見込み: 前の年 (青色) の課税される所得金額と、税額控除の後の所得税額から
+  const prevIsBlue = prevReturn?.return_type === "blue";
+  const prevTaxable = prevReturn?.taxable_income ?? 0;
+  const prevIncomeTax = prevReturn ? Math.max(0, prevReturn.income_tax - (prevReturn.housing_loan_credit ?? 0)) : 0;
+  const carrybackEstimate =
+    prevReturn && prevIsBlue ? estimateLossCarryback(prevTaxable, prevIncomeTax, lossCarryback) : null;
+  const savedNetLoss = taxReturn?.net_loss ?? 0;
 
   return (
     <div className="space-y-6">
@@ -488,12 +548,28 @@ export default function TaxReturnPage() {
             </CardContent>
           </Card>
 
+          <FamilyCard
+            year={year}
+            family={family}
+            onChange={setFamily}
+            ownTotalIncome={taxReturn && taxReturn.status !== "draft" ? (taxReturn.total_income ?? null) : null}
+            previous={prevFamily ? { year: year - 1, family: prevFamily } : null}
+          />
+
+          <DonationsCard year={year} donations={donations} onChange={setDonations} />
+
           <Card>
             <CardHeader>
               <CardTitle className="text-lg">税額控除・前の年の赤字</CardTitle>
             </CardHeader>
             <CardContent className="space-y-5 text-sm">
-              {showAdjustment && (
+              {adjustmentFromFamily && !incomeAdjustmentChild && (
+                <p className="text-xs text-muted-foreground">
+                  家族の情報から、所得金額調整控除 (子ども・特別障害者等) の要件に当てはまります。給与の収入が 850
+                  万円を超える年は、自動で差し引きます。
+                </p>
+              )}
+              {showAdjustment && !(adjustmentFromFamily && !incomeAdjustmentChild) && (
                 <div className="space-y-1">
                   <label className="flex items-start gap-2">
                     <input
@@ -585,25 +661,132 @@ export default function TaxReturnPage() {
                         </div>
                       ))}
                     </div>
-                    {carriedDiffers && carriedFromReturns.length > 0 && (
+                    {carriedMismatches.length > 0 && (
                       <p className="text-xs text-amber-700">
-                        前の年の申告から求めた額 (
-                        {carriedFromReturns.map((l) => `${l.year}年分 ${formatCurrency(l.available)}`).join("・")}
-                        ) と違います。{" "}
+                        前の年の申告 (このアプリの計算) から求めた額と違います:{" "}
+                        {carriedMismatches.map((m) => `${m.year}年分は ${formatCurrency(m.fromReturns)}`).join("・")}
+                        。前の年の申告を後から直した時 (赤字の額が変わった・前の年へ繰り戻すことにした) は、{" "}
                         <button
                           type="button"
                           className="font-medium underline underline-offset-2"
                           onClick={() =>
-                            setCarriedLosses(Object.fromEntries(carriedFromReturns.map((l) => [l.year, l.available])))
+                            setCarriedLosses((prev) => ({
+                              ...prev,
+                              ...Object.fromEntries(carriedMismatches.map((m) => [m.year, m.fromReturns])),
+                            }))
                           }
                         >
                           前の年の申告の額にする
                         </button>
+                        {" "}
+                        (控えの第四表を見て入れた額なら、このままでかまいません)
                       </p>
                     )}
                   </>
                 )}
               </div>
+
+              {returnType === "blue" && (
+                <div className="space-y-2">
+                  <div className="font-medium">この年の赤字を前の年に繰り戻す（純損失の繰戻し還付）</div>
+                  {!showCarryback ? (
+                    <p className="text-xs text-muted-foreground">
+                      この年が赤字 (純損失) で、前の年も青色申告で所得税を納めていた時は、赤字を翌年に繰り越す代わりに、
+                      前の年の所得税の還付を受けられます。{" "}
+                      <button
+                        type="button"
+                        className="font-medium underline underline-offset-2"
+                        onClick={() => setShowCarryback(true)}
+                      >
+                        繰り戻す額を入れる
+                      </button>
+                      {savedNetLoss > 0 && <> (前回の計算では、純損失は {formatCurrency(savedNetLoss)})</>}
+                    </p>
+                  ) : (
+                    <>
+                      <div className="space-y-1">
+                        <Label htmlFor="loss-carryback">前の年 ({year - 1}年分) に繰り戻す額</Label>
+                        <Input
+                          id="loss-carryback"
+                          type="number"
+                          min={0}
+                          className="md:w-72"
+                          value={lossCarryback || ""}
+                          onChange={(e) => setLossCarryback(Math.max(0, parseInt(e.target.value) || 0))}
+                          placeholder="0"
+                        />
+                      </div>
+                      <p className="text-xs text-muted-foreground">
+                        繰り戻した分は、翌年には繰り越しません。繰り戻せるのは、この年の純損失までで、前の年の課税される所得金額まで
+                        です (超えた分は還付にならず、繰り越しもできなくなります)。前の年も青色申告で、この年の申告を期限内に出す時
+                        だけ使えます。「純損失の金額の繰戻しによる所得税の還付請求書」は、e-Tax
+                        用のファイルには入りません (e-Tax の「申請・届出」か書面で、確定申告書と一緒に出します)。
+                        住民税には繰戻しが無いので、住民税ではこの分も繰り越されます。
+                      </p>
+                      {savedNetLoss > 0 ? (
+                        <p className="text-xs">
+                          前回の計算での純損失: {formatCurrency(savedNetLoss)}
+                          {lossCarryback !== Math.min(savedNetLoss, prevIsBlue && prevTaxable > 0 ? prevTaxable : savedNetLoss) && (
+                            <button
+                              type="button"
+                              className="ml-1 font-medium underline underline-offset-2"
+                              onClick={() =>
+                                setLossCarryback(
+                                  Math.min(savedNetLoss, prevIsBlue && prevTaxable > 0 ? prevTaxable : savedNetLoss),
+                                )
+                              }
+                            >
+                              {prevIsBlue && prevTaxable > 0 && prevTaxable < savedNetLoss
+                                ? `前の年の課税される所得金額 (${formatCurrency(prevTaxable)}) までを入れる`
+                                : "全額を入れる"}
+                            </button>
+                          )}
+                        </p>
+                      ) : (
+                        <p className="text-xs text-muted-foreground">
+                          純損失の額は、一度「税額を計算する」を押すと分かります (計算結果に出ます)。
+                        </p>
+                      )}
+                      {!prevReturn ? (
+                        <p className="text-xs text-muted-foreground">
+                          {year - 1}年分の申告がこのアプリに無いので、還付の見込みは出せません。{year - 1}
+                          年分の確定申告書の控えの「課税される所得金額」と所得税額から、還付請求書で計算します。
+                        </p>
+                      ) : !prevIsBlue ? (
+                        <p className="text-xs text-amber-700">
+                          {year - 1}年分は白色申告で計算されています。前の年が青色申告でない時は、繰戻し還付は使えません。
+                        </p>
+                      ) : (
+                        <div className="rounded-md bg-muted/60 px-3 py-2 text-xs space-y-1">
+                          <p>
+                            {year - 1}年分 (このアプリの計算): 課税される所得金額 {formatCurrency(prevTaxable)} ・ 所得税額{" "}
+                            {formatCurrency(prevIncomeTax)}
+                          </p>
+                          {carrybackEstimate && lossCarryback > 0 && (
+                            <p className="font-medium">
+                              還付の見込み: 約 {formatCurrency(carrybackEstimate.refund)}
+                              {carrybackEstimate.used < lossCarryback
+                                ? ` (繰り戻せるのは ${formatCurrency(carrybackEstimate.used)} まで)`
+                                : ""}
+                            </p>
+                          )}
+                          {lossCarryback > prevTaxable && (
+                            <p className="text-amber-700">
+                              繰り戻す額が、{year - 1}年分の課税される所得金額を超えています。超えた{" "}
+                              {formatCurrency(lossCarryback - prevTaxable)} は還付にならず、翌年にも繰り越せなくなるので、
+                              {formatCurrency(prevTaxable)} 以下にしてください。
+                            </p>
+                          )}
+                          <p className="text-muted-foreground">
+                            見込みは、前の年の所得税を計算し直した差額です (復興特別所得税は戻りません)。
+                            実際の額は、還付請求書で計算します。
+                          </p>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </CardContent>
           </Card>
 
@@ -631,14 +814,27 @@ export default function TaxReturnPage() {
                   <Label>地震保険料控除</Label>
                   <Input type="number" min={0} value={earthquakeInsurance || ""} onChange={(e) => setEarthquakeInsurance(Math.max(0, parseInt(e.target.value) || 0))} />
                 </div>
-                <div className="space-y-1">
-                  <Label>配偶者控除</Label>
-                  <Input type="number" min={0} value={spouseDeduction || ""} onChange={(e) => setSpouseDeduction(Math.max(0, parseInt(e.target.value) || 0))} />
-                </div>
-                <div className="space-y-1">
-                  <Label>扶養控除</Label>
-                  <Input type="number" min={0} value={dependentsDeduction || ""} onChange={(e) => setDependentsDeduction(Math.max(0, parseInt(e.target.value) || 0))} />
-                </div>
+                {familyRegistered ? (
+                  <div className="space-y-1 md:col-span-2">
+                    <p className="rounded-md bg-muted/60 px-3 py-2 text-xs text-muted-foreground">
+                      配偶者控除・扶養控除などは、上の「家族」に入れた内容から計算します (額を直接入れる欄は使いません)。
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="space-y-1">
+                      <Label>配偶者控除</Label>
+                      <Input type="number" min={0} value={spouseDeduction || ""} onChange={(e) => setSpouseDeduction(Math.max(0, parseInt(e.target.value) || 0))} />
+                    </div>
+                    <div className="space-y-1">
+                      <Label>扶養控除</Label>
+                      <Input type="number" min={0} value={dependentsDeduction || ""} onChange={(e) => setDependentsDeduction(Math.max(0, parseInt(e.target.value) || 0))} />
+                      <p className="text-xs text-muted-foreground">
+                        上の「家族」に配偶者・親族を入れると、額を自動で計算します (e-Tax 用のファイルにも名前などが入ります)。
+                      </p>
+                    </div>
+                  </>
+                )}
                 <div className="space-y-1">
                   <Label>医療費控除</Label>
                   <Input type="number" min={0} value={medicalDeduction || ""} onChange={(e) => setMedicalDeduction(Math.max(0, parseInt(e.target.value) || 0))} />
@@ -785,22 +981,32 @@ export default function TaxReturnPage() {
                   {transferDetail && (
                     <div>
                       <h3 className="font-semibold text-sm text-muted-foreground mb-2">
-                        譲渡所得（総合課税・固定資産台帳で手放した事業用の資産）
+                        譲渡所得（総合課税・固定資産台帳で手放した資産）
                       </h3>
                       <div className="space-y-2">
-                        {(transferDetail.shortRevenue > 0 || transferDetail.shortCost > 0) && (
-                          <div className="flex justify-between">
-                            <span>短期（取得から 5 年以内）: 収入 − 取得費</span>
+                        {(
+                          [
+                            ["短期（取得から 5 年以内）", transferDetail.shortRevenue, transferDetail.shortCost, transferDetail.shortExpense],
+                            ["長期（5 年超）", transferDetail.longRevenue, transferDetail.longCost, transferDetail.longExpense],
+                          ] as Array<[string, number, number, number]>
+                        )
+                          .filter(([, revenue, cost, expense]) => revenue > 0 || cost > 0 || expense > 0)
+                          .map(([label, revenue, cost, expense]) => (
+                            <div key={label} className="flex flex-wrap justify-between gap-x-4">
+                              <span>
+                                {label}: 収入 − 取得費{expense > 0 ? " − 譲渡費用" : ""}
+                              </span>
+                              <span>
+                                {formatCurrency(revenue)} − {formatCurrency(cost)}
+                                {expense > 0 ? ` − ${formatCurrency(expense)}` : ""}
+                              </span>
+                            </div>
+                          ))}
+                        {transferDetail.shortDisallowed + transferDetail.longDisallowed > 0 && (
+                          <div className="flex flex-wrap justify-between gap-x-4 text-sm">
+                            <span>家事の分の損のうち、無かったものとした額</span>
                             <span>
-                              {formatCurrency(transferDetail.shortRevenue)} − {formatCurrency(transferDetail.shortCost)}
-                            </span>
-                          </div>
-                        )}
-                        {(transferDetail.longRevenue > 0 || transferDetail.longCost > 0) && (
-                          <div className="flex justify-between">
-                            <span>長期（5 年超）: 収入 − 取得費</span>
-                            <span>
-                              {formatCurrency(transferDetail.longRevenue)} − {formatCurrency(transferDetail.longCost)}
+                              {formatCurrency(transferDetail.shortDisallowed + transferDetail.longDisallowed)}
                             </span>
                           </div>
                         )}
@@ -811,9 +1017,47 @@ export default function TaxReturnPage() {
                           </div>
                         )}
                         <div className="flex justify-between font-bold">
-                          <span>総合譲渡（短期 + 長期 × 1/2）</span>
+                          <span>総合譲渡（申告書の ⑪。短期 + 長期 × 1/2）</span>
                           <span>{formatCurrency(taxReturn.transfer_income ?? 0)}</span>
                         </div>
+                        {transferDetail.parts.length > 0 && (
+                          <div className="rounded-md bg-muted/60 px-3 py-2 text-xs space-y-2">
+                            <p className="font-medium">
+                              資産ごとの内訳（「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」に書く内容）
+                            </p>
+                            <ul className="space-y-2">
+                              {transferDetail.parts.map((p, i) => {
+                                const expense = Math.round(Number(p.expense) || 0);
+                                return (
+                                  <li key={`${p.name}-${i}`} className="space-y-0.5">
+                                    <div className="font-medium [overflow-wrap:anywhere]">
+                                      {p.assetKind ? `${p.assetKind}・` : ""}
+                                      {/* 家事の分は、名前の終わりの印を外して、後ろの説明だけにする */}
+                                      {transferAssetName(p)}（
+                                      {p.term === "short" ? "短期" : "長期"}・
+                                      {p.privateUse ? "家事で使っていた割合の分" : "事業で使っていた割合の分"}）
+                                    </div>
+                                    <div className="text-muted-foreground [overflow-wrap:anywhere]">
+                                      取得した日 {p.acquiredAt || "—"} ・ 譲渡した日 {p.disposedAt || "—"} ・ 売った相手{" "}
+                                      {p.buyer || "(固定資産台帳に入っていません)"}
+                                    </div>
+                                    <div>
+                                      譲渡価額 {formatCurrency(p.revenue)} ・ 取得費 {formatCurrency(p.cost)}
+                                      {p.acquisitionCost != null && p.acquisitionCost >= p.cost
+                                        ? ` (取得価額 ${formatCurrency(p.acquisitionCost)} − 償却費相当額 ${formatCurrency(p.acquisitionCost - p.cost)})`
+                                        : ""}{" "}
+                                      ・ 譲渡費用 {formatCurrency(expense)} ・ 差引金額{" "}
+                                      {formatCurrency(p.revenue - p.cost - expense)}
+                                    </div>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                            <p className="text-muted-foreground">
+                              内訳書は e-Tax 用のファイルに入りません。e-Tax で読み込んだ後、帳票を追加して、この内容を入れてください。
+                            </p>
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -852,14 +1096,30 @@ export default function TaxReturnPage() {
                         </div>
                       )}
                       {(taxReturn.net_loss ?? 0) > 0 && (
-                        <div className="rounded-md bg-muted/60 px-3 py-2 text-sm">
+                        <div className="rounded-md bg-muted/60 px-3 py-2 text-sm space-y-1">
+                          {(taxReturn.loss_carryback ?? 0) > 0 && (
+                            <>
+                              <div className="flex justify-between">
+                                <span>この年の赤字（純損失）</span>
+                                <span>{formatCurrency(taxReturn.net_loss ?? 0)}</span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>前の年に繰り戻す額（繰戻し還付）</span>
+                                <span>-{formatCurrency(taxReturn.loss_carryback ?? 0)}</span>
+                              </div>
+                            </>
+                          )}
                           <div className="flex justify-between font-medium">
                             <span>翌年以後に繰り越せる赤字（純損失）</span>
-                            <span>{formatCurrency(taxReturn.net_loss ?? 0)}</span>
+                            <span>
+                              {formatCurrency(Math.max(0, (taxReturn.net_loss ?? 0) - (taxReturn.loss_carryback ?? 0)))}
+                            </span>
                           </div>
                           <p className="text-xs text-muted-foreground">
                             期限内に、第四表 (損失申告用) を付けて申告すると、翌年から 3 年間の所得から差し引けます
                             (e-Tax 用のファイルには第四表を入れます)。
+                            {(taxReturn.loss_carryback ?? 0) > 0 &&
+                              " 繰り戻す分は、還付請求書を確定申告書と一緒に出します (e-Tax 用のファイルには入りません)。"}
                           </p>
                         </div>
                       )}
@@ -874,10 +1134,14 @@ export default function TaxReturnPage() {
                       {taxReturn.social_insurance_deduction > 0 && <div className="flex justify-between"><span>社会保険料控除</span><span>{formatCurrency(taxReturn.social_insurance_deduction)}</span></div>}
                       {taxReturn.life_insurance_deduction > 0 && <div className="flex justify-between"><span>生命保険料控除</span><span>{formatCurrency(taxReturn.life_insurance_deduction)}</span></div>}
                       {taxReturn.earthquake_insurance_deduction > 0 && <div className="flex justify-between"><span>地震保険料控除</span><span>{formatCurrency(taxReturn.earthquake_insurance_deduction)}</span></div>}
-                      {taxReturn.spouse_deduction > 0 && <div className="flex justify-between"><span>配偶者控除</span><span>{formatCurrency(taxReturn.spouse_deduction)}</span></div>}
+                      {(taxReturn.single_parent_deduction ?? 0) > 0 && <div className="flex justify-between"><span>{savedFamilyResult?.widowKind === "widow" ? "寡婦控除" : "ひとり親控除"}</span><span>{formatCurrency(taxReturn.single_parent_deduction ?? 0)}</span></div>}
+                      {(taxReturn.disability_deduction ?? 0) > 0 && <div className="flex justify-between"><span>障害者控除</span><span>{formatCurrency(taxReturn.disability_deduction ?? 0)}</span></div>}
+                      {taxReturn.spouse_deduction > 0 && <div className="flex justify-between"><span>{savedFamilyResult?.spouseKind === "special" ? "配偶者特別控除" : "配偶者控除"}</span><span>{formatCurrency(taxReturn.spouse_deduction)}</span></div>}
                       {taxReturn.dependents_deduction > 0 && <div className="flex justify-between"><span>扶養控除</span><span>{formatCurrency(taxReturn.dependents_deduction)}</span></div>}
+                      {(taxReturn.specific_relative_deduction ?? 0) > 0 && <div className="flex justify-between"><span>特定親族特別控除</span><span>{formatCurrency(taxReturn.specific_relative_deduction ?? 0)}</span></div>}
                       {taxReturn.medical_deduction > 0 && <div className="flex justify-between"><span>医療費控除</span><span>{formatCurrency(taxReturn.medical_deduction)}</span></div>}
                       {taxReturn.small_business_deduction > 0 && <div className="flex justify-between"><span>小規模企業共済等掛金控除</span><span>{formatCurrency(taxReturn.small_business_deduction)}</span></div>}
+                      {(taxReturn.donation_deduction ?? 0) > 0 && <div className="flex justify-between"><span>寄附金控除</span><span>{formatCurrency(taxReturn.donation_deduction ?? 0)}</span></div>}
                     </div>
                   </div>
 

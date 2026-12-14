@@ -10,7 +10,9 @@
  *   - 「所得の内訳」で源泉徴収税額を書いた行には、支払者の名前 (ABD00040) と所在地・法人番号 (ABD00030) が要る
  *   - 申告書の給与の収入 (ABB00080) = 給与の源泉徴収票の支払金額の合計 (確定申告ページで計算し直したか)
  *   - 申告書の公的年金等の収入 (ABB00100) = 公的年金等の源泉徴収票の支払金額の合計
- *   - 所得金額調整控除・住宅借入金等特別控除・損失申告 (第四表) は、このファイルに入れていない書類・欄があるので案内する
+ *   - 所得金額調整控除 (第一表の「区分」と、第二表の対象の人)・住宅借入金等特別控除・家族のマイナンバー・寄附金・
+ *     総合課税の譲渡所得・純損失の繰戻し還付は、このファイルに入れていない書類・欄があるので案内する
+ *   - 第四表 (損失申告用) を付ける年: 第四表 (一) の合計 = 第一表の合計 (⑫)
  *   - 決算書の減価償却費 (AMF00290) = 減価償却費の計算 (3 ページ目) の本年分の必要経費算入額の合計
  *   - 貸借対照表の期末: 資産の合計 (AMG00440) = 負債・資本の合計 (AMG00760)
  *   - 現金・預金・未払金などの残高がマイナスになっていない (帳簿の付け漏れ・支払元の取り違えのしるし)
@@ -19,16 +21,42 @@
  * 見つけても、ファイルは作る (止めない)。利用者に見せて、元のデータを直してもらう。
  */
 
-import { needsLossForm, type IncomeReturnData } from "./koa020";
+import { lossFormAmounts, needsLossForm, type IncomeReturnData } from "./koa020";
 import { INCOME_DETAIL_KIND } from "./mapping";
 import { INCOME_ADJUSTMENT_SALARY_THRESHOLD } from "@/lib/tax-calculator";
 import { type BlueReturnData, computeBlueProfitLoss } from "./koa210";
 import type { BalanceSheetAggregate } from "./mapping";
 import type { SubsidyStatement } from "./kob210";
 import { compareLedgerWithBooks, subsidyReceivedLater } from "@/lib/fixed-assets";
-import type { FixedAsset } from "@/types";
+import { carriedLossMismatches, parseLossDetail } from "@/lib/income-tax-return";
+import type { FixedAsset, TaxReturn } from "@/types";
 
 const yen = (n: number): string => `${Math.round(n).toLocaleString("ja-JP")} 円`;
+
+/**
+ * 繰越損失: この年の申告で計算に入れた額と、前の年までの申告 (このアプリの計算) から求めた額の食い違い。
+ * 前の年の申告を後から直した (赤字の額が変わった・前の年へ繰り戻すことにした) のに、この年を計算し直していない時に起こる。
+ * そのまま出すと、繰り戻して還付を受けた赤字を、第四表でもう一度差し引くことになる
+ *
+ * @param priors 前の 3 年の申告 (tax_returns)。アプリに申告の無い年は比べない
+ */
+export function crossCheckCarriedLosses(
+  taxReturn: Pick<TaxReturn, "year" | "loss_carryforward_detail">,
+  priors: Array<
+    Pick<TaxReturn, "year" | "return_type" | "net_loss" | "loss_carryforward_detail"> &
+      Partial<Pick<TaxReturn, "loss_carryback">>
+  >,
+): string[] {
+  const year = Number(taxReturn.year);
+  return carriedLossMismatches(year, parseLossDetail(taxReturn.loss_carryforward_detail), priors).map(
+    (m) =>
+      `前の年から繰り越した赤字 (${m.year}年分) を、${year}年分の申告では ${yen(m.entered)} として計算していますが、` +
+      `前の年までの申告 (このアプリの計算) で残っているのは ${yen(m.fromReturns)} です。` +
+      "前の年の申告を後から直した時 (赤字の額が変わった・前の年へ繰り戻すことにした) は、確定申告ページの" +
+      "「前の年から繰り越した赤字」で「前の年の申告の額にする」を押して、計算し直してください。" +
+      "確定申告書の控えの第四表を見て入れた額なら、このままでかまいません。",
+  );
+}
 
 /** 辻褄が合わない点を、利用者に見せる文で返す。空なら問題なし */
 export function crossCheckShotoku(
@@ -103,15 +131,52 @@ export function crossCheckShotoku(
     );
   }
   const adjustment = Math.round(income.shotoku_kingaku_chosei ?? 0);
+  const hasFamilyRows = Boolean(income.haigusha) || (income.fuyo_shinzoku ?? []).length > 0;
   if (adjustment > 0) {
-    issues.push(
-      `給与所得から所得金額調整控除 (${yen(adjustment)}) を差し引いています。e-Tax で読み込んだ後、第一表の給与の「区分」欄と、` +
-        "第二表の扶養親族・特別障害者の欄 (子ども・特別障害者等の分の時) を確かめてください (このファイルには区分を入れていません)。"
-    );
+    const kubunText = income.kyuyo_kubun ? `第一表の給与の「区分」に ${income.kyuyo_kubun} を入れました` : "第一表の給与の「区分」欄を確かめてください";
+    // 区分 1・3 (子ども・特別障害者等) は、第二表に対象の人 (23 歳未満の扶養親族・特別障害者) が要る
+    const needsPerson = income.kyuyo_kubun === 1 || income.kyuyo_kubun === 3;
+    const personText = !needsPerson
+      ? ""
+      : hasFamilyRows || income.honnin?.tokubetsu_shogaisha
+        ? "第二表に、対象の人 (23 歳未満の扶養親族・特別障害者) が入っているか確かめてください。" +
+          "扶養控除を受けていない親族 (配偶者が扶養している子など) で受ける時は、e-Tax の画面でその人を足して「調整」に印を付けます。"
+        : "第二表に対象の人 (23 歳未満の扶養親族・特別障害者) が入っていません。確定申告ページで家族を登録して計算し直すか、" +
+          "e-Tax の画面で「配偶者や親族に関する事項」に入れてください。";
+    issues.push(`給与所得から所得金額調整控除 (${yen(adjustment)}) を差し引いています。${kubunText}。${personText}`);
   } else if (salaryInReturn > INCOME_ADJUSTMENT_SALARY_THRESHOLD) {
     issues.push(
       "給与の収入が 850 万円を超えています。本人が特別障害者か、23 歳未満の扶養親族・特別障害者の同一生計配偶者や扶養親族が" +
-        "いる時は、所得金額調整控除を受けられます。確定申告ページで「所得金額調整控除」に印を付けて計算し直してください。"
+        "いる時は、所得金額調整控除を受けられます。確定申告ページで家族を登録するか「所得金額調整控除」に印を付けて、計算し直してください。"
+    );
+  }
+  if (hasFamilyRows) {
+    issues.push(
+      "配偶者・親族のマイナンバーは、このファイルに入っていません (アプリに保存していないため)。e-Tax で読み込んだ後、" +
+        "第二表の「配偶者や親族に関する事項」に入れてください。別居している親族・国外に住む親族の欄も、そこで確かめます。"
+    );
+  }
+  if (income.kifu) {
+    issues.push(
+      `寄附金控除 (寄附金 ${yen(income.kifu.amount)}) を入れています。第二表の「寄附金控除に関する事項」には欄が 1 つしか無いので、` +
+        "寄附先が複数ある時は 1 件目の名前に「ほか N 件」を付けて、合計額を書いています。" +
+        "寄附金の受領書 (または寄附金控除に関する証明書) は、提出は省けますが 5 年間保存します。" +
+        ((income.furusato_kifu ?? 0) > 0
+          ? ` ふるさと納税 ${yen(income.furusato_kifu ?? 0)} は、住民税の「都道府県、市区町村への寄附 (特例控除対象)」にも入れました。`
+          : "")
+    );
+  }
+  if ((income.jouto_ichiji ?? []).length > 0) {
+    issues.push(
+      "総合課税の譲渡所得 (手放した資産) があります。「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」は、このファイルに入っていません。" +
+        "e-Tax で読み込んだ後、画面で作って付けてください (資産の種類・取得した日・売った相手・取得費・譲渡費用は、確定申告ページの説明に出ています)。"
+    );
+  }
+  if ((income.kurimodoshi ?? 0) > 0) {
+    issues.push(
+      `純損失のうち ${yen(income.kurimodoshi ?? 0)} を、前の年に繰り戻す計算にしています。「純損失の金額の繰戻しによる所得税の還付請求書」は、` +
+        "このファイルに入っていません。確定申告書と同じ時 (期限内) に、e-Tax の「申請・届出」か書面で出してください" +
+        "(出さないと、この分は翌年に繰り越せません。第四表の「翌年以後に繰り越す損失額」から除いています)。"
     );
   }
   if ((income.jutaku_kojo ?? 0) > 0) {
@@ -120,11 +185,16 @@ export function crossCheckShotoku(
         "(住み始めた年月日・控除の区分など) を作って付けてください。このファイルには明細書を入れていません。"
     );
   }
-  if (needsLossForm(income.sonshitsu) && (income.jouto_ichiji ?? []).length > 0) {
-    issues.push(
-      "総合課税の譲渡所得がある年の第四表 (損失申告用) は、譲渡所得を経常所得の欄に含めて書いています (「総合譲渡」の欄は空)。" +
-        "e-Tax で読み込んだ後、第四表の「総合譲渡」の欄を確かめて直してください。"
-    );
+  if (needsLossForm(income.sonshitsu)) {
+    // 第四表 (一) の「損失額又は所得金額の合計額」は、第一表の合計 (⑫) と同じ額になる
+    const lossTotal = lossFormAmounts(income.sonshitsu).total;
+    const goukei = Math.round(income.goukei_shotoku ?? 0);
+    if (lossTotal !== goukei) {
+      issues.push(
+        `第四表 (損失申告用) の合計 (${yen(lossTotal)}) と、第一表の所得金額の合計 (${yen(goukei)}) が違います。` +
+          "仕訳・源泉徴収票・手放した資産を変えた後に、確定申告ページで計算し直していない時に起こります。"
+      );
+    }
   }
 
   const missing = details.filter(
@@ -233,10 +303,17 @@ export function crossCheckFixedAssets(
     }
   }
   for (const s of subsidies) {
+    // 台帳に入っていない項目だけを案内する (交付した者の区分・確定した日は、固定資産台帳の「直す」で入れられる)
+    const missing = [
+      s.grantorKind ? null : "交付した者の区分",
+      s.receivedOn ? null : "補助金を受けた日",
+      s.fixedOn ? null : "補助金の返還を要しないことが確定した日",
+    ].filter((v): v is string => v !== null);
     issues.push(
       `補助金「${s.name}」の「国庫補助金等の総収入金額不算入に関する明細書」を付けました。` +
-        "交付した者の区分と、補助金の返還を要しないことが確定した日は、e-Tax の画面で入れてください" +
-        (s.receivedOn ? "。" : " (補助金を受けた日も入っていません。固定資産台帳の「直す」で入れられます)。"),
+        (missing.length > 0
+          ? `${missing.join("・")}が入っていません。固定資産台帳の「直す」で入れて作り直すか、e-Tax の画面で入れてください。`
+          : "e-Tax で読み込んだ後、内容を確かめてください。"),
     );
   }
   return issues;

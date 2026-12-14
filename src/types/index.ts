@@ -51,6 +51,11 @@ export interface TaxClass {
    * (2026-09 までは 80%・2026-10 から 70%…。consumption-tax.ts noInvoiceCreditPercent)
    */
   no_invoice?: boolean;
+  /**
+   * 貸倒れ (課税売上の売掛金などが回収できなくなった)。貸倒金の行に付ける。売上にも仕入にも数えず、
+   * 消費税の申告書 ⑥「貸倒れに係る税額」として差し引く (consumption-tax.ts。migration v20)
+   */
+  bad_debt?: boolean;
 }
 
 export interface Partner {
@@ -147,6 +152,15 @@ export interface FixedAsset {
   disposal_price?: number | null;
   /** 手放した時の仕訳 */
   disposal_journal_id?: string | null;
+  /** 売るためにかかった費用 (譲渡費用。仲介手数料・名義変更の代行料・陸送費など。税込・全体。migration v20) */
+  disposal_cost?: number | null;
+  /**
+   * 家事で使っていた割合の分も譲渡所得に入れる (0/1。migration v20)。
+   * 通勤・買い物など生活に通常必要な範囲で使っていた分は非課税なので 0 のまま。レジャーなどにも使っていた時だけ 1
+   */
+  disposal_private_taxable?: number | boolean | null;
+  /** 売った相手・下取りに出した店の名前 (譲渡所得の内訳書の「譲渡先」。migration v20) */
+  disposal_buyer?: string | null;
   /**
    * 償却のしかたの特例 (migration v19): null = 定額法 /
    * lump_sum = 一括償却資産 (20 万円未満を 3 年で均等) / small_business = 少額減価償却資産の特例 (取得した年に全額)
@@ -394,6 +408,15 @@ export interface TaxReturn {
   transfer_income?: number | null;
   /** 総合課税の譲渡所得の内訳 (JSON。income-tax-return.ts TransferDetail[]) */
   transfer_detail?: string | null;
+  /** 特定親族特別控除・障害者控除・寡婦控除/ひとり親控除・寄附金控除 (migration v20) */
+  specific_relative_deduction?: number | null;
+  disability_deduction?: number | null;
+  single_parent_deduction?: number | null;
+  donation_deduction?: number | null;
+  /** 家族の情報と寄附金 (JSON。income-tax-return.ts DeductionDetail) */
+  deduction_detail?: string | null;
+  /** 純損失のうち、前の年に繰り戻して還付を受ける額 (翌年には繰り越さない) */
+  loss_carryback?: number | null;
   basic_deduction: number;
   social_insurance_deduction: number;
   life_insurance_deduction: number;

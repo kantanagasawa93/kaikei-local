@@ -21,7 +21,7 @@ import type {
   BlueReturnData,
   TaxpayerInfo,
 } from "./index";
-import { needsLossForm, type LossReturnData } from "./koa020";
+import { lossFormAmounts, needsLossForm, type LossReturnData } from "./koa020";
 import { yearToWareki, formatWareki } from "./codes";
 
 interface PageCtx {
@@ -56,6 +56,33 @@ function text(
   });
 }
 
+/**
+ * 幅 (pt) に収まるところで切って「…」を付ける。表の列に長い名前 (支払者・親族・寄附先) を書く時に、
+ * 隣の列へ重ならないようにする (文字数で切ると、全角と半角で幅が倍違う)
+ */
+function fitText(ctx: PageCtx, str: string, maxWidth: number, opts: { size?: number; bold?: boolean } = {}): string {
+  const font = opts.bold ? ctx.bold : ctx.font;
+  const size = opts.size ?? 10;
+  const widthOf = (t: string): number => {
+    try {
+      return font.widthOfTextAtSize(t, size);
+    } catch {
+      // フォントに無い文字があっても止めない (幅は全角として見積もる)
+      return t.length * size;
+    }
+  };
+  if (widthOf(str) <= maxWidth) return str;
+  const chars = Array.from(str);
+  let lo = 0;
+  let hi = chars.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (widthOf(`${chars.slice(0, mid).join("")}…`) <= maxWidth) lo = mid;
+    else hi = mid - 1;
+  }
+  return `${chars.slice(0, lo).join("")}…`;
+}
+
 function hr(ctx: PageCtx) {
   ctx.page.drawLine({
     start: { x: 40, y: ctx.y - 3 },
@@ -66,10 +93,14 @@ function hr(ctx: PageCtx) {
 }
 
 function heading(ctx: PageCtx, title: string, size = 13) {
+  // 前の行のすぐ下に見出しが付かないように、少し空ける
+  ctx.y -= 6;
   text(ctx, title, 40, { size, bold: true });
-  ctx.y -= size + 6;
+  // 線は見出しのすぐ下に引く (最初の行の近くに引くと、行の文字の上端に線が掛かる)。
+  // 見出しから最初の行までの高さ (size + 16) は変えない
+  ctx.y -= 6;
   hr(ctx);
-  ctx.y -= 10;
+  ctx.y -= size + 10;
 }
 
 function row(
@@ -137,6 +168,9 @@ function drawIncomeReturnFirst(
   if (d.koteki_nenkin) row(ctx, "公的年金等", d.koteki_nenkin);
   if (d.gyomu_zatsu) row(ctx, "雑 (業務)", d.gyomu_zatsu);
   if (d.sonota_zatsu) row(ctx, "雑 (その他)", d.sonota_zatsu);
+  // 総合譲渡の欄は、収入ではなく特別控除の後の所得 (申告書の書き方どおり)
+  if (d.soku_jouto_tanki) row(ctx, "総合譲渡 短期 (特別控除後の所得)", d.soku_jouto_tanki);
+  if (d.soku_jouto_choki) row(ctx, "総合譲渡 長期 (特別控除後の所得)", d.soku_jouto_choki);
 
   ctx.y -= 4;
   heading(ctx, "2. 所得金額等");
@@ -145,9 +179,12 @@ function drawIncomeReturnFirst(
   if (d.kyuyo_shotoku) row(ctx, "給与所得", d.kyuyo_shotoku);
   if (d.koteki_nenkin_shotoku) row(ctx, "雑所得 (公的年金等)", d.koteki_nenkin_shotoku);
   if (d.zatsu_shotoku && d.zatsu_shotoku !== d.koteki_nenkin_shotoku) row(ctx, "雑所得", d.zatsu_shotoku);
+  if (d.soku_jouto_ichiji) row(ctx, "総合譲渡・一時 (長期は 1/2)", d.soku_jouto_ichiji);
   if (d.goukei_shotoku != null)
     row(ctx, "合計所得金額", d.goukei_shotoku, { bold: true });
 
+  // 行が多い年 (家族の控除・譲渡・住宅ローンなど) は、ページの下にはみ出さないよう次のページへ送る
+  ctx = nextPageIfNeeded(ctx, 250);
   ctx.y -= 4;
   heading(ctx, "3. 所得から差し引かれる金額 (控除)");
   if (d.iryo_kojo) row(ctx, "医療費控除", d.iryo_kojo);
@@ -156,12 +193,16 @@ function drawIncomeReturnFirst(
   if (d.seimei_kojo) row(ctx, "生命保険料控除", d.seimei_kojo);
   if (d.jishin_kojo) row(ctx, "地震保険料控除", d.jishin_kojo);
   if (d.kifu_kojo) row(ctx, "寄附金控除", d.kifu_kojo);
-  if (d.haigu_kojo) row(ctx, "配偶者(特別)控除", d.haigu_kojo);
+  if (d.kafu_hitori_kojo) row(ctx, d.hitorioya ? "ひとり親控除" : "寡婦控除", d.kafu_hitori_kojo);
+  if (d.kinro_shogai_kojo) row(ctx, "障害者控除", d.kinro_shogai_kojo);
+  if (d.haigu_kojo) row(ctx, d.haigu_tokubetsu ? "配偶者特別控除" : "配偶者控除", d.haigu_kojo);
   if (d.fuyou_kojo) row(ctx, "扶養控除", d.fuyou_kojo);
+  if (d.tokutei_shinzoku_kojo) row(ctx, "特定親族特別控除", d.tokutei_shinzoku_kojo);
   row(ctx, "基礎控除", d.kiso_kojo);
   if (d.kojo_goukei != null)
     row(ctx, "控除合計", d.kojo_goukei, { bold: true });
 
+  ctx = nextPageIfNeeded(ctx, 220);
   ctx.y -= 4;
   heading(ctx, "4. 税金の計算");
   row(ctx, "課税される所得金額", d.kazei_shotoku);
@@ -185,9 +226,11 @@ function drawIncomeReturnFirst(
   if (d.kanpu_zeikin)
     row(ctx, "還付される税金", d.kanpu_zeikin, { bold: true });
 
+  ctx = nextPageIfNeeded(ctx, 140);
   ctx.y -= 4;
   heading(ctx, "5. その他");
   if (d.koteki_igai_goukei != null) row(ctx, "公的年金等以外の合計所得金額", d.koteki_igai_goukei);
+  if (d.haigusha_shotoku != null) row(ctx, "配偶者の合計所得金額", d.haigusha_shotoku);
   if (d.senjusha_kyuyo) row(ctx, "専従者給与合計", d.senjusha_kyuyo);
   if (d.aoiro_tokubetsu_kojo)
     row(ctx, "青色申告特別控除額", d.aoiro_tokubetsu_kojo);
@@ -195,7 +238,13 @@ function drawIncomeReturnFirst(
     row(ctx, "雑所得等の源泉徴収税額合計", d.zatsu_gensen);
   if (d.kurikoshi_sonshitsu) row(ctx, "本年分で差し引く繰越損失額", d.kurikoshi_sonshitsu);
   if (d.shotoku_kingaku_chosei)
-    row(ctx, "所得金額調整控除 (給与所得から差し引いた額)", d.shotoku_kingaku_chosei);
+    row(
+      ctx,
+      `所得金額調整控除 (給与所得から差し引いた額${d.kyuyo_kubun ? `・区分 ${d.kyuyo_kubun}` : ""})`,
+      d.shotoku_kingaku_chosei,
+    );
+  if (d.kurimodoshi)
+    row(ctx, "前の年に繰り戻す純損失 (還付請求書は別に出す)", d.kurimodoshi);
 }
 
 // ──────────────────────────────────────────────────────────
@@ -205,8 +254,26 @@ function drawIncomeReturnFirst(
 function drawLossReturn(ctx: PageCtx, year: number, loss: LossReturnData) {
   text(ctx, "確定申告書 第四表 (損失申告用)", 40, { size: 16, bold: true });
   ctx.y -= 24;
-  heading(ctx, "1・2. 損失額又は所得金額 (損益の通算の後)");
-  row(ctx, "経常所得 (事業・給与・公的年金等)", loss.keijo_shotoku, { bold: true });
+  const v = lossFormAmounts(loss);
+  if (loss.jouto) {
+    heading(ctx, "1. 損失額又は所得金額 (損益の通算の前)");
+    row(ctx, "経常所得 (事業・給与・公的年金等)", v.keijo, { bold: true });
+    row(ctx, "総合譲渡 短期: 差引金額 (短期と長期の通算後)", loss.jouto.short_net);
+    row(ctx, "総合譲渡 短期: 特別控除額", loss.jouto.short_deduction);
+    row(ctx, "総合譲渡 短期: 損失額又は所得金額", v.short, { bold: true });
+    row(ctx, "総合譲渡 長期: 差引金額 (短期と長期の通算後)", loss.jouto.long_net);
+    row(ctx, "総合譲渡 長期: 特別控除額", loss.jouto.long_deduction);
+    row(ctx, "総合譲渡 長期: 損失額又は所得金額", v.long, { bold: true });
+    ctx.y -= 4;
+    heading(ctx, "2. 損益の通算 (経常所得と総合譲渡)");
+    row(ctx, "経常所得 (通算後)", v.keijoAfter);
+    row(ctx, "総合譲渡 短期 (通算後)", v.shortAfter);
+    row(ctx, "総合譲渡 長期 (通算後。黒字なら 1/2 にして合計へ)", v.longAfter);
+    row(ctx, "損失額又は所得金額の合計額 (第一表の合計と同じ)", v.total, { bold: true });
+  } else {
+    heading(ctx, "1・2. 損失額又は所得金額 (損益の通算の後)");
+    row(ctx, "経常所得 (事業・給与・公的年金等)", v.keijo, { bold: true });
+  }
   ctx.y -= 4;
   heading(ctx, "3. 翌年以後に繰り越す損失額");
   row(ctx, "青色申告者の損失の金額", loss.aoiro_sonshitsu ?? 0, { bold: true });
@@ -242,14 +309,14 @@ function drawIncomeReturnSecond(ctx: PageCtx, d: IncomeReturnData) {
   if (d.income_details && d.income_details.length > 0) {
     heading(ctx, "所得の内訳");
     text(ctx, "種類", 60, { bold: true });
-    text(ctx, "支払者", 130, { bold: true });
+    text(ctx, "支払者", 150, { bold: true });
     text(ctx, "収入", 320, { bold: true });
     text(ctx, "源泉徴収税額", 420, { bold: true });
     ctx.y -= 14;
     let totalW = 0;
     for (const it of d.income_details) {
-      text(ctx, it.kind, 60);
-      text(ctx, it.payer_name.slice(0, 25), 130);
+      text(ctx, fitText(ctx, it.kind, 84), 60);
+      text(ctx, fitText(ctx, it.payer_name, 162), 150);
       text(ctx, fmtYen(it.income), 320);
       text(ctx, fmtYen(it.withholding), 420);
       totalW += it.withholding;
@@ -261,34 +328,86 @@ function drawIncomeReturnSecond(ctx: PageCtx, d: IncomeReturnData) {
     ctx.y -= 18;
   }
 
+  if (d.jouto_ichiji && d.jouto_ichiji.length > 0) {
+    ctx = nextPageIfNeeded(ctx, 60 + d.jouto_ichiji.length * 14);
+    heading(ctx, "総合課税の譲渡所得、一時所得に関する事項");
+    text(ctx, "種類", 60, { bold: true });
+    text(ctx, "収入金額", 200, { bold: true });
+    text(ctx, "必要経費等", 310, { bold: true });
+    text(ctx, "差引金額", 420, { bold: true });
+    ctx.y -= 14;
+    for (const r of d.jouto_ichiji) {
+      text(ctx, r.kind, 60);
+      text(ctx, fmtYen(r.income), 200);
+      text(ctx, fmtYen(r.expense), 310);
+      text(ctx, fmtYen(r.income - r.expense), 420);
+      ctx.y -= 14;
+    }
+    ctx.y -= 4;
+  }
+
   if (d.shakaihoken_meisai && d.shakaihoken_meisai.length > 0) {
     ctx = nextPageIfNeeded(ctx, 100);
     heading(ctx, "社会保険料の内訳");
     for (const s of d.shakaihoken_meisai) {
-      row(ctx, s.kind, s.amount);
+      row(ctx, fitText(ctx, s.kind, 330), s.amount);
+    }
+  }
+
+  if (d.kifu && d.kifu.amount > 0) {
+    ctx = nextPageIfNeeded(ctx, 80);
+    heading(ctx, "寄附金控除に関する事項");
+    row(ctx, "寄附先の名称", fitText(ctx, d.kifu.name, 350), { valueX: 200 });
+    if (d.kifu.address) row(ctx, "寄附先の所在地", fitText(ctx, d.kifu.address, 350), { valueX: 200 });
+    row(ctx, "寄附金", d.kifu.amount);
+    if (d.furusato_kifu) row(ctx, "うち 都道府県、市区町村への寄附 (住民税の特例控除対象)", d.furusato_kifu);
+  }
+
+  if (d.honnin) {
+    const marks = [
+      d.honnin.kafu ? `寡婦${d.honnin.kafu_genin ? ` (${["死別", "離婚", "生死不明", "未帰還"][d.honnin.kafu_genin - 1]})` : ""}` : null,
+      d.honnin.hitorioya ? "ひとり親" : null,
+      d.honnin.tokubetsu_shogaisha ? "特別障害者" : d.honnin.shogaisha ? "障害者" : null,
+    ].filter(Boolean);
+    if (marks.length > 0) {
+      ctx = nextPageIfNeeded(ctx, 50);
+      heading(ctx, "本人に関する事項");
+      row(ctx, "該当するもの", marks.join("・"), { valueX: 200 });
     }
   }
 
   if (d.haigusha) {
-    ctx = nextPageIfNeeded(ctx, 60);
+    ctx = nextPageIfNeeded(ctx, 74);
     heading(ctx, "配偶者");
-    row(ctx, "氏名", d.haigusha.name);
-    row(ctx, "生年月日", formatWareki(d.haigusha.birthday));
+    row(ctx, "氏名", fitText(ctx, d.haigusha.name, 340), { valueX: 200 });
+    row(ctx, "生年月日", formatWareki(d.haigusha.birthday), { valueX: 200 });
+    const marks = [
+      d.haigusha.tokubetsu_shogaisha ? "特別障害者" : d.haigusha.shogaisha ? "障害者" : null,
+      d.haigusha.douikyo ? "同一生計 (控除は受けない)" : null,
+    ].filter(Boolean);
+    if (marks.length > 0) row(ctx, "該当するもの", marks.join("・"), { valueX: 200 });
     if (d.haigusha.mynumber)
-      row(ctx, "個人番号", `****${d.haigusha.mynumber.slice(-4)}`);
+      row(ctx, "個人番号", `****${d.haigusha.mynumber.slice(-4)}`, { valueX: 200 });
   }
 
   if (d.fuyo_shinzoku && d.fuyo_shinzoku.length > 0) {
     ctx = nextPageIfNeeded(ctx, 40 + d.fuyo_shinzoku.length * 14);
     heading(ctx, "扶養親族");
     text(ctx, "氏名", 60, { bold: true });
-    text(ctx, "続柄", 200, { bold: true });
+    text(ctx, "続柄", 220, { bold: true });
     text(ctx, "生年月日", 280, { bold: true });
+    text(ctx, "該当するもの", 390, { bold: true });
     ctx.y -= 14;
     for (const f of d.fuyo_shinzoku) {
-      text(ctx, f.name, 60);
-      text(ctx, f.zokugara, 200);
+      text(ctx, fitText(ctx, f.name, 152), 60);
+      text(ctx, fitText(ctx, f.zokugara, 52), 220);
       text(ctx, formatWareki(f.birthday), 280);
+      const marks = [
+        f.under16 ? "16歳未満" : null,
+        f.tokutei_shinzoku_man ? `特定親族 ${f.tokutei_shinzoku_man}万円` : null,
+        f.tokubetsu_shogaisha ? "特別障害者" : f.shogaisha ? "障害者" : null,
+      ].filter(Boolean);
+      text(ctx, fitText(ctx, marks.join("・"), 160), 390);
       ctx.y -= 14;
     }
   }
@@ -301,8 +420,8 @@ function drawIncomeReturnSecond(ctx: PageCtx, d: IncomeReturnData) {
     text(ctx, "給与額", 360, { bold: true });
     ctx.y -= 14;
     for (const s of d.senjusha) {
-      text(ctx, s.name, 60);
-      text(ctx, s.zokugara, 180);
+      text(ctx, fitText(ctx, s.name, 112), 60);
+      text(ctx, fitText(ctx, s.zokugara, 170), 180);
       text(ctx, fmtYen(s.kyuyo), 360);
       ctx.y -= 14;
     }
@@ -433,7 +552,7 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
     ];
     for (const [lbl, ki, km] of bsRows) {
       if (ki || km) {
-        text(ctx, lbl, 50);
+        text(ctx, fitText(ctx, lbl, 200), 50);
         text(ctx, fmtYen(ki), 260);
         text(ctx, fmtYen(km), 420);
         ctx.y -= 14;
@@ -466,7 +585,7 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
     ];
     for (const [lbl, ki, km] of fusaiRows) {
       if (ki || km) {
-        text(ctx, lbl, 50);
+        text(ctx, fitText(ctx, lbl, 200), 50);
         text(ctx, fmtYen(ki), 260);
         text(ctx, fmtYen(km), 420);
         ctx.y -= 14;
@@ -487,7 +606,7 @@ function drawBlueReturn(ctx: PageCtx, year: number, b: BlueReturnData) {
     heading(ctx, "減価償却明細");
     for (const a of b.depreciation) {
       ctx = nextPageIfNeeded(ctx, 80);
-      text(ctx, a.name, 50, { bold: true });
+      text(ctx, fitText(ctx, a.name, 500, { bold: true }), 50, { bold: true });
       ctx.y -= 14;
       row(ctx, "取得年月", a.acquired);
       row(ctx, "取得価額", a.acquired_price);

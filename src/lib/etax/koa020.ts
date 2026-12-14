@@ -14,6 +14,8 @@
  *   - 第二表の繰り返しは、1 枚あたりの行数が決まっている (所得の内訳 4 / 専従者 2 / 社会保険料 3 / 親族 4)。
  *     超える分は次葉 (KOA020-2 をもう 1 つ) に回す
  *   - 第四表は (一) が KOA020-4、(二) が KOA020-5。申告の種類は第一表と同じ「確定」(損失申告の区分コードは無い)
+ *   - 第一表の「区分」の欄 (給与・寡婦/ひとり親・配偶者・特定親族の人数) は、数字をそのまま書く (kubun_CD で包まない)。
+ *     第二表の ○ を付ける欄 (寡婦・ひとり親・障害者・調整など) は区分の要素 (1 = 該当)
  */
 
 import type { EtaxContext, WarekiDate } from "./types";
@@ -72,6 +74,8 @@ export interface HaigushaInfo {
   nencho?: boolean; // 年末調整済 (ABY00100)
   douikyo?: boolean; // 住民税 同一生計 (ABY00120)
   bekkyo?: boolean; // 住民税 別居 (ABY00130)
+  /** その他「調整」(ABY00133): 所得金額調整控除の対象になる特別障害者の配偶者で、配偶者控除を受けない時 */
+  chosei?: boolean;
 }
 
 /**
@@ -99,6 +103,11 @@ export interface FuyoShinzokuInfo {
   tokutei_shinzoku_man?: number;
   under16?: boolean; // 16歳未満 (ABY00270)
   bekkyo_roshin?: boolean; // 別居 (ABY00280)
+  /**
+   * その他「調整」(ABY00283): 所得金額調整控除の対象になるだけで、扶養控除は受けない親族。
+   * e-Tax の検算は、この印のある親族を扶養控除・特定親族特別控除の計算から外す
+   */
+  chosei?: boolean;
   /**
    * 同居の老人扶養親族 (70 歳以上かつ同居) かどうか。申告書に対応する欄が無いので XTX には出ない
    * (控除額を計算する側の参考)。
@@ -133,10 +142,19 @@ export interface IncomeReturnData {
   nogyo_income?: number;
   fudosan_income?: number;
   haito_income?: number;
+  /**
+   * 給与の「区分」(ABB00075) = 所得金額調整控除を受ける時の区分:
+   * 1 子ども・特別障害者等 / 2 給与と年金の両方 / 3 どちらも (確定申告の手引き)
+   */
+  kyuyo_kubun?: 1 | 2 | 3;
   kyuyo_income?: number;
   koteki_nenkin?: number;
   gyomu_zatsu?: number;
   sonota_zatsu?: number;
+  /**
+   * 総合譲渡の短期 (ケ)・長期 (コ)。**収入ではなく、特別控除の後の所得の額** (第一表の ⑪ = ケ + (コ + サ) × 1/2)。
+   * 経常所得の赤字を差し引く年は、差し引いた後の額 (国税庁「損益の通算の計算書」の「申告書への転記」)
+   */
   soku_jouto_tanki?: number;
   soku_jouto_choki?: number;
   ichiji?: number;
@@ -163,12 +181,19 @@ export interface IncomeReturnData {
   seimei_kojo?: number;
   jishin_kojo?: number;
   kifu_kojo?: number;
+  /** 寡婦控除・ひとり親控除の額 (ABB00500) */
   kafu_hitori_kojo?: number;
+  /** ひとり親控除を受ける (寡婦、ひとり親控除の区分 ABB00495 = 1)。寡婦控除の時は付けない */
+  hitorioya?: boolean;
   kinro_shogai_kojo?: number;
   haigu_kojo?: number;
+  /** 配偶者特別控除を受ける (配偶者(特別)控除の区分 1 ABB00515 = 1)。配偶者控除の時は付けない */
+  haigu_tokubetsu?: boolean;
   fuyou_kojo?: number;
   /** 特定親族特別控除の額 (ABB00548) */
   tokutei_shinzoku_kojo?: number;
+  /** 特定親族特別控除を受ける親族の人数 (ABB00546) */
+  tokutei_shinzoku_ninzu?: number;
   kiso_kojo: number;
   /** 所得控除の合計 (㉚)。省くと、出した控除の合計を入れる */
   kojo_goukei?: number;
@@ -197,6 +222,8 @@ export interface IncomeReturnData {
   // その他
   /** 公的年金等以外の合計所得金額 (ABB00775)。公的年金等の収入がある年だけ */
   koteki_igai_goukei?: number;
+  /** 配偶者の合計所得金額 (ABB00780)。配偶者控除・配偶者特別控除を受ける年だけ */
+  haigusha_shotoku?: number;
   senjusha_kyuyo?: number;
   aoiro_tokubetsu_kojo?: number;
   /** 雑所得・一時所得等の源泉徴収税額の合計額 (ABB00810。公的年金等の源泉徴収税額) */
@@ -204,10 +231,16 @@ export interface IncomeReturnData {
   /** 本年分で差し引く繰越損失額 (ABB00830) */
   kurikoshi_sonshitsu?: number;
   /**
-   * 所得金額調整控除の額 (給与所得から差し引いた額)。**XTX には書かない** (給与所得の欄はこれを引いた後の額)。
-   * 第一表の給与の「区分」欄は、利用者が e-Tax で確かめる (辻褄チェックの案内に使う)
+   * 所得金額調整控除の額 (給与所得から差し引いた額)。**金額は XTX に書かない** (給与所得の欄はこれを引いた後の額)。
+   * 受けたことは、第一表の給与の「区分」(kyuyo_kubun) に書く
    */
   shotoku_kingaku_chosei?: number;
+
+  /**
+   * 純損失のうち、前の年に繰り戻して還付を受ける額。**XTX には書かない** (繰戻し還付請求書は別の手続き)。
+   * 第四表の「翌年以後に繰り越す損失額」は、これを除いた額
+   */
+  kurimodoshi?: number;
 
   /** 第四表 (損失申告用)。純損失の年・前の年の損失を差し引く年だけ */
   sonshitsu?: LossReturnData;
@@ -227,12 +260,41 @@ export interface IncomeReturnData {
   jouto_ichiji?: TransferIncomeRow[];
   /** 社会保険料の内訳 (ABH00110/00120) */
   shakaihoken_meisai?: ShakaiHokenMeisai[];
+  /** 寄附金控除に関する事項 (ABH00270)。欄は 1 つなので、寄附先が複数の時は「○○ ほか 2 件」と合計を書く */
+  kifu?: KifuInfo;
+  /** 本人に関する事項 (ABH00320): 寡婦・ひとり親・障害者 */
+  honnin?: HonninInfo;
+  /** 住民税: 都道府県、市区町村への寄附 (特例控除対象) = ふるさと納税の額 (ABI00240) */
+  furusato_kifu?: number;
   /** 配偶者情報 (ABY00010) */
   haigusha?: HaigushaInfo;
   /** 扶養親族 (ABY00150 繰り返し) */
   fuyo_shinzoku?: FuyoShinzokuInfo[];
   /** 事業専従者 (ABE00010 繰り返し) */
   senjusha?: SenjushaInfo[];
+}
+
+/** 第二表「寄附金控除に関する事項」 */
+export interface KifuInfo {
+  /** 寄附先の名称 */
+  name: string;
+  /** 寄附先の所在地 */
+  address?: string;
+  /** 寄附金 (その年に払った額の合計。2,000 円を引く前) */
+  amount: number;
+}
+
+/** 第二表「本人に関する事項」 */
+export interface HonninInfo {
+  /** 寡婦控除を受ける */
+  kafu?: boolean;
+  /** 寡婦の原因: 1 死別 / 2 離婚 / 3 生死不明 / 4 未帰還 */
+  kafu_genin?: 1 | 2 | 3 | 4;
+  /** ひとり親控除を受ける */
+  hitorioya?: boolean;
+  /** 本人が障害者 / 特別障害者 */
+  shogaisha?: boolean;
+  tokubetsu_shogaisha?: boolean;
 }
 
 /** 第二表「総合課税の譲渡所得、一時所得に関する事項」の 1 行 */
@@ -256,14 +318,44 @@ export interface CarriedLossRow {
 }
 
 /**
- * 第四表 (損失申告用) の入力。経常所得 (事業・給与・公的年金等) だけを扱う
- * (譲渡・一時・山林・退職・株式・先物・雑損失・被災事業用資産・変動所得の欄は出さない)。
+ * 第四表 (一) の総合課税の譲渡 (短期・長期)。赤字はマイナス。
+ * 並びは国税庁「損益の通算の計算書」と同じ: 差引金額 → 特別控除額 → 損失額又は所得金額 → 経常所得との通算
+ */
+export interface LossTransferData {
+  /** 差引金額 = 収入 − (取得費 + 譲渡費用)。短期と長期を通算した後 (上段に書く額) */
+  short_net: number;
+  long_net: number;
+  /** 特別控除額 (短期 → 長期の順に、合わせて 50 万円まで) */
+  short_deduction: number;
+  long_deduction: number;
+  /** 特別控除の後 = 「1 損失額又は所得金額」の額・「2 損益の通算」の通算前 */
+  short: number;
+  long: number;
+  /** 経常所得と通算した後 (第 1 次通算後。山林・退職は扱わないので、第 2 次・第 3 次通算後も同じ) */
+  short_after: number;
+  long_after: number;
+}
+
+/**
+ * 第四表 (損失申告用) の入力。経常所得 (事業・給与・公的年金等) と総合課税の譲渡を扱う
+ * (一時・山林・退職・分離課税の譲渡・株式・先物・雑損失・被災事業用資産・変動所得の欄は出さない)。
  */
 export interface LossReturnData {
-  /** 経常所得 = 損失額又は所得金額 (損益通算の後。赤字はマイナス)。第一表の合計 (⑫) と同じ */
+  /** 経常所得 (損益通算の前。赤字はマイナス)。譲渡が無い年は、第一表の合計 (⑫) と同じ */
   keijo_shotoku: number;
-  /** 翌年以後に繰り越す、青色申告者の損失の金額 (その年の純損失) */
+  /** 総合課税の譲渡所得がある年だけ */
+  jouto?: LossTransferData;
+  /** 経常所得のうち、譲渡と通算した後の額。省くと keijo_shotoku */
+  keijo_after?: number;
+  /**
+   * 翌年以後に繰り越す、青色申告者の損失の金額 (その年の純損失から、前の年に繰り戻して還付を受ける分を除いた額)
+   */
   aoiro_sonshitsu?: number;
+  /**
+   * その年の純損失 (繰り戻す分も含む)。全額を繰り戻す年も損失申告なので、第四表を付ける
+   * (「翌年以後に繰り越す損失額」は 0 と書く)。省くと aoiro_sonshitsu と同じ
+   */
+  junsonshitsu?: number;
   /** 前の年から繰り越してきた損失 (3 年前・2 年前・前年。ほかの年は無視する) */
   carried?: CarriedLossRow[];
   /** 繰越損失を差し引いた後の所得 (雑損控除・医療費控除・寄附金控除の計算に使う所得金額の合計額) */
@@ -321,6 +413,7 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
     group("ABB00020", [yen("ABB00030", d.eigyo_income), yen("ABB00040", d.nogyo_income)]),
     yen("ABB00050", d.fudosan_income),
     yen("ABB00070", d.haito_income),
+    d.kyuyo_kubun ? el("ABB00075", d.kyuyo_kubun) : undefined,
     yen("ABB00080", d.kyuyo_income),
     group("ABB00090", [
       yen("ABB00100", d.koteki_nenkin),
@@ -368,11 +461,18 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
     yen("ABB00470", d.seimei_kojo),
     yen("ABB00480", d.jishin_kojo),
     yen("ABB00490", d.kifu_kojo),
+    d.hitorioya && (d.kafu_hitori_kojo ?? 0) > 0 ? el("ABB00495", 1) : undefined,
     yen("ABB00500", d.kafu_hitori_kojo),
     yen("ABB00510", d.kinro_shogai_kojo),
+    d.haigu_tokubetsu && (d.haigu_kojo ?? 0) > 0 ? el("ABB00515", 1) : undefined,
     yen("ABB00520", d.haigu_kojo),
     yen("ABB00540", d.fuyou_kojo),
-    group("ABB00542", [yen("ABB00548", d.tokutei_shinzoku_kojo)]),
+    group("ABB00542", [
+      (d.tokutei_shinzoku_kojo ?? 0) > 0 && (d.tokutei_shinzoku_ninzu ?? 0) > 0
+        ? el("ABB00546", Math.min(9, Math.round(d.tokutei_shinzoku_ninzu!)))
+        : undefined,
+      yen("ABB00548", d.tokutei_shinzoku_kojo),
+    ]),
     yen("ABB00550", d.kiso_kojo),
     yen("ABB00555", kojoShokei),
     yen("ABB00560", kojoGoukei),
@@ -404,6 +504,7 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
   // その他
   const sonota = group("ABB00770", [
     yen("ABB00775", d.koteki_igai_goukei),
+    yen("ABB00780", d.haigusha_shotoku),
     yen("ABB00790", d.senjusha_kyuyo),
     yen("ABB00800", d.aoiro_tokubetsu_kojo),
     yen("ABB00810", d.zatsu_gensen),
@@ -496,21 +597,54 @@ function buildABE(rows: SenjushaInfo[]): XmlNode | undefined {
   );
 }
 
-/** 明細 (ABH00000) のうち、社会保険料控除の内訳 (ABH00110)。1 枚に 3 行まで */
-function buildABH(rows: ShakaiHokenMeisai[]): XmlNode | undefined {
-  if (rows.length === 0) return undefined;
-  return elc("ABH00000", [
-    elc(
-      "ABH00110",
-      rows.map((item) =>
-        elc("ABH00120", [
-          text("ABH00130", item.kind, 10),
-          yen("ABH00140", item.amount),
-          yen("ABH00580", item.excl_yearend_adjust),
-        ])
-      )
-    ),
-  ]);
+/**
+ * 明細 (ABH00000): 社会保険料控除の内訳 (ABH00110。1 枚に 3 行まで)・寄附金控除に関する事項 (ABH00270)・
+ * 本人に関する事項 (ABH00320)。寄附金と本人は初葉だけ
+ */
+function buildABH(
+  rows: ShakaiHokenMeisai[],
+  kifu: KifuInfo | undefined,
+  honnin: HonninInfo | undefined
+): XmlNode | undefined {
+  const shaho =
+    rows.length > 0
+      ? elc(
+          "ABH00110",
+          rows.map((item) =>
+            elc("ABH00120", [
+              text("ABH00130", item.kind, 10),
+              yen("ABH00140", item.amount),
+              yen("ABH00580", item.excl_yearend_adjust),
+            ])
+          )
+        )
+      : undefined;
+  const kifuNode =
+    kifu && kifu.amount > 0
+      ? group("ABH00270", [text("ABH00280", kifu.address), text("ABH00290", kifu.name), yen("ABH00300", kifu.amount)])
+      : undefined;
+  const honninNode = honnin
+    ? group("ABH00320", [
+        honnin.kafu
+          ? group("ABH00340", [
+              mark("ABH00350", true),
+              honnin.kafu_genin && [1, 2, 3, 4].includes(honnin.kafu_genin)
+                ? kubun("ABH00360", honnin.kafu_genin)
+                : undefined,
+            ])
+          : undefined,
+        mark("ABH00365", honnin.hitorioya),
+        mark("ABH00610", honnin.shogaisha && !honnin.tokubetsu_shogaisha),
+        mark("ABH00620", honnin.tokubetsu_shogaisha),
+      ])
+    : undefined;
+  return group("ABH00000", [shaho, kifuNode, honninNode]);
+}
+
+/** 住民税・事業税に関する事項 (ABI00000) のうち、ふるさと納税の額 (ABI00240)。初葉だけ */
+function buildABI(furusato: number | undefined): XmlNode | undefined {
+  if (!furusato || furusato <= 0) return undefined;
+  return elc("ABI00000", [elc("ABI00080", [elc("ABI00230", [yen("ABI00240", furusato)!])])]);
 }
 
 /** 配偶者や親族に関する事項 (ABY00000)。配偶者は初葉だけ・親族は 1 枚に 4 人まで */
@@ -527,6 +661,7 @@ function buildABY(haigusha: HaigushaInfo | undefined, fuyo: FuyoShinzokuInfo[]):
         group("ABY00050", [mark("ABY00060", h.shogaisha), mark("ABY00070", h.tokubetsu_shogaisha)]),
         group("ABY00080", [mark("ABY00090", h.kokugai_kyoju), mark("ABY00100", h.nencho)]),
         group("ABY00110", [mark("ABY00120", h.douikyo), mark("ABY00130", h.bekkyo)]),
+        mark("ABY00133", h.chosei),
       ])
     );
   }
@@ -553,6 +688,7 @@ function buildABY(haigusha: HaigushaInfo | undefined, fuyo: FuyoShinzokuInfo[]):
         group("ABY00230", [kokugai, mark("ABY00250", f.nencho)]),
         tokushin,
         group("ABY00260", [mark("ABY00270", f.under16), mark("ABY00280", f.bekkyo_roshin)]),
+        mark("ABY00283", f.chosei),
       ])
     );
   }
@@ -589,8 +725,9 @@ function buildKOA020_2(ctx: EtaxContext, d: IncomeReturnData): XmlNode[] {
           buildABD(detailPages[i] ?? [], i === 0 ? detailPages.slice(1) : []),
           ...(i === 0 ? buildABX(d.jouto_ichiji) : []),
           buildABE(senjushaPages[i] ?? []),
-          buildABH(shahoPages[i] ?? []),
+          buildABH(shahoPages[i] ?? [], i === 0 ? d.kifu : undefined, i === 0 ? d.honnin : undefined),
           buildABY(i === 0 ? d.haigusha : undefined, fuyoPages[i] ?? []),
+          i === 0 ? buildABI(d.furusato_kifu) : undefined,
         ],
         { page: i + 1 }
       )
@@ -603,9 +740,51 @@ function buildKOA020_2(ctx: EtaxContext, d: IncomeReturnData): XmlNode[] {
 // 第四表 (損失申告用)
 // ──────────────────────────────────────────────────────────
 
+/** 長期の総合譲渡は、通算した後に黒字なら 1/2 を合計に入れる */
+const halfIfPositive = (v: number): number => (v > 0 ? Math.floor(v / 2) : v);
+
+/** 第四表 (一) に書く金額 (損益の通算の各段階)。譲渡が無い年は、経常所得がそのまま合計になる */
+export function lossFormAmounts(loss: LossReturnData): {
+  keijo: number;
+  keijoAfter: number;
+  short: number;
+  long: number;
+  shortAfter: number;
+  longAfter: number;
+  /** 「損失額又は所得金額」の「総合譲渡・一時」(長期の通算後。黒字なら 1/2) */
+  longFinal: number;
+  /** 損失額又は所得金額の合計額 (第一表の合計 ⑫ と同じ) */
+  total: number;
+} {
+  const keijo = Math.round(loss.keijo_shotoku);
+  const j = loss.jouto;
+  if (!j) {
+    return { keijo, keijoAfter: keijo, short: 0, long: 0, shortAfter: 0, longAfter: 0, longFinal: 0, total: keijo };
+  }
+  const keijoAfter = Math.round(loss.keijo_after ?? keijo);
+  const shortAfter = Math.round(j.short_after);
+  const longAfter = Math.round(j.long_after);
+  const longFinal = halfIfPositive(longAfter);
+  return {
+    keijo,
+    keijoAfter,
+    short: Math.round(j.short),
+    long: Math.round(j.long),
+    shortAfter,
+    longAfter,
+    longFinal,
+    total: keijoAfter + shortAfter + longFinal,
+  };
+}
+
 /**
  * 第四表 (一) (KOA020-4): 1. 損失額又は所得金額 / 2. 損益の通算。
- * 経常所得 (A) だけなので、通算の前後で金額は変わらない (譲渡・一時・山林・退職の欄は空)。
+ *
+ * 経常所得 (A) と総合課税の譲渡 (B の短期・長期) を書く。並びは国税庁「損益の通算の計算書」と同じ:
+ *   1 の譲渡: 差引金額 (短期と長期を通算した後) − 特別控除額 = 損失額又は所得金額
+ *   2 の通算前 = 1 の額 → 第 1 次通算後 (経常所得の赤字を 短期 → 長期の順に差し引く・譲渡の赤字を経常所得から差し引く)
+ *   → 第 2 次 (山林)・第 3 次 (退職) は扱わないので第 1 次と同じ → 損失額又は所得金額 (長期は、黒字なら 1/2)
+ * 差引金額・損失額又は所得金額の下段 (かっこ書きの文字の欄) は出していない。
  */
 function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
   const header = elc("ABM00000", [
@@ -617,17 +796,88 @@ function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
       ref("ABM00080", "NOZEISHA_NM"),
     ]),
   ]);
-  const a = Math.round(loss.keijo_shotoku);
-  const keijo = (outer: string, inner: string, leaf: string) => elc(outer, [elc(inner, [yen(leaf, a)!])]);
+  const v = lossFormAmounts(loss);
+  const j = loss.jouto;
+  const hasShort = !!j && (j.short_net !== 0 || j.short !== 0 || j.short_after !== 0);
+  const hasLong = !!j && (j.long_net !== 0 || j.long !== 0 || j.long_after !== 0);
+
+  // 1. 損失額又は所得金額
+  const transferRow = (wrap: string, row: string, net: string, deduction: string, result: string, kind: "short" | "long") =>
+    elc(wrap, [
+      elc(row, [
+        yen(net, kind === "short" ? j!.short_net : j!.long_net)!,
+        yen(deduction, kind === "short" ? j!.short_deduction : j!.long_deduction)!,
+        yen(result, kind === "short" ? j!.short : j!.long)!,
+      ]),
+    ]);
+  const section1 = elc("ABN00010", [
+    elc("ABN00020", [yen("ABN00030", v.keijo)!]),
+    hasShort || hasLong
+      ? elc("ABN00040", [
+          elc("ABN00050", [
+            hasShort ? transferRow("ABN00060", "ABN00160", "ABN00170", "ABN00190", "ABN00200", "short") : null,
+            hasLong ? transferRow("ABN00220", "ABN00320", "ABN00330", "ABN00350", "ABN00360", "long") : null,
+          ]),
+        ])
+      : null,
+  ]);
+
+  // 2. 損益の通算 (通算前・第 1〜3 次通算後)
+  const stage = (
+    tags: { outer: string; a: string; keijo: string; b: string; jouto: string; short: string; shortLeaf: string; long: string; longLeaf: string },
+    keijo: number,
+    short: number,
+    long: number
+  ) =>
+    elc(tags.outer, [
+      elc(tags.a, [yen(tags.keijo, keijo)!]),
+      hasShort || hasLong
+        ? elc(tags.b, [
+            elc(tags.jouto, [
+              hasShort ? elc(tags.short, [yen(tags.shortLeaf, short)!]) : null,
+              hasLong ? elc(tags.long, [yen(tags.longLeaf, long)!]) : null,
+            ]),
+          ])
+        : null,
+    ]);
   const body = elc("ABN00000", [
-    elc("ABN00010", [elc("ABN00020", [yen("ABN00030", a)!])]),
+    section1,
     elc("ABN00780", [
-      keijo("ABN00790", "ABN00800", "ABN00810"), // 通算前
-      keijo("ABN00910", "ABN00920", "ABN00930"), // 第 1 次通算後
-      keijo("ABN01050", "ABN01060", "ABN01070"), // 第 2 次通算後
-      keijo("ABN01210", "ABN01220", "ABN01230"), // 第 3 次通算後
-      keijo("ABN01370", "ABN01380", "ABN01390"), // 損失額又は所得金額
-      yen("ABN01520", a)!, // 損失額又は所得金額の合計額 (第一表の合計 ⑫ と同じ)
+      stage(
+        { outer: "ABN00790", a: "ABN00800", keijo: "ABN00810", b: "ABN00820", jouto: "ABN00830", short: "ABN00840", shortLeaf: "ABN00860", long: "ABN00870", longLeaf: "ABN00890" },
+        v.keijo,
+        v.short,
+        v.long
+      ),
+      stage(
+        { outer: "ABN00910", a: "ABN00920", keijo: "ABN00930", b: "ABN00940", jouto: "ABN00950", short: "ABN00960", shortLeaf: "ABN00980", long: "ABN00990", longLeaf: "ABN01010" },
+        v.keijoAfter,
+        v.shortAfter,
+        v.longAfter
+      ),
+      stage(
+        { outer: "ABN01050", a: "ABN01060", keijo: "ABN01070", b: "ABN01080", jouto: "ABN01090", short: "ABN01100", shortLeaf: "ABN01120", long: "ABN01130", longLeaf: "ABN01150" },
+        v.keijoAfter,
+        v.shortAfter,
+        v.longAfter
+      ),
+      stage(
+        { outer: "ABN01210", a: "ABN01220", keijo: "ABN01230", b: "ABN01240", jouto: "ABN01250", short: "ABN01260", shortLeaf: "ABN01280", long: "ABN01290", longLeaf: "ABN01310" },
+        v.keijoAfter,
+        v.shortAfter,
+        v.longAfter
+      ),
+      // 損失額又は所得金額: 短期はそのまま、長期は「総合譲渡・一時」の欄に (黒字なら 1/2)
+      elc("ABN01370", [
+        elc("ABN01380", [yen("ABN01390", v.keijoAfter)!]),
+        hasShort || hasLong
+          ? elc("ABN01400", [
+              hasShort ? elc("ABN01410", [elc("ABN01420", [yen("ABN01440", v.shortAfter)!])]) : null,
+              hasLong ? yen("ABN01470", v.longFinal)! : null,
+            ])
+          : null,
+      ]),
+      yen("ABN01520", v.total)!, // 損失額又は所得金額の合計額 (第一表の合計 ⑫ と同じ)
     ]),
   ]);
   return elc("KOA020-4", [header, body], { page: 1 });
@@ -679,14 +929,20 @@ function buildKOA020_5(year: number, loss: LossReturnData): XmlNode {
       : undefined;
 
   const aoiro = Math.max(0, Math.round(loss.aoiro_sonshitsu ?? 0));
-  const body = group("ABP00000", [aoiro > 0 ? elc("ABP00010", [yen("ABP00020", aoiro)!]) : undefined, carryCalc]);
+  // 純損失の全額を前の年に繰り戻す年は、繰り越す額が無いことを 0 で書く
+  const hasNetLoss = aoiro > 0 || Math.round(loss.junsonshitsu ?? 0) > 0;
+  const body = group("ABP00000", [hasNetLoss ? elc("ABP00010", [yen("ABP00020", aoiro)!]) : undefined, carryCalc]);
   return elc("KOA020-5", body ? [header, body] : [header], { page: 1 });
 }
 
 /** 第四表を付ける年か (純損失がある・前の年の損失を差し引く) */
 export function needsLossForm(loss: LossReturnData | undefined): loss is LossReturnData {
   if (!loss) return false;
-  return (loss.aoiro_sonshitsu ?? 0) > 0 || (loss.carried ?? []).some((c) => c.available > 0);
+  return (
+    (loss.aoiro_sonshitsu ?? 0) > 0 ||
+    (loss.junsonshitsu ?? 0) > 0 ||
+    (loss.carried ?? []).some((c) => c.available > 0)
+  );
 }
 
 /**

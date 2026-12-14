@@ -146,3 +146,71 @@ export function bookValueAtDisposal(asset: FixedAsset): number | null {
   if (!disposal) return null;
   return walkSchedule(asset, disposal.year).bookValue;
 }
+
+// ---------------------------------------------------------------------------
+// 事業に使っていない資産 (家事で使っていた割合の分) を売った時の取得費
+// ---------------------------------------------------------------------------
+
+/**
+ * 旧定額法の償却率 (‰)。耐用年数 2〜50 年。国税庁「減価償却資産の償却率等表」の
+ * 「平成19年3月31日以前取得・旧定額法」の列をそのまま写したもの (1/n の切捨てでも切上げでもない年があるので、式にしない)。
+ */
+const OLD_STRAIGHT_LINE_RATE_MILLI: readonly number[] = [
+  // 2 〜 10 年
+  500, 333, 250, 200, 166, 142, 125, 111, 100,
+  // 11 〜 20 年
+  90, 83, 76, 71, 66, 62, 58, 55, 52, 50,
+  // 21 〜 30 年
+  48, 46, 44, 42, 40, 39, 37, 36, 35, 34,
+  // 31 〜 40 年
+  33, 32, 31, 30, 29, 28, 27, 27, 26, 25,
+  // 41 〜 50 年
+  25, 24, 24, 23, 23, 22, 22, 21, 21, 20,
+];
+
+/** 旧定額法の償却率 (‰)。表に無い年数 (2 年未満・50 年超) は null */
+export function oldStraightLineRateMilli(years: number): number | null {
+  if (!Number.isInteger(years) || years < 2 || years > 50) return null;
+  return OLD_STRAIGHT_LINE_RATE_MILLI[years - 2];
+}
+
+/**
+ * 経過年数 (取得した日から手放した日まで)。6 か月以上の端数は 1 年、6 か月未満の端数は切り捨てる
+ * (所得税法施行令 85 条。国税庁タックスアンサー No.3261 の※2)
+ */
+export function elapsedYearsForTransfer(acquisitionDate: string, disposalDate: string): number {
+  const a = /^(\d{4})-(\d{2})-(\d{2})/.exec(acquisitionDate);
+  const d = /^(\d{4})-(\d{2})-(\d{2})/.exec(disposalDate);
+  if (!a || !d) return 0;
+  const months =
+    (Number(d[1]) - Number(a[1])) * 12 + (Number(d[2]) - Number(a[2])) - (Number(d[3]) < Number(a[3]) ? 1 : 0);
+  if (months <= 0) return 0;
+  return Math.floor(months / 12) + (months % 12 >= 6 ? 1 : 0);
+}
+
+/**
+ * 事業に使っていない資産 (家事で使っていた分) を売った時の「減価の額」(取得費 = 取得価額 − 減価の額)。
+ *
+ *   減価の額 = 取得価額 × 0.9 × 旧定額法の償却率 (耐用年数 × 1.5。1 年未満切捨て) × 経過年数
+ *   上限は取得価額の 95% (所得税法 38 条 2 項 2 号・施行令 85 条。国税庁タックスアンサー No.3261)
+ *
+ * 償却しない資産 (耐用年数なし) は 0。耐用年数 × 1.5 が表に無い (50 年超) 時は null (計算できない)
+ */
+export function nonBusinessDepreciation(
+  cost: number,
+  usefulLifeYears: number | null | undefined,
+  acquisitionDate: string,
+  disposalDate: string,
+): number | null {
+  const base = Math.max(0, Math.round(cost));
+  const life = Math.floor(Number(usefulLifeYears) || 0);
+  if (base === 0 || life <= 0) return 0;
+  const stretched = Math.floor((life * 3) / 2);
+  // 耐用年数 1 年 (× 1.5 = 1 年) は表に無い。1 年で償却し切る率として扱う
+  const rate = stretched < 2 ? 1000 : oldStraightLineRateMilli(stretched);
+  if (rate === null) return null;
+  const years = elapsedYearsForTransfer(acquisitionDate, disposalDate);
+  // 浮動小数で掛けない (0.9 × 0.111 の誤差で 1 円ずれる)
+  const amount = Math.floor((base * 9 * rate * years) / 10_000);
+  return Math.min(amount, Math.floor((base * 95) / 100));
+}

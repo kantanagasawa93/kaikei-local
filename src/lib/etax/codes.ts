@@ -9,12 +9,11 @@
 import type { EraName, WarekiDate } from "./types";
 
 /**
- * 暦年 → 令和 年 変換。
+ * 暦年 → 和暦の年。**年分 (2019 年分 = 令和元年分) に使う**。
  *   2019 → {era:"令和", yy:1}
  *   2025 → {era:"令和", yy:7}
  *
- * 2019年5月1日から令和開始だが、e-Tax では年単位で扱うため
- * 2019 = 令和1 として扱う。
+ * 日付・年月には使わない (2019 年 4 月 30 日までは平成 31 年)。日付は isoToWareki、年月は yearMonthToWareki。
  */
 export function yearToWareki(ce: number): { era: EraName; yy: number } {
   if (ce >= 2019) return { era: "令和", yy: ce - 2018 };
@@ -25,12 +24,52 @@ export function yearToWareki(ce: number): { era: EraName; yy: number } {
 }
 
 /**
- * YYYY-MM-DD → WarekiDate 変換。
+ * 日付 → 元号と年。元号の変わり目を日付で見る。
+ *   令和: 2019-05-01 〜 / 平成: 1989-01-08 〜 / 昭和: 1926-12-25 〜 / 大正: 1912-07-30 〜 / それより前は明治 (1868 年から)
+ */
+function eraOfDate(y: number, mm: number, dd: number): { era: EraName; yy: number } | null {
+  const key = y * 10_000 + mm * 100 + dd;
+  if (key >= 2019_05_01) return { era: "令和", yy: y - 2018 };
+  if (key >= 1989_01_08) return { era: "平成", yy: y - 1988 };
+  if (key >= 1926_12_25) return { era: "昭和", yy: y - 1925 };
+  if (key >= 1912_07_30) return { era: "大正", yy: y - 1911 };
+  if (y < 1868) return null;
+  return { era: "明治", yy: y - 1867 };
+}
+
+/**
+ * YYYY-MM-DD → WarekiDate 変換。元号は日付で決まる (2019-04-30 は平成 31 年)。
+ * 月日が読めない時だけ、年で決める (呼ぶ側が isValidWareki で弾く)。
  */
 export function isoToWareki(iso: string): WarekiDate {
   const [y, m, d] = iso.split("-").map((s) => parseInt(s, 10));
-  const { era, yy } = yearToWareki(y);
+  const byDate = m >= 1 && m <= 12 && d >= 1 && d <= 31 ? eraOfDate(y, m, d) : null;
+  const { era, yy } = byDate ?? yearToWareki(y);
   return { era, yy, mm: m, dd: d };
+}
+
+/**
+ * 年月 → 和暦の年 (その月の末日の元号)。2019 年 4 月は平成 31 年、5 月から令和元年。1989 年 1 月は平成元年。
+ * 減価償却資産の取得年月のように、日が無い欄に使う。
+ */
+export function yearMonthToWareki(y: number, m: number): { era: EraName; yy: number } {
+  return (m >= 1 && m <= 12 ? eraOfDate(y, m, 31) : null) ?? yearToWareki(y);
+}
+
+/**
+ * 生年月日 (YYYY-MM-DD) → 和暦。元号の変わり目を日付で見る (生年月日は、元号と年の組で年齢を計算される)。
+ *   令和: 2019-05-01 〜 / 平成: 1989-01-08 〜 / 昭和: 1926-12-25 〜 / 大正: 1912-07-30 〜 / それより前は明治
+ * 読めない日付は null (isoToWareki は、読めない月日でも値を返す)
+ */
+export function birthdayToWareki(iso: string | null | undefined): WarekiDate | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso ?? "");
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mm = Number(m[2]);
+  const dd = Number(m[3]);
+  if (mm < 1 || mm > 12 || dd < 1 || dd > 31) return null;
+  const e = eraOfDate(y, mm, dd);
+  return e ? { ...e, mm, dd } : null;
 }
 
 /**

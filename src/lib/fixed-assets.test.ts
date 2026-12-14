@@ -296,7 +296,23 @@ describe("台帳と帳簿の残高を照らす", () => {
       { name: "架空の補助金", amount: 1_000_000, excluded: 1_000_000, receivedOn: "2026-10-01" },
     ]);
     expect(issues).toHaveLength(1);
+    // 台帳に入っていない項目だけを案内する (受けた日は入っているので、案内しない)
+    expect(issues[0]).toContain("交付した者の区分・補助金の返還を要しないことが確定した日が入っていません");
+    expect(issues[0]).not.toContain("補助金を受けた日");
     expect(issues[0]).toContain("e-Tax の画面で入れてください。");
+    const complete = crossCheckFixedAssets([car], books, 2026, [
+      {
+        name: "架空の補助金",
+        amount: 1_000_000,
+        excluded: 1_000_000,
+        receivedOn: "2026-10-01",
+        grantorKind: 3,
+        fixedOn: "2026-10-01",
+      },
+    ]);
+    expect(complete).toHaveLength(1);
+    expect(complete[0]).not.toContain("入っていません");
+    expect(complete[0]).toContain("内容を確かめてください");
     const late = asset({ subsidy_amount: 1_000_000, subsidy_received_on: "2027-02-01", acquisition_date: "2026-11-20" });
     expect(subsidyReceivedLater(late)).toBe(true);
     expect(subsidyReceivedLater(car)).toBe(false);

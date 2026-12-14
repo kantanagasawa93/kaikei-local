@@ -22,15 +22,17 @@ export function normalizeTaxCode(raw: string | null | undefined): string | null 
   const t = raw.normalize("NFKC").replace(/\s/g, "");
   if (!t) return null;
   // 既に正式コードの場合はそのまま（P10, OUT, S10 等）
-  if (/^(OUT|NT|EXM|EXP|S(08|08R|10)|P(08|08R|10)|P10N|P08RN)$/.test(t)) return t;
+  if (/^(OUT|NT|EXM|EXP|S(08|08R|10)|P(08|08R|10)|P10N|P08RN|BD10|BD08R)$/.test(t)) return t;
 
   if (/対象外/.test(t)) return "OUT";
   if (/不課税/.test(t)) return "NT";
   if (/非課/.test(t)) return "EXM"; // 非課税 / 非課売上 / 非課仕入
   if (/輸出|免税売上/.test(t)) return "EXP";
 
-  const isSales = /売上|課売/.test(t);
-  const isPurchase = /仕入|課仕/.test(t);
+  // 売上の返還 (freee「課税売返」)・貸倒れ (「課税売倒」)・貸倒回収 (「課税売回」) も売上の側の区分。
+  // 仕入の返還 (freee「課対仕返」) は仕入の側 (貸方に入るので、仕入から差し引かれる)
+  const isSales = /売上|課売|売返|売倒|売回/.test(t);
+  const isPurchase = /仕入|課仕|仕返/.test(t);
   if (isSales === isPurchase) return null; // どちらとも言えない (両方 or どちらでもない)
 
   // 「10%控80」のように他の数字が混ざるので、% 付きを優先して税率を読む
@@ -42,6 +44,9 @@ export function normalizeTaxCode(raw: string | null | undefined): string | null 
   if (rate === null) return null;
 
   const reduced = /軽/.test(t);
+  // 貸倒れ (freee「課税売倒」・MF「課税売上-貸倒」・弥生「課税売上貸倒」)。含まれる消費税額を控除する (申告書 ⑥)。
+  // 貸倒回収 (回収した売掛金) は、売上と同じに数える。売上の返還 (返品・値引き) は売上の区分のまま = 借方なので売上から引く
+  if (isSales && /貸倒|売倒/.test(t) && !/回収/.test(t)) return rate === 10 ? "BD10" : "BD08R";
   if (isSales) return rate === 10 ? "S10" : reduced ? "S08R" : "S08";
   // インボイスの無い仕入の経過措置 (freee「課対仕入(控80)10%」・MF「課仕 10% 控80」など)。
   // 旧税率 8% と経過措置が重なることは無いので、8% は軽減税率として扱う

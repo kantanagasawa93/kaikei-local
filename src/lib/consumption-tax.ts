@@ -14,9 +14,11 @@
  *   消費税額 (国税)       課税標準額 × 7.8% (軽減は 6.24%)
  *   控除対象仕入税額      本則: 税率ごとに、税込の課税仕入 × 7.8/110 (軽減は 6.24/108)  [割戻し計算]
  *                               インボイスの無い仕入は、さらに経過措置の割合 (80%・70%…) を掛ける
- *                         簡易: 消費税額 × みなし仕入率
+ *                         簡易: 消費税額 × みなし仕入率 (事業が 2 種類以上ある時は、付表 5-3 の原則計算と
+ *                               75% の特例計算のうち、控除が一番多いもの。computeSimplifiedCredit)
  *                         2 割特例: 消費税額 × 80% / 3 割特例: 消費税額 × 70%
- *   差引税額 (国税)       消費税額 − 控除税額 → 百円未満切捨て (控除の方が多ければ還付)
+ *   貸倒れに係る税額      税区分「貸倒れ」の税込の額 × 7.8/110 (軽減は 6.24/108)。どの方式でも差し引く (申告書 ⑥)
+ *   差引税額 (国税)       消費税額 − (控除対象仕入税額 + 貸倒れに係る税額) → 百円未満切捨て (多ければ還付)
  *   地方消費税 (譲渡割額) 差引税額 × 22/78 → 百円未満切捨て
  *
  * 家事按分 (allocations.ts) を帳簿に反映した科目は、家事分を課税仕入から除く
@@ -28,11 +30,13 @@
  *
  * 中間納付をした年は、納付税額から差し引く (多く納めていた分は中間納付還付税額)。
  *
+ * 売上の返品・値引き (売上対価の返還等) は、売上と同じ税区分で借方に入れると、課税売上から差し引いて計算する
+ * (売上から控除する経理を続けていれば認められる方法。国税庁 No.6359)。申告書 ⑤「返還等対価に係る税額」には書かない。
+ *
  * 対応していないもの (画面に注意書きを出す):
  *   - 事業専用割合が 100% でない固定資産の購入のうち、固定資産台帳で買った時の仕訳と結び付けていないもの
  *     (結び付けたものは、事業で使う割合の分だけを課税仕入に数える)
- *   - 簡易課税で 2 種類以上の事業がある時 (事業区分ごとの売上が要る)
- *   - 貸倒れ
+ *   - 貸倒れにした売掛金を後で回収した時 (貸倒回収に係る消費税額)
  *   - 課税売上割合が 95% 未満の時の個別対応方式 (一括比例配分方式で計算する)
  *   - 一の免税事業者などからの仕入が年 1 億円を超える時の、経過措置の上限 (個人は 2027 年分から)
  *
@@ -66,6 +70,17 @@ export const SIMPLIFIED_BUSINESS_TYPES = [
 ] as const;
 
 export type SimplifiedBusinessType = (typeof SIMPLIFIED_BUSINESS_TYPES)[number]["value"];
+
+/** 事業区分の番号 (第一種 = 1 … 第六種 = 6)。番号が小さいほど、みなし仕入率が高い */
+export type BusinessKubun = 1 | 2 | 3 | 4 | 5 | 6;
+export const BUSINESS_KUBUNS: readonly BusinessKubun[] = [1, 2, 3, 4, 5, 6];
+
+/** 事業用の固定資産 (自分で使っていたもの) を売った時の事業区分 = 第四種 (消費税法基本通達 13-2-9) */
+export const ASSET_SALE_KUBUN: BusinessKubun = 4;
+
+export function businessKubunOf(kubun: number) {
+  return SIMPLIFIED_BUSINESS_TYPES.find((b) => b.kubun === kubun) ?? SIMPLIFIED_BUSINESS_TYPES[4];
+}
 
 export const DEFAULT_BUSINESS_TYPE: SimplifiedBusinessType = "service";
 
@@ -132,11 +147,20 @@ export interface ConsumptionInput {
   exemptSales?: number;
   /** 簡易課税の事業区分 */
   businessType?: string | null;
+  /**
+   * 簡易課税: 事業区分ごとの課税売上 (税込)。売上のある区分が 2 つ以上の時だけ、付表 5-3 の「2 種類以上の事業」の
+   * 計算をする (合計は taxableSales と同じになるように渡す)。省くと、businessType の 1 種類として計算する
+   */
+  salesByKubun?: Partial<Record<BusinessKubun, RateAmounts>>;
+  /** 貸倒れ (回収できなくなった課税売上の売掛金など。税込)。含まれる消費税額を、どの方式でも差し引く */
+  badDebts?: RateAmounts;
 }
 
 export interface ConsumptionNote {
   level: "info" | "warn";
   text: string;
+  /** 画面が同じ内容を表で出す時に、文の方を省くための印 */
+  kind?: "simplified-breakdown";
 }
 
 export interface ConsumptionTaxResult {
@@ -155,6 +179,14 @@ export interface ConsumptionTaxResult {
   credit: RateAmounts & { total: number };
   /** 控除の計算に使った割合の説明 (「みなし仕入率 50%」など)。本則は null */
   creditBasis: string | null;
+  /** 貸倒れに係る税額 (申告書 ⑥)。税込の額 × 7.8/110 (軽減は 6.24/108) */
+  badDebtTax: RateAmounts & { total: number };
+  /** 控除税額小計 (申告書 ⑦) = 控除対象仕入税額 + 貸倒れに係る税額 */
+  creditSubtotal: RateAmounts & { total: number };
+  /** 簡易課税で、売上のある事業区分が 2 つ以上ある時の計算 (付表 5-3 の 3)。それ以外は null */
+  simplified: SimplifiedBreakdown | null;
+  /** 簡易課税で、1 種類の事業として計算した時の事業区分 (付表 5-3 の 2)。それ以外は null */
+  businessKubun: BusinessKubun | null;
   /** 課税売上割合 (0〜1)。売上が無い時は 1 */
   taxableSalesRatio: number;
   /** 差引税額 (国税・百円未満切捨て)。控除の方が多い時は 0 */
@@ -236,6 +268,148 @@ function percentOf(a: RateAmounts, percent: number): RateAmounts {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 簡易課税: 2 種類以上の事業 (付表 5-3 の 3)
+// ---------------------------------------------------------------------------
+
+/** 事業区分ごとの行 (付表 5-3 ⑦〜⑫・⑭〜⑲) */
+export interface SimplifiedKubunRow {
+  kubun: BusinessKubun;
+  deemedRate: number;
+  /** 課税売上高 (税抜) */
+  sales: RateAmounts & { total: number };
+  /** 売上割合 (%) の 10 倍。小数第 1 位まで・切捨て (例: 753 = 75.3%) */
+  ratioTenths: number;
+  /** 課税売上高に係る消費税額 */
+  tax: RateAmounts & { total: number };
+}
+
+/** 控除対象仕入税額の計算のしかた (付表 5-3 ⑳〜㊱) */
+export interface SimplifiedOption {
+  /** principle = 原則計算 / single = 1 種類の事業で 75% 以上 / pair = 2 種類の事業で 75% 以上 */
+  kind: "principle" | "single" | "pair";
+  /** single: その事業 / pair: 2 つの事業 (みなし仕入率の高い方が先) */
+  kubuns: BusinessKubun[];
+  credit: RateAmounts & { total: number };
+}
+
+export interface SimplifiedBreakdown {
+  /** 売上のある事業区分だけ (番号順) */
+  rows: SimplifiedKubunRow[];
+  /** ⑥ 事業区分別の合計額 (税抜) */
+  salesTotal: RateAmounts & { total: number };
+  /** ⑬ 事業区分別の消費税額の合計 */
+  taxTotal: RateAmounts & { total: number };
+  /** ④ 控除対象仕入税額の計算の基礎となる消費税額 (= 課税標準額に対する消費税額) */
+  base: RateAmounts & { total: number };
+  /** 使える計算のすべて (原則計算 + 当てはまる特例計算) */
+  options: SimplifiedOption[];
+  /** ㊲ 選んだ計算 (控除が一番多いもの。同じ額なら原則計算) */
+  chosen: SimplifiedOption;
+}
+
+/** a × b ÷ c の切捨て (0 以上の整数。途中の積が 2^53 を超えても正しく計算する) */
+function mulDivFloor(a: number, b: number, c: number): number {
+  if (c <= 0 || a <= 0 || b <= 0) return 0;
+  return Number((BigInt(a) * BigInt(b)) / BigInt(c));
+}
+
+const RATES: ReadonlyArray<keyof RateAmounts> = ["standard", "reduced"];
+
+/**
+ * 簡易課税で 2 種類以上の事業がある時の、控除対象仕入税額 (付表 5-3 の 3。消費税法施行令 57 条)。
+ *
+ *   事業区分ごとの課税売上高 (税抜) = 税込 × 100/110 (軽減は 100/108)
+ *   事業区分ごとの消費税額          = 税込 × 7.8/110 (軽減は 6.24/108)
+ *   原則計算   基礎となる消費税額 × (Σ 区分ごとの消費税額 × みなし仕入率) ÷ 消費税額の合計
+ *   特例 (1 種類の事業の課税売上高が全体の 75% 以上)   基礎となる消費税額 × その事業のみなし仕入率
+ *   特例 (2 種類の事業の課税売上高の合計が 75% 以上)   みなし仕入率の高い方の事業はその率、ほかは低い方の率で、原則計算と同じ式
+ * どれも、税率 (6.24%・7.8%) ごとに計算して 1 円未満を切り捨てる。使える計算のうち、控除が一番多いものを選ぶ。
+ *
+ * @param base 控除対象仕入税額の計算の基礎となる消費税額 (課税標準額に対する消費税額)
+ * @returns 売上のある事業区分が 2 つ未満なら null (1 種類の事業の計算をする)
+ */
+export function computeSimplifiedCredit(
+  base: RateAmounts,
+  salesByKubun: Partial<Record<BusinessKubun, RateAmounts>>,
+): SimplifiedBreakdown | null {
+  const rows: SimplifiedKubunRow[] = [];
+  for (const kubun of BUSINESS_KUBUNS) {
+    const included = salesByKubun[kubun];
+    if (!included) continue;
+    const sales = excludeTax(included);
+    if (sales.standard + sales.reduced <= 0) continue;
+    rows.push({
+      kubun,
+      deemedRate: businessKubunOf(kubun).deemedRate,
+      sales: withTotal(sales),
+      ratioTenths: 0,
+      // その事業の課税売上に係る消費税額 = 税込 × 7.8/110 (軽減は 6.24/108)
+      tax: withTotal(nationalTaxInPurchases(included)),
+    });
+  }
+  if (rows.length < 2) return null;
+
+  const sumRows = (pick: (r: SimplifiedKubunRow) => RateAmounts): RateAmounts => ({
+    standard: rows.reduce((a, r) => a + pick(r).standard, 0),
+    reduced: rows.reduce((a, r) => a + pick(r).reduced, 0),
+  });
+  const salesTotal = withTotal(sumRows((r) => r.sales));
+  const taxTotal = withTotal(sumRows((r) => r.tax));
+  // 売上割合 (%) は小数第 2 位以下を切り捨てる (e-Tax の付表 5-3 の計算と同じ)
+  for (const r of rows) r.ratioTenths = Math.floor((r.sales.total * 1000) / salesTotal.total);
+
+  /** 区分ごとの率を決めて、原則計算の式で控除額を求める */
+  const creditWith = (rateOf: (r: SimplifiedKubunRow) => number): RateAmounts & { total: number } => {
+    const out = { standard: 0, reduced: 0 };
+    for (const rate of RATES) {
+      const weighted = rows.reduce((a, r) => a + r.tax[rate] * rateOf(r), 0);
+      out[rate] = mulDivFloor(nonNegative(base[rate]), weighted, taxTotal[rate] * 100);
+    }
+    return withTotal(out);
+  };
+
+  const options: SimplifiedOption[] = [{ kind: "principle", kubuns: [], credit: creditWith((r) => r.deemedRate) }];
+  // 75% 以上かどうかは、切り捨てる前の売上高で比べる (売上高 × 4 ≧ 合計 × 3)
+  const atLeast75 = (sales: number) => sales * 4 >= salesTotal.total * 3;
+  for (const r of rows) {
+    if (!atLeast75(r.sales.total)) continue;
+    const credit = {
+      standard: Math.floor((nonNegative(base.standard) * r.deemedRate) / 100),
+      reduced: Math.floor((nonNegative(base.reduced) * r.deemedRate) / 100),
+    };
+    options.push({ kind: "single", kubuns: [r.kubun], credit: withTotal(credit) });
+  }
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const high = rows[i]; // 番号が小さい = みなし仕入率が高い
+      const low = rows[j];
+      if (!atLeast75(high.sales.total + low.sales.total)) continue;
+      options.push({
+        kind: "pair",
+        kubuns: [high.kubun, low.kubun],
+        credit: creditWith((r) => (r.kubun === high.kubun ? high.deemedRate : low.deemedRate)),
+      });
+    }
+  }
+  // 控除が一番多いもの。同じ額なら、先に並べたもの (原則 → 1 種類 → 2 種類) を選ぶ
+  const chosen = options.reduce((best, o) => (o.credit.total > best.credit.total ? o : best), options[0]);
+  return { rows, salesTotal, taxTotal, base: withTotal({ standard: nonNegative(base.standard), reduced: nonNegative(base.reduced) }), options, chosen };
+}
+
+/** 計算のしかたの名前 (画面・注意書き用) */
+export function simplifiedOptionLabel(o: SimplifiedOption): string {
+  const name = (k: BusinessKubun) => businessKubunOf(k).label.split(" ")[0];
+  if (o.kind === "principle") return "原則計算 (事業区分ごとのみなし仕入率)";
+  if (o.kind === "single") {
+    return `特例計算 (${name(o.kubuns[0])}が 75% 以上 → 全体に ${businessKubunOf(o.kubuns[0]).deemedRate}%)`;
+  }
+  return (
+    `特例計算 (${name(o.kubuns[0])}と${name(o.kubuns[1])}で 75% 以上 → ${name(o.kubuns[0])}は ` +
+    `${businessKubunOf(o.kubuns[0]).deemedRate}%・ほかは ${businessKubunOf(o.kubuns[1]).deemedRate}%)`
+  );
+}
+
 const METHOD_NAME: Record<Exclude<ConsumptionMethod, "special">, string> = {
   standard: "本則課税",
   simplified: "簡易課税",
@@ -286,6 +460,13 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
   };
   let fullCredit = true;
   let deemedRate: number | null = null;
+  let simplified: SimplifiedBreakdown | null = null;
+  let businessKubun: BusinessKubun | null = null;
+  // 貸倒れに係る税額 (申告書 ⑥)。税込の額に含まれる消費税額 (国税) を、どの方式でも差し引く
+  const badDebtTax = nationalTaxInPurchases({
+    standard: nonNegative(input.badDebts?.standard),
+    reduced: nonNegative(input.badDebts?.reduced),
+  });
 
   // 課税売上割合 = (課税売上 (税抜) + 輸出免税) ÷ (課税売上 (税抜) + 輸出免税 + 非課税売上)
   const exportSales = nonNegative(input.exportSales);
@@ -321,10 +502,38 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
       });
     }
   } else if (method === "simplified") {
-    const type = businessTypeOf(input.businessType);
-    credit = percentOf(salesTax, type.deemedRate);
-    creditBasis = `みなし仕入率 ${type.deemedRate}% (${type.label})`;
-    deemedRate = type.deemedRate;
+    simplified = input.salesByKubun ? computeSimplifiedCredit(salesTax, input.salesByKubun) : null;
+    if (simplified) {
+      // 2 種類以上の事業: 原則計算と 75% の特例計算のうち、控除が一番多いもの (付表 5-3 ㊲)
+      credit = { standard: simplified.chosen.credit.standard, reduced: simplified.chosen.credit.reduced };
+      creditBasis = simplifiedOptionLabel(simplified.chosen);
+      const alternatives = simplified.options.filter((o) => o !== simplified!.chosen);
+      notes.push({
+        level: "info",
+        kind: "simplified-breakdown",
+        text:
+          `売上のある事業区分が ${simplified.rows.length} つあるので、事業区分ごとに計算しました (付表 5-3)。` +
+          `${simplifiedOptionLabel(simplified.chosen)} = 控除 ${simplified.chosen.credit.total.toLocaleString("ja-JP")} 円。` +
+          (alternatives.length > 0
+            ? `ほかに使える計算: ${alternatives
+                .map((o) => `${simplifiedOptionLabel(o)} = ${o.credit.total.toLocaleString("ja-JP")} 円`)
+                .join(" / ")}。控除が一番多いものを選んでいます。`
+            : ""),
+      });
+    } else {
+      // 1 種類の事業: 売上のある区分が 1 つなら、その区分で計算する (選んだ区分と違っていても)
+      const only = input.salesByKubun
+        ? BUSINESS_KUBUNS.filter((k) => {
+            const a = input.salesByKubun?.[k];
+            return !!a && nonNegative(a.standard) + nonNegative(a.reduced) > 0;
+          })
+        : [];
+      const type = only.length === 1 ? businessKubunOf(only[0]) : businessTypeOf(input.businessType);
+      credit = percentOf(salesTax, type.deemedRate);
+      creditBasis = `みなし仕入率 ${type.deemedRate}% (${type.label})`;
+      deemedRate = type.deemedRate;
+      businessKubun = type.kubun as BusinessKubun;
+    }
   } else if (special) {
     credit = percentOf(salesTax, special.creditPercent);
     creditBasis = `売上の消費税額の ${special.creditPercent}% (${special.name})`;
@@ -342,6 +551,8 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
     purchaseTaxTotal: withTotal(purchaseTaxTotal),
     fullCredit,
     deemedRate,
+    simplified,
+    businessKubun,
   };
 
   if (unavailable) {
@@ -355,6 +566,8 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
       salesTax: withTotal(salesTax),
       credit: zero,
       creditBasis: null,
+      badDebtTax: zero,
+      creditSubtotal: zero,
       taxableSalesRatio,
       nationalDue: 0,
       nationalRefund: 0,
@@ -373,8 +586,12 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
   }
 
   const salesTaxTotal = salesTax.standard + salesTax.reduced;
-  const creditTotal = credit.standard + credit.reduced;
-  const difference = salesTaxTotal - creditTotal;
+  // 控除税額小計 (申告書 ⑦) = 控除対象仕入税額 (④) + 貸倒れに係る税額 (⑥)
+  const creditSubtotal = {
+    standard: credit.standard + badDebtTax.standard,
+    reduced: credit.reduced + badDebtTax.reduced,
+  };
+  const difference = salesTaxTotal - (creditSubtotal.standard + creditSubtotal.reduced);
   // 差引税額は百円未満切捨て。控除の方が多い時は、その差額が還付される (端数処理なし)
   const nationalDue = difference > 0 ? Math.floor(difference / 100) * 100 : 0;
   const nationalRefund = difference < 0 ? -difference : 0;
@@ -399,6 +616,8 @@ export function computeConsumptionTax(method: ConsumptionMethod, input: Consumpt
     salesTax: withTotal(salesTax),
     credit: withTotal(credit),
     creditBasis,
+    badDebtTax: withTotal(badDebtTax),
+    creditSubtotal: withTotal(creditSubtotal),
     taxableSalesRatio,
     nationalDue,
     nationalRefund,
@@ -442,6 +661,12 @@ export interface ConsumptionAggregate {
   taxablePurchases: RateAmounts;
   /** インボイスの無い課税仕入 (税込・家事分を引いた後)。控除できる割合ごと */
   noInvoicePurchases: NoInvoicePurchase[];
+  /** 課税売上 (税込) を科目ごとに分けたもの (0 でない科目だけ)。簡易課税の事業区分を、科目ごとに決める時に使う */
+  salesByAccount: { accountCode: string; amounts: RateAmounts }[];
+  /** 貸倒れ (税区分「貸倒れ」の借方 − 貸方。税込) */
+  badDebts: RateAmounts;
+  /** 貸倒金の科目 (617) のうち、税区分「貸倒れ」が付いていない額 (控除に入れていない) */
+  badDebtUnmarked: number;
   /** 輸出免税の売上 */
   exportSales: number;
   /** 非課税の売上 (収益の科目に付いた「非課税」) */
@@ -501,6 +726,8 @@ export interface AssetPurchase {
 
 /** 仮払消費税・仮受消費税。税抜経理 (消費税を本体と分けて記帳する) の時だけ使う科目 */
 const TAX_EXCLUDED_ACCOUNT_CODES: ReadonlySet<string> = new Set(["151", "251"]);
+/** 貸倒金 */
+const BAD_DEBT_ACCOUNT_CODE = "617";
 
 interface AggregateLine {
   journal_id?: string | null;
@@ -553,6 +780,9 @@ export function aggregateLines(
     taxableSales: { standard: 0, reduced: 0 },
     taxablePurchases: { standard: 0, reduced: 0 },
     noInvoicePurchases: [],
+    salesByAccount: [],
+    badDebts: { standard: 0, reduced: 0 },
+    badDebtUnmarked: 0,
     exportSales: 0,
     exemptSales: 0,
     legacy8: { sales: 0, purchases: 0 },
@@ -570,6 +800,7 @@ export function aggregateLines(
     if (!t) totals.set(code, (t = { code, name, sales: 0, purchases: 0, sortOrder }));
     return t;
   };
+  const salesByAccount = new Map<string, RateAmounts>();
 
   for (const line of lines) {
     const code = line.tax_code || "OUT";
@@ -582,11 +813,20 @@ export function aggregateLines(
     const credit = Number(line.credit_amount) || 0;
     if (TAX_EXCLUDED_ACCOUNT_CODES.has(line.account_code) && (debit !== 0 || credit !== 0)) agg.taxExcludedLines++;
     const rate: keyof RateAmounts = tc.rate === 8 ? "reduced" : "standard";
+    if (line.account_code === BAD_DEBT_ACCOUNT_CODE && !tc.bad_debt) agg.badDebtUnmarked += debit - credit;
 
-    if (tc.kind === "taxable_sales") {
+    if (tc.bad_debt) {
+      // 貸倒れ: 貸倒金の行 (借方) に付ける。売上にも仕入にも数えず、含まれる消費税額を控除する
+      const net = debit - credit;
+      bucket(code, tc.name, tc.sort_order).purchases += net;
+      agg.badDebts[rate] += net;
+    } else if (tc.kind === "taxable_sales") {
       const net = credit - debit;
       bucket(code, tc.name, tc.sort_order).sales += net;
       agg.taxableSales[rate] += net;
+      let byAccount = salesByAccount.get(line.account_code);
+      if (!byAccount) salesByAccount.set(line.account_code, (byAccount = { standard: 0, reduced: 0 }));
+      byAccount[rate] += net;
       if (tc.rate === 8 && !tc.reduced) agg.legacy8.sales += net;
       if (classifyAccountCode(line.account_code, categories) !== "revenue") agg.salesOnNonRevenueLines++;
     } else if (tc.kind === "export") {
@@ -653,6 +893,11 @@ export function aggregateLines(
     .filter(([percent, a]) => percent !== 100 && (a.standard !== 0 || a.reduced !== 0))
     .sort((a, b) => b[0] - a[0])
     .map(([percent, amounts]) => ({ percent, amounts }));
+
+  agg.salesByAccount = [...salesByAccount.entries()]
+    .filter(([, a]) => a.standard !== 0 || a.reduced !== 0)
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([accountCode, amounts]) => ({ accountCode, amounts }));
 
   agg.byCode = [...totals.values()]
     .filter((t) => t.sales !== 0 || t.purchases !== 0)
@@ -766,11 +1011,80 @@ export async function aggregateConsumption(year: number): Promise<ConsumptionAgg
   return agg;
 }
 
+/**
+ * 簡易課税の事業区分ごとの課税売上 (税込)。
+ * 売上の科目ごとに決めた区分 (kubunByAccount) が無い科目は、主な事業区分に入れる。
+ * 固定資産台帳で手放した事業用の資産の代金は、第四種 (自分で使っていた固定資産の譲渡)
+ */
+export function salesByKubunOf(
+  agg: ConsumptionAggregate,
+  businessType: string | null | undefined,
+  kubunByAccount: Readonly<Record<string, number>> = {},
+): Partial<Record<BusinessKubun, RateAmounts>> {
+  const main = businessTypeOf(businessType).kubun as BusinessKubun;
+  const out: Partial<Record<BusinessKubun, RateAmounts>> = {};
+  const add = (kubun: BusinessKubun, rate: keyof RateAmounts, amount: number) => {
+    const a = out[kubun] ?? (out[kubun] = { standard: 0, reduced: 0 });
+    a[rate] += amount;
+  };
+  for (const row of agg.salesByAccount) {
+    const k = Number(kubunByAccount[row.accountCode]);
+    const kubun = BUSINESS_KUBUNS.includes(k as BusinessKubun) ? (k as BusinessKubun) : main;
+    add(kubun, "standard", row.amounts.standard);
+    add(kubun, "reduced", row.amounts.reduced);
+  }
+  for (const sale of agg.assetSales) {
+    if (!sale.exempt && sale.amount > 0) add(ASSET_SALE_KUBUN, "standard", sale.amount);
+  }
+  return out;
+}
+
+/**
+ * 課税売上を変えて試算する時の、事業区分ごとの課税売上 (税込): 帳簿の事業区分ごとの割合のまま、税率ごとに
+ * 新しい額へ按分する (1 円未満の端数は、その税率の売上が一番多い事業区分に寄せる)。
+ * 帳簿にその税率の売上が無い時は、全部を主な事業区分に入れる
+ */
+export function scaleSalesByKubun(
+  base: Partial<Record<BusinessKubun, RateAmounts>>,
+  sales: RateAmounts,
+  mainKubun: BusinessKubun,
+): Partial<Record<BusinessKubun, RateAmounts>> {
+  const out: Partial<Record<BusinessKubun, RateAmounts>> = {};
+  const put = (kubun: BusinessKubun, rate: keyof RateAmounts, amount: number) => {
+    if (amount <= 0) return;
+    const a = out[kubun] ?? (out[kubun] = { standard: 0, reduced: 0 });
+    a[rate] += amount;
+  };
+  for (const rate of ["standard", "reduced"] as const) {
+    const target = Math.max(0, Math.round(Number(sales[rate]) || 0));
+    const shares = BUSINESS_KUBUNS.map((kubun) => ({
+      kubun,
+      amount: Math.max(0, Math.round(Number(base[kubun]?.[rate]) || 0)),
+    })).filter((x) => x.amount > 0);
+    const total = shares.reduce((a, x) => a + x.amount, 0);
+    if (total === 0) {
+      put(mainKubun, rate, target);
+      continue;
+    }
+    // 掛け算が 2^53 を超えないよう BigInt で按分する
+    let rest = target;
+    for (const x of shares) {
+      const part = Number((BigInt(target) * BigInt(x.amount)) / BigInt(total));
+      put(x.kubun, rate, part);
+      rest -= part;
+    }
+    const largest = shares.reduce((a, x) => (x.amount > a.amount ? x : a), shares[0]);
+    put(largest.kubun, rate, rest);
+  }
+  return out;
+}
+
 /** 集計から、計算の入力を作る。 */
 export function inputFromAggregate(
   agg: ConsumptionAggregate,
   businessType?: string | null,
   interim?: { national: number; local: number },
+  kubunByAccount?: Readonly<Record<string, number>>,
 ): ConsumptionInput {
   return {
     year: agg.year,
@@ -780,6 +1094,8 @@ export function inputFromAggregate(
     exportSales: agg.exportSales,
     exemptSales: agg.exemptSales,
     businessType,
+    salesByKubun: salesByKubunOf(agg, businessType, kubunByAccount),
+    badDebts: agg.badDebts,
     interim,
   };
 }
@@ -898,9 +1214,33 @@ export function aggregateNotes(agg: ConsumptionAggregate, method?: ConsumptionMe
         `固定資産台帳で手放した事業用の資産の代金 ${names} を、売上に入れています (下取りも売上です)。` +
         "家事で使っていた割合の分は入れていません。手放した時に、別に売上の税区分で仕訳をしていたら、二重になるので直してください。" +
         (method === "simplified"
-          ? " 簡易課税では、事業用の資産の売却は第四種事業 (みなし仕入率 60%) です。この計算は、選んだ事業区分 1 つで計算しているので、" +
-            "ほかの区分の事業と合わせて 2 種類以上になる時は、税務署か税理士に確かめてください。"
+          ? " 簡易課税では、事業用の資産の売却は第四種事業 (みなし仕入率 60%) として計算しています。"
           : ""),
+    });
+  }
+  const badDebts = nonNegative(agg.badDebts.standard) + nonNegative(agg.badDebts.reduced);
+  if (badDebts > 0) {
+    notes.push({
+      level: "info",
+      text:
+        `貸倒れ (税区分「貸倒れ」) 税込 ${badDebts.toLocaleString("ja-JP")} 円に含まれる消費税額を、控除に入れています (申告書 ⑥)。` +
+        "控除できるのは、課税事業者だった時の課税売上の売掛金などが回収できなくなった時だけです (免税事業者だった時の売上の分は控除できません)。" +
+        "貸倒れの事実が分かる書類を 7 年間保存してください。貸倒れにした売掛金を後で回収した時 (貸倒回収) は、この計算に入れていません。",
+    });
+  }
+  if (agg.badDebtUnmarked > 0) {
+    notes.push({
+      level: "info",
+      text:
+        `貸倒金に、税区分「貸倒れ」の付いていない額が ${agg.badDebtUnmarked.toLocaleString("ja-JP")} 円あります (消費税の控除には入れていません)。` +
+        "課税事業者だった時の課税売上の売掛金が回収できなくなったものなら、仕訳帳でその行の税区分を「貸倒れ10%」(軽減税率の売上なら「貸倒れ8%(軽)」) にすると、" +
+        "含まれる消費税額を控除できます。貸付金や、免税事業者だった時の売上の分は、いまのまま (対象外) にします。",
+    });
+  }
+  if (agg.badDebts.standard < 0 || agg.badDebts.reduced < 0) {
+    notes.push({
+      level: "warn",
+      text: "税区分「貸倒れ」の合計がマイナスです (貸方に入っています)。0 円として計算しました。貸倒れにした売掛金を回収した時は、税区分を「対象外」にして、e-Tax の画面で「貸倒回収に係る消費税額」を入れてください。",
     });
   }
   if (agg.year === 2023) {
@@ -922,7 +1262,10 @@ export type ConsumptionChoiceType = "exempt" | ConsumptionMethod;
 export interface ConsumptionChoice {
   /** null = まだ選んでいない */
   type: ConsumptionChoiceType | null;
+  /** 簡易課税の主な事業区分 (売上の科目ごとに決めていない科目は、この区分) */
   businessType: SimplifiedBusinessType;
+  /** 簡易課税: 売上の科目 → 事業区分の番号 (主な事業区分と違う科目だけ) */
+  kubunByAccount?: Record<string, BusinessKubun>;
   /**
    * saved: この年分として選んだ / tax_return: 以前の版で確定申告データに保存していた /
    * carried: 前の年分の選択を引き継いだ / none: まだ選んでいない
@@ -935,7 +1278,21 @@ export interface ConsumptionChoice {
 const CHOICE_SETTING_ID = "consumption_tax_choices";
 const CHOICE_TYPES: readonly ConsumptionChoiceType[] = ["exempt", "standard", "simplified", "special"];
 
-type StoredChoices = Record<string, { type: ConsumptionChoiceType; businessType: SimplifiedBusinessType }>;
+type StoredChoices = Record<
+  string,
+  { type: ConsumptionChoiceType; businessType: SimplifiedBusinessType; kubunByAccount?: Record<string, BusinessKubun> }
+>;
+
+/** 保存した「科目 → 事業区分」を読む (1〜6 以外の値は捨てる) */
+function parseKubunByAccount(raw: unknown): Record<string, BusinessKubun> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const out: Record<string, BusinessKubun> = {};
+  for (const [account, value] of Object.entries(raw as Record<string, unknown>)) {
+    const k = Number(value);
+    if (account && BUSINESS_KUBUNS.includes(k as BusinessKubun)) out[account] = k as BusinessKubun;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 function parseChoices(raw: string | null): StoredChoices {
   if (!raw) return {};
@@ -949,11 +1306,13 @@ function parseChoices(raw: string | null): StoredChoices {
   const out: StoredChoices = {};
   for (const [year, value] of Object.entries(parsed as Record<string, unknown>)) {
     if (!/^\d{4}$/.test(year) || !value || typeof value !== "object") continue;
-    const v = value as { type?: unknown; businessType?: unknown };
+    const v = value as { type?: unknown; businessType?: unknown; kubunByAccount?: unknown };
     if (!CHOICE_TYPES.includes(v.type as ConsumptionChoiceType)) continue;
+    const kubunByAccount = parseKubunByAccount(v.kubunByAccount);
     out[year] = {
       type: v.type as ConsumptionChoiceType,
       businessType: businessTypeOf(typeof v.businessType === "string" ? v.businessType : null).value,
+      ...(kubunByAccount ? { kubunByAccount } : {}),
     };
   }
   return out;
@@ -1013,11 +1372,20 @@ export async function loadConsumptionChoice(year: number): Promise<ConsumptionCh
 /** その年分の課税方式を保存する。確定申告データがある年は、そちらの欄も揃える。 */
 export async function saveConsumptionChoice(
   year: number,
-  choice: { type: ConsumptionChoiceType; businessType?: string | null },
+  choice: { type: ConsumptionChoiceType; businessType?: string | null; kubunByAccount?: Record<string, number> | null },
 ): Promise<void> {
   // 読めなかった時に、ほかの年分の選択を空で上書きしないよう、ここは投げる方で読む
   const stored = parseChoices(await getSettingStrict(CHOICE_SETTING_ID));
-  stored[String(year)] = { type: choice.type, businessType: businessTypeOf(choice.businessType).value };
+  const main = businessTypeOf(choice.businessType);
+  // 主な事業区分と同じ区分の科目は、覚えない (主な区分を変えた時に付いていく)
+  const kubunByAccount = parseKubunByAccount(
+    Object.fromEntries(Object.entries(choice.kubunByAccount ?? {}).filter(([, k]) => Number(k) !== main.kubun)),
+  );
+  stored[String(year)] = {
+    type: choice.type,
+    businessType: main.value,
+    ...(kubunByAccount ? { kubunByAccount } : {}),
+  };
   await setSetting(CHOICE_SETTING_ID, JSON.stringify(stored));
 
   const { error } = await db

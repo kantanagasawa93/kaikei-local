@@ -45,10 +45,12 @@ export interface ShohiCommonData {
   /** 消費税額の税率ごとの内訳 → 第二表 ⑮ (6.24%)・⑯ (7.8%) */
   shohizei_by_rate?: ShohiRateAmounts;
   /**
-   * 控除対象仕入税額 → 第一表 ④ と ⑦ (控除税額小計)。
-   * 返還等対価に係る税額 (⑤)・貸倒れに係る税額 (⑥) は扱っていないので、④ = ⑦ になる。
+   * 控除対象仕入税額 → 第一表 ④。
+   * 返還等対価に係る税額 (⑤) は扱っていない (売上の返品・値引きは、課税売上から差し引いて計算している)。
    */
   kojo_zeigaku: number;
+  /** 貸倒れに係る税額 → 第一表 ⑥。控除税額小計 ⑦ は ④ + ⑥ で書く */
+  kashidaore_zeigaku?: number;
   /** 控除不足還付税額 (控除の方が多い時) → 第一表 ⑧ と ⑰ */
   kojo_fusoku_kanpu?: number;
   /** 差引税額 (百円未満切捨て。還付の時は 0) → 第一表 ⑨ */
@@ -150,7 +152,15 @@ export function buildShohiTax(
       yen(`${p}00010`, d.kazei_hyojun),
       yen(`${p}00020`, d.shohizei),
       extra.after2,
-      elc(`${p}00040`, [yen(`${p}00050`, d.kojo_zeigaku)!, yen(`${p}00080`, d.kojo_zeigaku)!]),
+      elc(
+        `${p}00040`,
+        [
+          yen(`${p}00050`, d.kojo_zeigaku),
+          positive(`${p}00070`, d.kashidaore_zeigaku),
+          // ⑦ 控除税額小計 = ④ + ⑤ + ⑥
+          yen(`${p}00080`, d.kojo_zeigaku + Math.max(0, d.kashidaore_zeigaku ?? 0)),
+        ].filter((n): n is XmlNode => !!n),
+      ),
       positive(`${p}00090`, d.kojo_fusoku_kanpu),
       yen(`${p}00100`, d.sashihiki_zeigaku),
       yen(`${p}00110`, d.chukan_nofu),

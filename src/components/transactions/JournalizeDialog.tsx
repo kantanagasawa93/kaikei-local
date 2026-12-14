@@ -12,6 +12,7 @@ import { TAX_CLASSES } from "@/lib/tax-classes";
 import {
   BankTxAlreadyHandledError,
   LOAN_ACCOUNT,
+  TRADE_IN_ACCOUNT,
   createRuleFromChoice,
   journalizeBankTransaction,
   ruleTextFromDescription,
@@ -76,6 +77,8 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
   const [subsidyName, setSubsidyName] = useState("");
   /** 固定資産を買った時の、明細のほかの支払い (下取り・ローン) と、ローンの返済のうち利息 */
   const [tradeIn, setTradeIn] = useState("");
+  /** 未収入金の残高 (前の資産を台帳で「下取りに出した」にした時に立つ)。読めなかった時は null */
+  const [tradeInReceivable, setTradeInReceivable] = useState<number | null>(null);
   const [loan, setLoan] = useState("");
   const [interest, setInterest] = useState("");
   const [makeRule, setMakeRule] = useState(false);
@@ -102,12 +105,18 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
     setLoan("");
     setInterest("");
     setSource(null);
+    setTradeInReceivable(null);
     void (async () => {
-      const [choice, { data }] = await Promise.all([
+      const [choice, { data }, receivable] = await Promise.all([
         suggestJournalChoice(tx, account),
         db.from("fixed_assets").select("*").order("acquisition_date", { ascending: false }),
+        db.from("journal_lines").select("debit_amount, credit_amount").eq("account_code", TRADE_IN_ACCOUNT.code),
       ]);
       if (cancelled) return;
+      if (!receivable.error) {
+        const rows = (receivable.data as Array<{ debit_amount: number; credit_amount: number }> | null) ?? [];
+        setTradeInReceivable(rows.reduce((a, l) => a + (Number(l.debit_amount) || 0) - (Number(l.credit_amount) || 0), 0));
+      }
       setAccountCode(choice.accountCode);
       setAccountName(choice.accountName);
       setTaxCode(choice.taxCode);
@@ -408,6 +417,20 @@ export function JournalizeDialog({ tx, account, receiptHint, onClose, onDone }: 
                     {loanAmount > 0 ? ` + ローン ${yen(loanAmount)} 円` : ""}
                   </p>
                 )}
+                {tradeInAmount > 0 &&
+                  tradeInReceivable !== null &&
+                  (tradeInAmount > tradeInReceivable ? (
+                    <p className="text-xs text-amber-800">
+                      未収入金の残高は {yen(tradeInReceivable)} 円で、下取りの額より少なくなっています。前の資産を固定資産台帳の
+                      「手放す」で「下取りに出した」にすると、下取りの額が未収入金に立ちます (下取りの額から差し引かれた費用がある時は、
+                      その分少なく立ちます)。まだの時は、この仕訳の後に台帳の方も入れてください
+                      (入れないと、未収入金がマイナスのまま残ります)。
+                    </p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      未収入金の残高 {yen(tradeInReceivable)} 円から払います。
+                    </p>
+                  ))}
                 {linkedAsset && Math.round(Number(linkedAsset.acquisition_cost)) !== purchaseTotal && (
                   <p className="text-xs text-amber-800">
                     台帳の取得価額 ({yen(Number(linkedAsset.acquisition_cost))} 円) と、この仕訳の額 ({yen(purchaseTotal)} 円) が違います。

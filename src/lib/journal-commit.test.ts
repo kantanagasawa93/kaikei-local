@@ -67,6 +67,26 @@ describe("normalizeTaxCode — 他ソフトの税区分名 → tax_classes.code"
     expect(normalizeTaxCode("課税売上10%")).toBe("S10");
   });
 
+  it("貸倒れ・貸倒回収・売上の返還・仕入の返還", () => {
+    // 貸倒れ (freee「課税売倒」・MF「課税売上-貸倒」・弥生「課税売上貸倒」)
+    expect(normalizeTaxCode("課税売倒10%")).toBe("BD10");
+    expect(normalizeTaxCode("課税売倒8%（軽）")).toBe("BD08R");
+    expect(normalizeTaxCode("課税売上-貸倒 10%")).toBe("BD10");
+    // 旧税率 8% の貸倒れも、軽減税率として計算する
+    expect(normalizeTaxCode("課税売上貸倒8%")).toBe("BD08R");
+    expect(normalizeTaxCode("BD10")).toBe("BD10");
+    expect(normalizeTaxCode("BD08R")).toBe("BD08R");
+    // 貸倒回収は、売上と同じに数える
+    expect(normalizeTaxCode("課税売上-貸倒回収 10%")).toBe("S10");
+    expect(normalizeTaxCode("課税売回10%")).toBe("S10");
+    // 売上の返還 (返品・値引き) は売上の区分のまま (借方に入るので、売上から差し引かれる)
+    expect(normalizeTaxCode("課税売返10%")).toBe("S10");
+    expect(normalizeTaxCode("課税売上-返還等 8%（軽）")).toBe("S08R");
+    // 仕入の返還は仕入の区分 (貸方に入るので、仕入から差し引かれる)
+    expect(normalizeTaxCode("課対仕返10%")).toBe("P10");
+    expect(normalizeTaxCode("課対仕返8%（軽）")).toBe("P08R");
+  });
+
   it("対象外 / 不課税 / 非課税 / 輸出", () => {
     expect(normalizeTaxCode("対象外")).toBe("OUT");
     expect(normalizeTaxCode("不課税")).toBe("NT");

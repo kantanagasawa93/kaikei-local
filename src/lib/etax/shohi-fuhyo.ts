@@ -8,9 +8,9 @@
  * スキーマ: specs/etax/e-tax19/19XMLスキーマ/shohi/SHB0xx-00x.xsd。欄の名前は XSD の appinfo のとおり。
  * 「-1」「-2」の付表 (旧税率の経過措置のある課税期間用) は使わない (旧税率 8% は軽減税率として計算している)。
  *
- * 書かない欄 (アプリが持っていない金額): 特定課税仕入れ・控除過大調整税額・返還等対価に係る税額・貸倒れ・
+ * 書かない欄 (アプリが持っていない金額): 特定課税仕入れ・控除過大調整税額・返還等対価に係る税額・
  * 貸倒回収・課税貨物・納税義務の免除を受けない (受ける) こととなった場合の調整・調整対象固定資産・
- * 居住用賃貸建物・個別対応方式・2 種類以上の事業 (簡易課税)。
+ * 居住用賃貸建物・個別対応方式。
  *
  * 金額は申告書 (第一表) と同じ計算結果から作る。付表の ⑨ 差引税額・⑬ 譲渡割額の納税額は「第一表へ」写す欄なので、
  * 第一表と同じ百円未満切捨ての額を書く。
@@ -21,6 +21,9 @@ import { group, kubun, yen } from "./parts";
 import type { ShohiRateAmounts } from "./shohi-common";
 
 const total = (a: ShohiRateAmounts) => a.reduced + a.standard;
+const ZERO: ShohiRateAmounts = { reduced: 0, standard: 0 };
+const plus = (a: ShohiRateAmounts, b: ShohiRateAmounts | undefined): ShohiRateAmounts =>
+  b ? { reduced: a.reduced + b.reduced, standard: a.standard + b.standard } : a;
 
 /**
  * 税率ごとの 3 つの欄 (6.24% 適用分・7.8% 適用分・合計)。
@@ -65,8 +68,10 @@ export interface ShohiRateTableData {
   taika: ShohiRateAmounts;
   /** ② 消費税額 */
   salesTax: ShohiRateAmounts;
-  /** ④ 控除対象仕入税額 (本則: 付表 2-3 ㉖ / 簡易: 付表 5-3 ⑤) */
+  /** ④ 控除対象仕入税額 (本則: 付表 2-3 ㉖ / 簡易: 付表 5-3 ⑤ か ㊲) */
   credit: ShohiRateAmounts;
+  /** ⑥ 貸倒れに係る税額 (⑦ 控除税額小計は ④ + ⑥ で書く) */
+  badDebtTax?: ShohiRateAmounts;
   /** ⑧ 控除不足還付税額 */
   refund?: number;
   /** ⑨ 差引税額 (第一表 ⑨ と同じ、百円未満切捨ての額) */
@@ -88,8 +93,9 @@ export function buildSHB017(d: ShohiRateTableData, attrs: Attrs): XmlNode {
       "DSF00000",
       [
         byRate("DSF00010", tags3("DSF", 20), d.credit),
-        // ⑦ 控除税額小計 = ④ + ⑤ + ⑥ (返還等対価・貸倒れは扱っていないので ④ と同じ)
-        byRate("DSF00210", tags3("DSF", 220), d.credit),
+        byRate("DSF00170", tags3("DSF", 180), d.badDebtTax ?? ZERO, false),
+        // ⑦ 控除税額小計 = ④ + ⑤ + ⑥ (返還等対価に係る税額 ⑤ は扱っていない)
+        byRate("DSF00210", tags3("DSF", 220), plus(d.credit, d.badDebtTax)),
       ].filter((n): n is XmlNode => !!n),
     ),
     positive("DSG00000", d.refund),
@@ -109,9 +115,11 @@ export function buildSHB047(d: ShohiRateTableData, attrs: Attrs): XmlNode {
     byRate("DUD00000", tags3("DUD", 10), d.salesTax),
     elc(
       "DUF00000",
-      [byRate("DUF00010", tags3("DUF", 20), d.credit), byRate("DUF00130", tags3("DUF", 140), d.credit)].filter(
-        (n): n is XmlNode => !!n,
-      ),
+      [
+        byRate("DUF00010", tags3("DUF", 20), d.credit),
+        byRate("DUF00090", tags3("DUF", 100), d.badDebtTax ?? ZERO, false),
+        byRate("DUF00130", tags3("DUF", 140), plus(d.credit, d.badDebtTax)),
+      ].filter((n): n is XmlNode => !!n),
     ),
     positive("DUG00000", d.refund),
     yen("DUH00000", d.due),
@@ -198,16 +206,128 @@ export function buildSHB033(d: ShohiPurchaseTableData, attrs: Attrs): XmlNode {
 // 付表 5-3 (控除対象仕入税額等の計算表・簡易課税)
 // ──────────────────────────────────────────────────────────
 
+type JigyoKubun = 1 | 2 | 3 | 4 | 5 | 6;
+
+/** 事業区分ごとの行 (付表 5-3 ⑦〜⑫・⑭〜⑲) */
+export interface ShohiDeemedKubunRow {
+  kubun: JigyoKubun;
+  /** 課税売上高 (税抜) */
+  sales: ShohiRateAmounts;
+  /** 売上割合 (%)。小数第 1 位まで (例: "75.3") */
+  ratio: string;
+  /** 課税売上高に係る消費税額 */
+  tax: ShohiRateAmounts;
+}
+
+/** 2 種類以上の事業を営む時の計算 (付表 5-3 の 3) */
+export interface ShohiDeemedMultiData {
+  /** ⑥ 事業区分別の合計額 (税抜) */
+  salesTotal: ShohiRateAmounts;
+  /** ⑬ 事業区分別の消費税額の合計 */
+  taxTotal: ShohiRateAmounts;
+  /** 売上のある事業区分 */
+  rows: ShohiDeemedKubunRow[];
+  /** ⑳ 原則計算 */
+  principle: ShohiRateAmounts;
+  /** ㉑ 1 種類の事業で 75% 以上 (当てはまる時だけ) */
+  single?: { kubun: JigyoKubun; credit: ShohiRateAmounts };
+  /** ㉒〜㊱ 2 種類の事業で 75% 以上 (当てはまる組だけ。kubuns は番号の小さい方が先) */
+  pairs: { kubuns: [JigyoKubun, JigyoKubun]; credit: ShohiRateAmounts }[];
+}
+
 export interface ShohiDeemedTableData {
   /** ① 課税標準額に対する消費税額 (= ④ 控除対象仕入税額の計算の基礎となる消費税額) */
   salesTax: ShohiRateAmounts;
-  /** 事業区分 (第 1 種〜第 6 種) */
-  jigyoKubun: 1 | 2 | 3 | 4 | 5 | 6;
-  /** ⑤ 控除対象仕入税額 (④ × みなし仕入率) */
+  /** 事業区分 (第 1 種〜第 6 種)。1 種類の事業の専業者の時に使う */
+  jigyoKubun: JigyoKubun;
+  /** ⑤ 控除対象仕入税額 (④ × みなし仕入率)。2 種類以上の事業の時は ㊲ (選んだ計算の額) */
   credit: ShohiRateAmounts;
+  /** 2 種類以上の事業の時の計算。あれば「3」(⑥〜㊲) を書き、「2」(⑤) は書かない */
+  multi?: ShohiDeemedMultiData;
 }
 
-/** 付表 5-3 (簡易課税・1 種類の事業の専業者) SHB067。一面だけを書く */
+/** 税率ごとの 2 つの欄 (0 は書かない) */
+function rateCells(reducedTag: string, standardTag: string, a: ShohiRateAmounts): XmlNode[] {
+  return [
+    ...(a.reduced !== 0 ? [yen(reducedTag, a.reduced)!] : []),
+    ...(a.standard !== 0 ? [yen(standardTag, a.standard)!] : []),
+  ];
+}
+
+const dvd = (n: number) => `DVD${String(n).padStart(5, "0")}`;
+const dve = (n: number) => `DVE${String(n).padStart(5, "0")}`;
+
+/**
+ * ㉒〜㊱「2 種類の事業で 75% 以上」の、組ごとの入れ物の番号。
+ * 第一種及び第二種 = DVE00120、以下 (1,3) (1,4) … (5,6) の順に 40 ずつ増える
+ */
+export function pairTagNumber(a: JigyoKubun, b: JigyoKubun): number {
+  let index = 0;
+  for (let i = 1; i <= 6; i++) {
+    for (let j = i + 1; j <= 6; j++) {
+      if (i === a && j === b) return 120 + index * 40;
+      index++;
+    }
+  }
+  throw new Error(`事業区分の組 (${a}, ${b}) がありません`);
+}
+
+/** 付表 5-3 の「3 2 種類以上の事業を営む事業者の場合」の一面の部分 (⑥〜⑲) */
+function buildDVD(m: ShohiDeemedMultiData): XmlNode {
+  // ⑦〜⑫: 第一種 = DVD00060、以下 60 ずつ。合計の欄だけ「金額・売上割合」の入れ物になっている
+  const salesRows = m.rows.map((r) => {
+    const base = 60 + (r.kubun - 1) * 60;
+    return elc(dvd(base), [
+      ...rateCells(dvd(base + 10), dvd(base + 20), r.sales),
+      elc(dvd(base + 30), [yen(dvd(base + 40), total(r.sales))!, el(dvd(base + 50), r.ratio)]),
+    ]);
+  });
+  // ⑭〜⑲: 第一種 = DVD00470、以下 40 ずつ
+  const taxRows = m.rows.map((r) => {
+    const base = 470 + (r.kubun - 1) * 40;
+    return elc(dvd(base), [...rateCells(dvd(base + 10), dvd(base + 20), r.tax), yen(dvd(base + 30), total(r.tax))!]);
+  });
+  return elc("DVD00000", [
+    elc("DVD00010", [byRate("DVD00020", tags3("DVD", 30), m.salesTotal)!, ...salesRows]),
+    elc("DVD00420", [byRate("DVD00430", tags3("DVD", 440), m.taxTotal)!, ...taxRows]),
+  ]);
+}
+
+/** 付表 5-3 の二面 (⑳〜㊲ 控除対象仕入税額の計算式区分の明細) */
+function buildDVE(m: ShohiDeemedMultiData, chosen: ShohiRateAmounts): XmlNode {
+  const pairs = [...m.pairs].sort((a, b) => pairTagNumber(...a.kubuns) - pairTagNumber(...b.kubuns));
+  const special: XmlNode[] = [];
+  if (m.single) {
+    special.push(
+      elc("DVE00060", [
+        kubun("DVE00070", m.single.kubun),
+        ...rateCells("DVE00080", "DVE00090", m.single.credit),
+        yen("DVE00100", total(m.single.credit))!,
+      ]),
+    );
+  }
+  if (pairs.length > 0) {
+    special.push(
+      elc(
+        "DVE00110",
+        pairs.map((p) => {
+          const base = pairTagNumber(...p.kubuns);
+          return elc(dve(base), [...rateCells(dve(base + 10), dve(base + 20), p.credit), yen(dve(base + 30), total(p.credit))!]);
+        }),
+      ),
+    );
+  }
+  return elc("DVE00000", [
+    byRate("DVE00010", tags3("DVE", 20), m.principle)!,
+    ...(special.length > 0 ? [elc("DVE00050", special)] : []),
+    byRate("DVE00720", tags3("DVE", 730), chosen)!,
+  ]);
+}
+
+/**
+ * 付表 5-3 (簡易課税) SHB067。
+ * 1 種類の事業の専業者は一面の「2」(⑤) まで。2 種類以上の事業の時は一面の「3」(⑥〜⑲) と二面 (⑳〜㊲) を書く
+ */
 export function buildSHB067(d: ShohiDeemedTableData, attrs: Attrs): XmlNode {
   const page1 = [
     header("DVA"),
@@ -217,17 +337,22 @@ export function buildSHB067(d: ShohiDeemedTableData, attrs: Attrs): XmlNode {
         (n): n is XmlNode => !!n,
       ),
     ),
-    elc(
-      "DVC00000",
-      [
-        kubun("DVC00010", d.jigyoKubun),
-        ...(d.credit.reduced !== 0 ? [yen("DVC00020", d.credit.reduced)!] : []),
-        ...(d.credit.standard !== 0 ? [yen("DVC00030", d.credit.standard)!] : []),
-        yen("DVC00040", total(d.credit))!,
-      ],
-    ),
+    d.multi
+      ? buildDVD(d.multi)
+      : elc("DVC00000", [
+          kubun("DVC00010", d.jigyoKubun),
+          ...rateCells("DVC00020", "DVC00030", d.credit),
+          yen("DVC00040", total(d.credit))!,
+        ]),
   ];
-  return elc("SHB067", [elc("SHB067-1", page1, { page: 1 })], attrs);
+  return elc(
+    "SHB067",
+    [
+      elc("SHB067-1", page1, { page: 1 }),
+      ...(d.multi ? [elc("SHB067-2", [buildDVE(d.multi, d.credit)], { page: 1 })] : []),
+    ],
+    attrs,
+  );
 }
 
 // ──────────────────────────────────────────────────────────
@@ -243,6 +368,8 @@ export interface ShohiSpecialTableData {
   salesTax: ShohiRateAmounts;
   /** 特別控除税額 (基礎となる消費税額 × 80%) */
   credit: ShohiRateAmounts;
+  /** 貸倒れに係る税額 (付表 6 の 3) */
+  badDebtTax?: ShohiRateAmounts;
 }
 
 /** 付表 6 (小規模事業者に係る税額控除に関する経過措置 = 2 割特例) SHB070 */
@@ -262,7 +389,8 @@ export function buildSHB070(d: ShohiSpecialTableData, attrs: Attrs): XmlNode {
         ].filter((n): n is XmlNode => !!n),
       ),
       elc("AYC00000", [byRate("AYC00010", tags3("AYC", 20), d.credit)!]),
-    ],
+      group("AYD00000", [byRate("AYD00010", tags3("AYD", 20), d.badDebtTax ?? ZERO, false)]),
+    ].filter((n): n is XmlNode => !!n),
     attrs,
   );
 }

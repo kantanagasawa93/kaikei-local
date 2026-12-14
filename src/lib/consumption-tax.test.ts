@@ -9,6 +9,7 @@ import {
   aggregateNotes,
   businessTypeOf,
   computeConsumptionTax,
+  computeSimplifiedCredit,
   excludeTax,
   inputFromAggregate,
   interimLocalOf,
@@ -20,6 +21,9 @@ import {
   noInvoiceCreditPercent,
   saveConsumptionChoice,
   saveConsumptionInterim,
+  salesByKubunOf,
+  scaleSalesByKubun,
+  simplifiedOptionLabel,
   specialRuleFor,
   taxBaseOf,
   transitionalCredit,
@@ -856,5 +860,349 @@ describe("固定資産台帳で手放した資産の代金を、課税売上に�
       ["ASSET_SALE_EXM", 5_000_000],
     ]);
     expect(aggregateNotes(agg, "simplified").some((n) => n.text.includes("第四種"))).toBe(true);
+  });
+});
+
+describe("貸倒れに係る税額 (申告書 ⑥)", () => {
+  const line = (account_code: string, debit: number, credit: number, tax_code: string | null) => ({
+    account_code,
+    debit_amount: debit,
+    credit_amount: credit,
+    tax_code,
+  });
+
+  it("本則課税: 税込の貸倒れ額 × 7.8/110 (軽減は 6.24/108) を、控除対象仕入税額とは別に差し引く", () => {
+    const r = computeConsumptionTax(
+      "standard",
+      input({
+        taxableSales: { standard: 5_500_000, reduced: 0 },
+        taxablePurchases: { standard: 2_200_000, reduced: 0 },
+        badDebts: { standard: 110_000, reduced: 108_000 },
+      }),
+    );
+    expect(r.credit.total).toBe(156_000);
+    expect(r.badDebtTax).toEqual({ standard: 7_800, reduced: 6_240, total: 14_040 });
+    expect(r.creditSubtotal).toEqual({ standard: 163_800, reduced: 6_240, total: 170_040 });
+    // 390,000 − 170,040 = 219,960 → 百円未満切捨て 219,900 / 地方 219,900 × 22/78 = 62,023 → 62,000
+    expect(r.nationalDue).toBe(219_900);
+    expect(r.localDue).toBe(62_000);
+    expect(r.total).toBe(281_900);
+  });
+
+  it("簡易課税・2 割特例でも差し引く (みなし仕入・特別控除の計算には入れない)", () => {
+    const base = input({ taxableSales: { standard: 5_500_000, reduced: 0 }, badDebts: { standard: 110_000, reduced: 0 } });
+    const simplified = computeConsumptionTax("simplified", { ...base, businessType: "service" });
+    expect(simplified.credit.total).toBe(195_000);
+    expect(simplified.creditSubtotal.total).toBe(202_800);
+    expect(simplified.total).toBe(187_200 + 52_800);
+    const special = computeConsumptionTax("special", base);
+    expect(special.credit.total).toBe(312_000);
+    expect(special.badDebtTax.total).toBe(7_800);
+    expect(special.total).toBe(70_200 + 19_800);
+  });
+
+  it("貸倒れが無ければ 0。マイナスの額は 0 として扱う", () => {
+    const r = computeConsumptionTax("standard", input({ taxableSales: { standard: 1_100_000, reduced: 0 } }));
+    expect(r.badDebtTax.total).toBe(0);
+    expect(r.creditSubtotal).toEqual(r.credit);
+    const negative = computeConsumptionTax(
+      "standard",
+      input({ taxableSales: { standard: 1_100_000, reduced: 0 }, badDebts: { standard: -110_000, reduced: 0 } }),
+    );
+    expect(negative.badDebtTax.total).toBe(0);
+  });
+
+  it("集計: 税区分「貸倒れ」の行は、売上にも仕入にも数えず、貸倒れとして持つ", () => {
+    const agg = aggregateLines(
+      2026,
+      [
+        line("400", 0, 5_500_000, "S10"),
+        line("617", 110_000, 0, "BD10"),
+        line("617", 54_000, 0, "BD08R"),
+        line("120", 0, 164_000, "OUT"),
+      ],
+      DEFAULT_CATEGORY_MAP,
+      2,
+    );
+    expect(agg.badDebts).toEqual({ standard: 110_000, reduced: 54_000 });
+    expect(agg.taxableSales).toEqual({ standard: 5_500_000, reduced: 0 });
+    expect(agg.taxablePurchases).toEqual({ standard: 0, reduced: 0 });
+    expect(agg.badDebtUnmarked).toBe(0);
+    expect(agg.byCode.map((t) => [t.code, t.sales, t.purchases])).toEqual([
+      ["S10", 5_500_000, 0],
+      ["BD10", 0, 110_000],
+      ["BD08R", 0, 54_000],
+    ]);
+    expect(inputFromAggregate(agg, "service").badDebts).toEqual({ standard: 110_000, reduced: 54_000 });
+    expect(aggregateNotes(agg, "simplified").some((n) => n.level === "info" && n.text.includes("申告書 ⑥"))).toBe(true);
+  });
+
+  it("貸倒金に税区分「貸倒れ」が付いていない額は、控除に入れずに知らせる。貸方に入った貸倒れは 0 にして注意を出す", () => {
+    const unmarked = aggregateLines(
+      2026,
+      [line("400", 0, 1_100_000, "S10"), line("617", 220_000, 0, "OUT"), line("617", 30_000, 0, null)],
+      DEFAULT_CATEGORY_MAP,
+      2,
+    );
+    expect(unmarked.badDebts).toEqual({ standard: 0, reduced: 0 });
+    expect(unmarked.badDebtUnmarked).toBe(250_000);
+    expect(aggregateNotes(unmarked, "standard").some((n) => n.text.includes("250,000 円") && n.text.includes("貸倒れ10%"))).toBe(true);
+
+    const reversed = aggregateLines(
+      2026,
+      [line("400", 0, 1_100_000, "S10"), line("617", 0, 110_000, "BD10")],
+      DEFAULT_CATEGORY_MAP,
+      2,
+    );
+    expect(reversed.badDebts.standard).toBe(-110_000);
+    expect(computeConsumptionTax("standard", inputFromAggregate(reversed)).badDebtTax.total).toBe(0);
+    expect(aggregateNotes(reversed, "standard").some((n) => n.level === "warn" && n.text.includes("マイナス"))).toBe(true);
+  });
+});
+
+describe("簡易課税: 2 種類以上の事業 (付表 5-3 の 3)", () => {
+  const line = (account_code: string, debit: number, credit: number, tax_code: string | null) => ({
+    account_code,
+    debit_amount: debit,
+    credit_amount: credit,
+    tax_code,
+  });
+  const std = (standard: number) => ({ standard, reduced: 0 });
+
+  it("売上のある事業区分が 1 つ以下なら null (1 種類の事業として計算する)", () => {
+    expect(computeSimplifiedCredit(std(390_000), {})).toBeNull();
+    expect(computeSimplifiedCredit(std(390_000), { 5: std(5_500_000) })).toBeNull();
+    expect(computeSimplifiedCredit(std(390_000), { 5: std(5_500_000), 2: std(0) })).toBeNull();
+  });
+
+  it("原則計算: 事業区分ごとの消費税額に、それぞれのみなし仕入率を掛ける", () => {
+    // 第二種 (80%) 税込 330 万・第五種 (50%) 税込 220 万 → 消費税額 234,000 + 156,000 = 390,000
+    const b = computeSimplifiedCredit(std(390_000), { 2: std(3_300_000), 5: std(2_200_000) })!;
+    expect(b.rows.map((r) => [r.kubun, r.sales.total, r.ratioTenths, r.tax.total])).toEqual([
+      [2, 3_000_000, 600, 234_000],
+      [5, 2_000_000, 400, 156_000],
+    ]);
+    expect(b.salesTotal.total).toBe(5_000_000);
+    expect(b.taxTotal.total).toBe(390_000);
+    // 390,000 × (234,000 × 80% + 156,000 × 50%) ÷ 390,000 = 265,200
+    expect(b.options.find((o) => o.kind === "principle")!.credit.total).toBe(265_200);
+    // どちらも 75% 未満なので「1 種類で 75%」は無い。2 種類だけの時、「2 種類で 75%」は原則計算と同じ額
+    expect(b.options.some((o) => o.kind === "single")).toBe(false);
+    expect(b.options.find((o) => o.kind === "pair")).toMatchObject({ kubuns: [2, 5], credit: { total: 265_200 } });
+    expect(b.chosen.kind).toBe("principle");
+  });
+
+  it("1 種類の事業が 75% 以上なら、全体にその事業のみなし仕入率を使える (控除が多い方を選ぶ)", () => {
+    // 第一種 (90%) 税込 880 万 (80%)・第五種 (50%) 税込 220 万 (20%) → 消費税額 780,000
+    const b = computeSimplifiedCredit(std(780_000), { 1: std(8_800_000), 5: std(2_200_000) })!;
+    expect(b.options.find((o) => o.kind === "principle")!.credit.total).toBe(639_600);
+    expect(b.options.find((o) => o.kind === "single")).toMatchObject({ kubuns: [1], credit: { total: 702_000 } });
+    expect(b.chosen).toMatchObject({ kind: "single", kubuns: [1] });
+    expect(simplifiedOptionLabel(b.chosen)).toContain("75% 以上");
+  });
+
+  it("75% 以上を占めるのが、みなし仕入率の低い事業の時は、原則計算の方が多い", () => {
+    // 第五種 (50%) が 80%・第一種 (90%) が 20%
+    const b = computeSimplifiedCredit(std(780_000), { 1: std(2_200_000), 5: std(8_800_000) })!;
+    // 原則: (156,000 × 90% + 624,000 × 50%) = 452,400 / 特例 (第五種で 75%): 780,000 × 50% = 390,000
+    expect(b.options.find((o) => o.kind === "principle")!.credit.total).toBe(452_400);
+    expect(b.options.find((o) => o.kind === "single")).toMatchObject({ kubuns: [5], credit: { total: 390_000 } });
+    expect(b.chosen.kind).toBe("principle");
+  });
+
+  it("2 種類の事業で 75% 以上なら、みなし仕入率の高い方はその率・ほかは低い方の率で計算できる", () => {
+    // 第一種 40%・第二種 40%・第五種 20%
+    const b = computeSimplifiedCredit(std(780_000), { 1: std(4_400_000), 2: std(4_400_000), 5: std(2_200_000) })!;
+    expect(b.options.find((o) => o.kind === "principle")!.credit.total).toBe(608_400);
+    // 第一種と第二種で 80%: 312,000 × 90% + (780,000 − 312,000) × 80% = 655,200
+    const pairs = b.options.filter((o) => o.kind === "pair");
+    expect(pairs.map((o) => [o.kubuns, o.credit.total])).toEqual([[[1, 2], 655_200]]);
+    expect(b.chosen).toMatchObject({ kind: "pair", kubuns: [1, 2] });
+  });
+
+  it("ちょうど 75% は特例を使える。売上割合は小数第 2 位以下を切り捨てる", () => {
+    const exact = computeSimplifiedCredit(std(780_000), { 1: std(8_250_000), 5: std(2_750_000) })!;
+    expect(exact.rows.map((r) => r.ratioTenths)).toEqual([750, 250]);
+    expect(exact.options.some((o) => o.kind === "single")).toBe(true);
+    // 第一種 7,499,999 / 9,999,999 = 74.99…%
+    const under = computeSimplifiedCredit(std(779_922), { 1: std(8_249_999), 5: std(2_750_001) })!;
+    expect(under.rows.map((r) => [r.sales.total, r.ratioTenths])).toEqual([
+      [7_499_999, 749],
+      [2_500_000, 250],
+    ]);
+    expect(under.options.some((o) => o.kind === "single")).toBe(false);
+  });
+
+  it("税率 (6.24%・7.8%) ごとに計算して、1 円未満を切り捨てる", () => {
+    // 第二種 (食料品の小売・軽減 8%) 税込 216 万・第五種 (10%) 税込 110 万
+    const b = computeSimplifiedCredit(
+      { standard: 78_000, reduced: 124_800 },
+      { 2: { standard: 0, reduced: 2_160_000 }, 5: std(1_100_000) },
+    )!;
+    expect(b.rows.map((r) => [r.kubun, r.sales, r.tax, r.ratioTenths])).toEqual([
+      [2, { standard: 0, reduced: 2_000_000, total: 2_000_000 }, { standard: 0, reduced: 124_800, total: 124_800 }, 666],
+      [5, { standard: 1_000_000, reduced: 0, total: 1_000_000 }, { standard: 78_000, reduced: 0, total: 78_000 }, 333],
+    ]);
+    expect(b.chosen.credit).toEqual({ standard: 39_000, reduced: 99_840, total: 138_840 });
+    // 端数: 基礎となる消費税額 1,001 円・第二種 70 円 (80%)・第五種 30 円 (50%) → 1,001 × 7,100 ÷ 10,000 = 710.71 → 710
+    const odd = computeSimplifiedCredit(std(1_001), { 2: std(1_000), 5: std(430) })!;
+    expect(odd.rows.map((r) => r.tax.standard)).toEqual([70, 30]);
+    expect(odd.options[0].credit.standard).toBe(710);
+  });
+
+  it("計算に入れる: 控除が一番多い計算を使い、説明に残す", () => {
+    const r = computeConsumptionTax(
+      "simplified",
+      input({
+        taxableSales: std(11_000_000),
+        businessType: "service",
+        salesByKubun: { 1: std(8_800_000), 5: std(2_200_000) },
+      }),
+    );
+    expect(r.salesTax.total).toBe(780_000);
+    expect(r.credit.total).toBe(702_000);
+    expect(r.simplified?.chosen.kind).toBe("single");
+    expect(r.businessKubun).toBeNull();
+    expect(r.deemedRate).toBeNull();
+    expect(r.nationalDue).toBe(78_000);
+    expect(r.total).toBe(100_000);
+    expect(r.creditBasis).toContain("特例計算");
+    expect(r.notes.some((n) => n.text.includes("付表 5-3") && n.text.includes("639,600"))).toBe(true);
+    // 本則課税・2 割特例の計算は変わらない
+    const other = input({ taxableSales: std(11_000_000), salesByKubun: { 1: std(8_800_000), 5: std(2_200_000) } });
+    expect(computeConsumptionTax("special", other).simplified).toBeNull();
+    expect(computeConsumptionTax("standard", other).simplified).toBeNull();
+  });
+
+  it("売上のある区分が 1 つだけなら、その区分のみなし仕入率で計算する (選んだ主な区分と違っても)", () => {
+    const r = computeConsumptionTax(
+      "simplified",
+      input({ taxableSales: std(1_100_000), businessType: "service", salesByKubun: { 4: std(1_100_000) } }),
+    );
+    expect(r.businessKubun).toBe(4);
+    expect(r.deemedRate).toBe(60);
+    expect(r.credit.total).toBe(46_800);
+    // 区分ごとの売上を渡さない時は、主な区分
+    const plain = computeConsumptionTax("simplified", input({ taxableSales: std(1_100_000), businessType: "service" }));
+    expect(plain.businessKubun).toBe(5);
+    expect(plain.credit.total).toBe(39_000);
+  });
+
+  it("集計: 売上の科目ごとに事業区分を決める。決めていない科目は主な区分・手放した資産の代金は第四種", () => {
+    const agg = aggregateLines(
+      2026,
+      [
+        line("400", 0, 3_300_000, "S10"),
+        line("400", 110_000, 0, "S10"), // 返品
+        line("410", 0, 2_200_000, "S10"),
+        line("410", 0, 216_000, "S08R"),
+        line("100", 0, 11_000, "S10"), // 売上以外の科目に付いた課税売上
+      ],
+      DEFAULT_CATEGORY_MAP,
+      4,
+    );
+    expect(agg.salesByAccount).toEqual([
+      { accountCode: "100", amounts: { standard: 11_000, reduced: 0 } },
+      { accountCode: "400", amounts: { standard: 3_190_000, reduced: 0 } },
+      { accountCode: "410", amounts: { standard: 2_200_000, reduced: 216_000 } },
+    ]);
+    // 主な区分 = 第五種。雑収入 (410) だけ第二種に
+    expect(salesByKubunOf(agg, "service", { "410": 2 })).toEqual({
+      5: { standard: 3_201_000, reduced: 0 },
+      2: { standard: 2_200_000, reduced: 216_000 },
+    });
+    // 何も決めていなければ、全部が主な区分
+    expect(salesByKubunOf(agg, "retail")).toEqual({ 2: { standard: 5_401_000, reduced: 216_000 } });
+    // 1〜6 以外の値は無視する
+    expect(salesByKubunOf(agg, "service", { "410": 9 })).toEqual({ 5: { standard: 5_401_000, reduced: 216_000 } });
+
+    addAssetSales(agg, [
+      {
+        id: "car",
+        user_id: "local",
+        name: "乗用車 (架空)",
+        asset_account_code: "162",
+        acquisition_date: "2024-01-10",
+        acquisition_cost: 3_000_000,
+        useful_life_years: 6,
+        depreciation_method: "straight_line",
+        business_ratio: 100,
+        residual_value: 0,
+        status: "sold",
+        disposed_at: "2026-06-30",
+        disposal_kind: "sale",
+        disposal_price: 1_100_000,
+        notes: null,
+        created_at: "",
+      },
+    ]);
+    const byKubun = salesByKubunOf(agg, "service", { "410": 2 });
+    expect(byKubun[4]).toEqual({ standard: 1_100_000, reduced: 0 });
+    // 区分ごとの合計は、課税売上の合計と同じ
+    const sum = Object.values(byKubun).reduce((t, a) => t + a!.standard + a!.reduced, 0);
+    expect(sum).toBe(agg.taxableSales.standard + agg.taxableSales.reduced);
+    const r = computeConsumptionTax("simplified", inputFromAggregate(agg, "service", undefined, { "410": 2 }));
+    expect(r.simplified?.rows.map((x) => x.kubun)).toEqual([2, 4, 5]);
+  });
+
+  describe("科目ごとの事業区分を、年分ごとに覚える (DB)", () => {
+    let t: TestDb;
+    beforeEach(() => {
+      t = installTestDb();
+    });
+    afterEach(() => t.close());
+
+    it("主な区分と違う科目だけを覚える。前の年分から引き継ぐ", async () => {
+      await saveConsumptionChoice(2026, { type: "simplified", businessType: "service", kubunByAccount: { "410": 2, "400": 5, "401": 9 } });
+      expect(await loadConsumptionChoice(2026)).toMatchObject({
+        type: "simplified",
+        businessType: "service",
+        kubunByAccount: { "410": 2 },
+        source: "saved",
+      });
+      expect(await loadConsumptionChoice(2027)).toMatchObject({ kubunByAccount: { "410": 2 }, source: "carried" });
+      // 全部を主な区分に戻すと、覚えていた分は消える
+      await saveConsumptionChoice(2026, { type: "simplified", businessType: "service", kubunByAccount: {} });
+      expect((await loadConsumptionChoice(2026)).kubunByAccount).toBeUndefined();
+    });
+  });
+});
+
+describe("試算: 課税売上を変えた時の事業区分ごとの売上 (scaleSalesByKubun)", () => {
+  it("帳簿の事業区分ごとの割合のまま、税率ごとに按分する", () => {
+    // 10%: 第二種 300・第五種 100 (3 : 1) → 800 を 600 と 200 に / 軽減 8%: 第二種だけ → 50 は全部第二種
+    expect(
+      scaleSalesByKubun(
+        { 2: { standard: 300, reduced: 100 }, 5: { standard: 100, reduced: 0 } },
+        { standard: 800, reduced: 50 },
+        5,
+      ),
+    ).toEqual({ 2: { standard: 600, reduced: 50 }, 5: { standard: 200, reduced: 0 } });
+  });
+
+  it("1 円未満の端数は、その税率の売上が一番多い事業区分に寄せる (合計は変えない)", () => {
+    // 1 : 2 で 100 を分ける → 33 と 66、残りの 1 は第二種へ
+    expect(
+      scaleSalesByKubun({ 1: { standard: 1, reduced: 0 }, 2: { standard: 2, reduced: 0 } }, { standard: 100, reduced: 0 }, 5),
+    ).toEqual({ 1: { standard: 33, reduced: 0 }, 2: { standard: 67, reduced: 0 } });
+  });
+
+  it("帳簿にその税率の売上が無い時は、主な事業区分に入れる", () => {
+    expect(scaleSalesByKubun({ 2: { standard: 100, reduced: 0 } }, { standard: 100, reduced: 40 }, 5)).toEqual({
+      2: { standard: 100, reduced: 0 },
+      5: { standard: 0, reduced: 40 },
+    });
+    expect(scaleSalesByKubun({}, { standard: 70, reduced: 0 }, 3)).toEqual({ 3: { standard: 70, reduced: 0 } });
+  });
+
+  it("大きな額でも桁あふれしない・0 円にした時は空", () => {
+    expect(
+      scaleSalesByKubun(
+        { 2: { standard: 3_000_000_000, reduced: 0 }, 5: { standard: 1_000_000_000, reduced: 0 } },
+        { standard: 8_000_000_000, reduced: 0 },
+        5,
+      ),
+    ).toEqual({ 2: { standard: 6_000_000_000, reduced: 0 }, 5: { standard: 2_000_000_000, reduced: 0 } });
+    expect(scaleSalesByKubun({ 2: { standard: 300, reduced: 0 } }, { standard: 0, reduced: 0 }, 2)).toEqual({});
   });
 });

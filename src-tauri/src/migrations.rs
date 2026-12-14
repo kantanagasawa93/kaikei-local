@@ -829,3 +829,43 @@ ALTER TABLE fixed_assets ADD COLUMN subsidy_fixed_on TEXT;
 ALTER TABLE tax_returns ADD COLUMN transfer_income INTEGER DEFAULT 0;
 ALTER TABLE tax_returns ADD COLUMN transfer_detail TEXT;
 "#;
+
+/// v20 — 貸倒れの税区分 / 手放した時の譲渡費用・家事の分 / 家族の控除・寄附金・繰戻し還付 (Round 40)
+///
+/// tax_classes:
+///   BD10 / BD08R — 貸倒れ (課税売上の売掛金などが回収できなくなった)。貸倒金の行に付ける。消費税の申告書 ⑥
+///                  「貸倒れに係る税額」(税込の額 × 7.8/110・6.24/108) を、どの課税方式でも差し引く。
+///                  kind は CHECK 制約の都合で 'out_of_scope' (売上にも仕入にも数えない。アプリ側が code で見分ける)
+///
+/// fixed_assets (手放した時):
+///   disposal_cost            — 売るためにかかった費用 (譲渡費用。税込・全体)
+///   disposal_private_taxable — 家事で使っていた割合の分も譲渡所得に入れる (0/1)。レジャーなど、生活に通常必要でない
+///                              使い方をしていた時だけ 1 (通勤・買い物の範囲なら非課税なので 0)
+///   disposal_buyer           — 売った相手・下取りに出した店の名前
+///
+/// tax_returns:
+///   specific_relative_deduction — 特定親族特別控除
+///   disability_deduction        — 障害者控除
+///   single_parent_deduction     — 寡婦控除・ひとり親控除
+///   donation_deduction          — 寄附金控除
+///   deduction_detail            — 家族の情報と寄附金 (JSON: { "family": {...}, "donations": [...] })。
+///                                 配偶者控除・扶養控除 (spouse_deduction・dependents_deduction) も、家族を登録した年は
+///                                 ここから計算した額
+///   loss_carryback              — 純損失のうち、前の年に繰り戻して還付を受ける額 (翌年には繰り越さない)
+pub const SCHEMA_V20_SQL: &str = r#"
+INSERT OR IGNORE INTO tax_classes (code, name, rate, kind, reduced, sort_order) VALUES
+  ('BD10',  '貸倒れ10%',    10, 'out_of_scope', 0, 110),
+  ('BD08R', '貸倒れ8%(軽)',  8, 'out_of_scope', 1, 112);
+
+ALTER TABLE fixed_assets ADD COLUMN disposal_cost INTEGER DEFAULT 0;
+ALTER TABLE fixed_assets ADD COLUMN disposal_private_taxable INTEGER DEFAULT 0;
+ALTER TABLE fixed_assets ADD COLUMN disposal_buyer TEXT;
+
+ALTER TABLE tax_returns ADD COLUMN specific_relative_deduction INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN disability_deduction INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN single_parent_deduction INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN donation_deduction INTEGER DEFAULT 0;
+ALTER TABLE tax_returns ADD COLUMN deduction_detail TEXT;
+ALTER TABLE tax_returns ADD COLUMN loss_carryback INTEGER DEFAULT 0;
+"#;
+
