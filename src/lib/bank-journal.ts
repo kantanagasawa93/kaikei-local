@@ -11,6 +11,10 @@
  * 取り込みの記録 (Round 41): 取り込んだ CSV ごとに bank_statement_imports に 1 行を残し、入れた明細に import_id を付ける。
  * 読み方が違っていた・口座を選びまちがえた時に、その取り込みで入った明細だけを取り消せる (undoStatementImport)。
  * 取り消すのは、まだ何もしていない明細だけ (仕訳にした・領収書に結び付けた明細は残す)。
+ *
+ * 明細を消す (Round 42): 1 件ずつ (deleteStatementRows)・取り込みの記録が無い明細をまとめて (deleteUnrecordedStatementRows)。
+ * どちらも、消す前の値を取り消しの履歴 (undo-stack) に積み、「削除を取り消す」(undoStatementDelete) で戻せる。
+ * 取り込みの取り消し (undoStatementImport) も同じ処理を通る。
  */
 
 import { db } from "@/lib/localDb";
@@ -26,6 +30,7 @@ import {
   type FixedAssetInput,
 } from "@/lib/fixed-assets";
 import { defaultTaxCodeForAccountCode, extractTaxFromIncluded } from "@/lib/tax-classes";
+import { dropUndo, peekUndo, pushUndo } from "@/lib/undo-stack";
 import type { ParsedTransaction } from "@/lib/csv-import";
 import type { AutoRule, BankAccount, BankTransaction, FixedAsset } from "@/types";
 
@@ -276,32 +281,281 @@ export async function loadStatementImports(bankAccountId: string): Promise<State
 /**
  * 取り込みを取り消す: その取り込みで入った明細のうち、まだ何もしていないもの (未処理・除外) を消す。
  * 仕訳にした・領収書に結び付けた明細は残す (kept)。全部を消せた時は、取り込みの記録も消す。
- * 同じ CSV をもう一度取り込めば、消した明細は戻る。
+ * 同じ CSV をもう一度取り込めば、消した明細は戻る (「削除を取り消す」でも戻せる)。
  */
 export async function undoStatementImport(importId: string): Promise<{ removed: number; kept: number }> {
+  const { data, error } = await db.from("bank_transactions").select("*").eq("import_id", importId);
+  if (error) throw error;
+  return removeStatementRows((data as StoredStatementRow[] | null) ?? []);
+}
+
+// ---------------------------------------------------------------------------
+// 明細を消す・消したのを取り消す
+// ---------------------------------------------------------------------------
+
+/** DB の明細 1 行 */
+type StoredStatementRow = BankTransaction;
+
+/** 消した明細を戻すための控え (消す前の値) */
+interface DeletedStatementRow {
+  id: string;
+  bank_account_id: string;
+  date: string;
+  description: string;
+  amount: number;
+  balance_after: number | null;
+  category: string | null;
+  is_income: boolean | number;
+  status: "unmatched" | "ignored";
+  import_id: string | null;
+  created_at: string | null;
+}
+
+/** 取り消しの履歴の 1 回分 */
+export interface StatementDeleteUndo {
+  /** 消した時刻 (UTC・SQLite の datetime('now') と同じ書き方)。これより後に入った同じ明細は、取り込み直したものとして数える */
+  deletedAt: string;
+  rows: DeletedStatementRow[];
+  /** 明細が 1 件も残らなくなるので、一緒に消した取り込みの記録 */
+  imports: StatementImport[];
+}
+
+/** 取り消しの履歴を持つ app_settings のキー */
+export const STATEMENT_DELETE_UNDO_KEY = "statement_delete_undo";
+
+const sqliteNow = () => new Date().toISOString().slice(0, 19).replace("T", " ");
+
+/**
+ * 明細を消す: まだ何もしていない明細 (未処理・除外) だけ。仕訳にした・領収書に結び付けた明細は消さない (kept)。
+ * 消す前の値を取り消しの履歴に積む (undoStatementDelete で戻せる)。
+ * 取り込みで入った明細が 1 件も残らなくなる時は、その取り込みの記録も消す
+ * (明細の無い記録が、カードの請求額と引き落としの突き合わせに使われ続けないように)。
+ */
+async function removeStatementRows(rows: readonly StoredStatementRow[]): Promise<{ removed: number; kept: number }> {
+  const removable = rows.filter((t) => !isHandledTx(t));
+  const kept = rows.length - removable.length;
+  if (removable.length === 0) return { removed: 0, kept };
+
+  // 取り込みの記録のうち、この削除で明細が残らなくなるもの
+  const removingByImport = new Map<string, number>();
+  for (const r of removable) {
+    if (r.import_id) removingByImport.set(r.import_id, (removingByImport.get(r.import_id) ?? 0) + 1);
+  }
+  const emptied: StatementImport[] = [];
+  const importIds = [...removingByImport.keys()];
+  for (let i = 0; i < importIds.length; i += 200) {
+    const chunk = importIds.slice(i, i + 200);
+    const { data: siblings, error: siblingsError } = await db.from("bank_transactions").select("id, import_id").in("import_id", chunk);
+    if (siblingsError) throw siblingsError;
+    const totals = new Map<string, number>();
+    for (const s of (siblings as { import_id: string | null }[] | null) ?? []) {
+      if (s.import_id) totals.set(s.import_id, (totals.get(s.import_id) ?? 0) + 1);
+    }
+    const emptyIds = chunk.filter((id) => (totals.get(id) ?? 0) <= (removingByImport.get(id) ?? 0));
+    if (emptyIds.length === 0) continue;
+    const { data: records, error: recordsError } = await db.from("bank_statement_imports").select("*").in("id", emptyIds);
+    if (recordsError) throw recordsError;
+    emptied.push(...((records as StatementImport[] | null) ?? []));
+  }
+
+  const entry: StatementDeleteUndo = {
+    deletedAt: sqliteNow(),
+    rows: removable.map((r) => ({
+      id: r.id,
+      bank_account_id: r.bank_account_id,
+      date: r.date,
+      description: r.description,
+      amount: Number(r.amount),
+      balance_after: r.balance_after === null || r.balance_after === undefined ? null : Number(r.balance_after),
+      category: r.category ?? null,
+      is_income: Boolean(r.is_income),
+      status: r.status === "ignored" ? "ignored" : "unmatched",
+      import_id: r.import_id ?? null,
+      created_at: r.created_at ?? null,
+    })),
+    imports: emptied,
+  };
+  const undoId = await pushUndo(STATEMENT_DELETE_UNDO_KEY, entry);
+  try {
+    for (let i = 0; i < removable.length; i += 200) {
+      const ids = removable.slice(i, i + 200).map((r) => r.id);
+      // 選んだ後に仕訳にされた明細は消さない (status を条件に付ける)
+      const { error: deleteError } = await db.from("bank_transactions").delete().in("id", ids).neq("status", "matched");
+      if (deleteError) throw deleteError;
+    }
+    for (let i = 0; i < emptied.length; i += 200) {
+      const { error: recordError } = await db
+        .from("bank_statement_imports")
+        .delete()
+        .in(
+          "id",
+          emptied.slice(i, i + 200).map((m) => m.id),
+        );
+      if (recordError) throw recordError;
+    }
+  } catch (e) {
+    // 途中まで消えた分を、控えから戻す。戻せた時だけ履歴から外す (戻せなかった時は「削除を取り消す」で戻せるように残す)
+    try {
+      await restoreDeletedStatements(entry);
+      await dropUndo(STATEMENT_DELETE_UNDO_KEY, undoId);
+    } catch (restoreError) {
+      console.warn("[bank-journal] 消しかけた明細を戻せませんでした (取り消しの履歴に残しています):", restoreError);
+    }
+    throw new Error(`明細を消せませんでした: ${(e as Error)?.message ?? e}`);
+  }
+  return { removed: removable.length, kept };
+}
+
+/** 明細を選んで消す (1 件ずつ消す時もこれ)。仕訳にした・領収書に結び付けた明細は消さない */
+export async function deleteStatementRows(ids: readonly string[]): Promise<{ removed: number; kept: number }> {
+  const unique = [...new Set(ids)];
+  const rows: StoredStatementRow[] = [];
+  for (let i = 0; i < unique.length; i += 200) {
+    const { data, error } = await db
+      .from("bank_transactions")
+      .select("*")
+      .in("id", unique.slice(i, i + 200));
+    if (error) throw error;
+    rows.push(...((data as StoredStatementRow[] | null) ?? []));
+  }
+  return removeStatementRows(rows);
+}
+
+/**
+ * 取り込みの記録が無い明細 (記録を残すようになる前の版で取り込んだもの) の数。
+ * removable: そのうち、まだ何もしていない (消せる) 明細
+ */
+export async function countUnrecordedStatementRows(bankAccountId: string): Promise<{ total: number; removable: number }> {
   const { data, error } = await db
     .from("bank_transactions")
     .select("id, import_id, status, journal_id")
-    .eq("import_id", importId);
+    .eq("bank_account_id", bankAccountId)
+    .eq("import_id", null);
   if (error) throw error;
   const rows = (data as ImportedTxState[] | null) ?? [];
-  const removable = rows.filter((t) => !isHandledTx(t)).map((t) => t.id);
-  let removed = 0;
-  for (let i = 0; i < removable.length; i += 200) {
-    const ids = removable.slice(i, i + 200);
-    // 選んだ後に仕訳にされた明細は消さない (status を条件に付ける)
-    const { error: deleteError } = await db.from("bank_transactions").delete().in("id", ids).neq("status", "matched");
-    if (deleteError) {
-      throw new Error(`${removed} 件まで取り消したところで失敗しました: ${(deleteError as Error).message ?? deleteError}`);
+  return { total: rows.length, removable: rows.filter((t) => !isHandledTx(t)).length };
+}
+
+/**
+ * 取り込みの記録が無い明細のうち、まだ何もしていないものを、まとめて消す
+ * (前の版で読み違えた CSV を、取り込み直す時に使う)。仕訳にした・領収書に結び付けた明細は残す
+ */
+export async function deleteUnrecordedStatementRows(bankAccountId: string): Promise<{ removed: number; kept: number }> {
+  const { data, error } = await db
+    .from("bank_transactions")
+    .select("*")
+    .eq("bank_account_id", bankAccountId)
+    .eq("import_id", null);
+  if (error) throw error;
+  return removeStatementRows((data as StoredStatementRow[] | null) ?? []);
+}
+
+/**
+ * 控えから明細を戻す。
+ *   - 消した時の id のまま入れる (まだ残っている id は入れない)
+ *   - 消した後に入った同じ明細 (同じ CSV を取り込み直した) がある時は、その分を戻さない (二重にしない)
+ *   - 一緒に消した取り込みの記録も戻す。記録がもう無い明細は、記録なしで戻す
+ *   - 口座ごと削除されている明細は戻さない (skipped に数える)
+ */
+async function restoreDeletedStatements(entry: StatementDeleteUndo): Promise<{ restored: number; skipped: number }> {
+  if (entry.rows.length === 0) return { restored: 0, skipped: 0 };
+  const accountIds = [...new Set(entry.rows.map((r) => r.bank_account_id))];
+  const { data: accounts, error: accountsError } = await db.from("bank_accounts").select("id").in("id", accountIds);
+  if (accountsError) throw accountsError;
+  const liveAccounts = new Set(((accounts as { id: string }[] | null) ?? []).map((a) => a.id));
+  const targets = entry.rows.filter((r) => liveAccounts.has(r.bank_account_id));
+  if (targets.length === 0) return { restored: 0, skipped: entry.rows.length };
+
+  // 取り込みの記録を先に戻す (明細の import_id が指す)
+  const wantedImports = [...new Set(targets.map((r) => r.import_id).filter((id): id is string => !!id))];
+  const liveImports = new Set<string>();
+  for (let i = 0; i < wantedImports.length; i += 200) {
+    const { data, error } = await db
+      .from("bank_statement_imports")
+      .select("id")
+      .in("id", wantedImports.slice(i, i + 200));
+    if (error) throw error;
+    for (const m of (data as { id: string }[] | null) ?? []) liveImports.add(m.id);
+  }
+  for (const m of entry.imports) {
+    if (liveImports.has(m.id) || !liveAccounts.has(m.bank_account_id) || !wantedImports.includes(m.id)) continue;
+    const { error } = await db.from("bank_statement_imports").insert({ ...m });
+    if (error) throw error;
+    liveImports.add(m.id);
+  }
+
+  let restored = 0;
+  for (const accountId of accountIds) {
+    const mine = targets.filter((r) => r.bank_account_id === accountId);
+    if (mine.length === 0) continue;
+    const dates = mine.map((r) => r.date).sort();
+    const { data, error } = await db
+      .from("bank_transactions")
+      .select("id, date, description, amount, is_income, balance_after, created_at")
+      .eq("bank_account_id", accountId)
+      .gte("date", dates[0])
+      .lte("date", dates[dates.length - 1]);
+    if (error) throw error;
+    const current = (data as (ExistingStatementRow & { id: string; created_at: string | null })[] | null) ?? [];
+    const currentIds = new Set(current.map((c) => c.id));
+    const candidates = mine
+      .filter((r) => !currentIds.has(r.id))
+      .map((r) => ({
+        ...r,
+        is_income: Boolean(r.is_income),
+        suggested_account_code: null,
+        suggested_account_name: r.category,
+      }));
+    // 消した後に入った明細とだけ比べる (前からある同じ日・同じ金額の明細は、別の明細)
+    const addedLater = current.filter((c) => !!c.created_at && c.created_at > entry.deletedAt);
+    const fresh = matchStatementRows(candidates, addedLater).fresh;
+    for (let i = 0; i < fresh.length; i += 200) {
+      const batch = fresh.slice(i, i + 200).map((r) => ({
+        id: r.id,
+        bank_account_id: r.bank_account_id,
+        date: r.date,
+        description: r.description,
+        amount: r.amount,
+        balance_after: r.balance_after,
+        is_income: r.is_income,
+        category: r.category,
+        status: r.status,
+        import_id: r.import_id && liveImports.has(r.import_id) ? r.import_id : null,
+        ...(r.created_at ? { created_at: r.created_at } : {}),
+      }));
+      const { error: insertError } = await db.from("bank_transactions").insert(batch);
+      if (insertError) throw insertError;
+      restored += batch.length;
     }
-    removed += ids.length;
   }
-  const kept = rows.length - removable.length;
-  if (kept === 0) {
-    const { error: recordError } = await db.from("bank_statement_imports").delete().eq("id", importId);
-    if (recordError) throw recordError;
+  return { restored, skipped: entry.rows.length - restored };
+}
+
+/** 直前の削除 (「削除を取り消す」で戻るもの)。無ければ null */
+export async function peekStatementDelete(): Promise<{ count: number; bankAccountIds: string[]; older: number } | null> {
+  const top = await peekUndo<StatementDeleteUndo>(STATEMENT_DELETE_UNDO_KEY);
+  if (!top || !Array.isArray(top.entry.rows)) return null;
+  return {
+    count: top.entry.rows.length,
+    bankAccountIds: [...new Set(top.entry.rows.map((r) => r.bank_account_id))],
+    older: top.older,
+  };
+}
+
+/**
+ * 直前の削除を取り消す (新しい方から 1 回ずつ)。
+ * skipped: 戻さなかった明細 (消した後で同じ CSV を取り込み直してあった・すでに戻っていた)
+ */
+export async function undoStatementDelete(): Promise<{ restored: number; skipped: number } | null> {
+  const top = await peekUndo<StatementDeleteUndo>(STATEMENT_DELETE_UNDO_KEY);
+  if (!top) return null;
+  if (!Array.isArray(top.entry.rows) || !Array.isArray(top.entry.imports)) {
+    await dropUndo(STATEMENT_DELETE_UNDO_KEY, top.undoId);
+    return { restored: 0, skipped: 0 };
   }
-  return { removed, kept };
+  const result = await restoreDeletedStatements(top.entry);
+  await dropUndo(STATEMENT_DELETE_UNDO_KEY, top.undoId);
+  return result;
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@
 import { PDFDocument, rgb } from "pdf-lib";
 import type { TaxReturn, TaxReturnExpense } from "@/types";
 import { embedJapaneseFonts } from "@/lib/pdf-fonts";
+import { parseSeparateDetail } from "@/lib/separate-transfer";
 
 export async function exportTaxReturnPdf(
   taxReturn: TaxReturn,
@@ -77,8 +78,21 @@ export async function exportTaxReturnPdf(
       ["Pension income (miscellaneous)", pensionIncome],
     );
   }
-  if (taxReturn.total_income != null && (salaryRevenue > 0 || pensionRevenue > 0 || taxReturn.income_total < 0)) {
+  // 土地・建物の譲渡 (分離課税)。益がある年だけ (全体で損の年は、申告書に入れない)。
+  // 合計所得金額には、特別控除を差し引く前の益が入る
+  const separate = parseSeparateDetail(taxReturn.separate_detail);
+  const separateResult = separate.tax ? separate.result : null;
+  if (separateResult) {
+    rows1.push(["Real estate gains (separate, before deduction)", separateResult.net]);
+  }
+  if (
+    taxReturn.total_income != null &&
+    (salaryRevenue > 0 || pensionRevenue > 0 || taxReturn.income_total < 0 || separateResult)
+  ) {
     rows1.push(["Total income", taxReturn.total_income]);
+  }
+  if (separateResult && separateResult.specialTotal > 0) {
+    rows1.push(["Special deduction for real estate gains", -separateResult.specialTotal]);
   }
   if ((taxReturn.loss_carryforward_used ?? 0) > 0) {
     rows1.push(["Net loss carried from prior years", -(taxReturn.loss_carryforward_used ?? 0)]);
@@ -133,9 +147,20 @@ export async function exportTaxReturnPdf(
   // 税額
   drawText("3. Tax calculation", 40, { size: 13, bold: true });
   y -= 18;
+  const separateTax = Math.max(0, taxReturn.separate_tax ?? 0);
   const rows3: [string, number][] = [
-    ["Taxable income", taxReturn.taxable_income],
-    ["Income tax", taxReturn.income_tax],
+    // 土地・建物を売った年は、総合課税と分離課税の税額を分けて出す
+    ...(separateResult
+      ? ([
+          ["Taxable income (general)", taxReturn.taxable_income],
+          ["Income tax (general)", taxReturn.income_tax - separateTax],
+          ["Income tax on real estate gains (separate)", separateTax],
+          ["Income tax total", taxReturn.income_tax],
+        ] as [string, number][])
+      : ([
+          ["Taxable income", taxReturn.taxable_income],
+          ["Income tax", taxReturn.income_tax],
+        ] as [string, number][])),
     ...((taxReturn.housing_loan_credit ?? 0) > 0
       ? ([["Housing loan credit", -(taxReturn.housing_loan_credit ?? 0)]] as [string, number][])
       : []),

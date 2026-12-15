@@ -10,7 +10,7 @@
  * (帳票間チェック: 付表 5-3 ⑦C〜⑫C の「千円未満四捨五入後の千円単位の値」と照合される)。売上割合は付表 5-3 と同じ値。
  *
  * 出していないもの:
- *   - 貸倒回収に係る消費税額 (第一表 ③)・返還等対価に係る税額 (⑤)・基準期間の課税売上高 (⑯)・付記事項・還付口座
+ *   - 貸倒回収に係る消費税額 (第一表 ③)・返還等対価に係る税額 (⑤)・基準期間の課税売上高 (⑯)・付記事項
  */
 
 import type { EtaxContext, XtxDocument } from "./types";
@@ -24,6 +24,7 @@ import {
   type ShohiCommonData,
   type ShohiTags,
   buildShohiHeader1,
+  shohiHasRefund,
   buildShohiLocal,
   buildShohiPage2,
   buildShohiTax,
@@ -91,7 +92,7 @@ export function buildSHA020Part(ctx: EtaxContext, d: ConsumptionTaxSimplifiedDat
       ? [...d.jigyo_uriage].sort((a, b) => a.kubun - b.kubun)
       : [{ kubun: d.jigyo_kubun, ratio: "100.0" }];
   const page1: XmlNode[] = [
-    buildShohiHeader1(ctx, TAGS),
+    buildShohiHeader1(ctx, TAGS, { refund: shohiHasRefund(d) }),
     buildShohiTax(d, TAGS, { tail: [yen("ABI00170", d.kazei_uriage)] }),
     buildShohiLocal(d, TAGS),
     elc("ABL00000", [
@@ -132,6 +133,8 @@ export function buildConsumptionTaxSimplifiedXtx(ctx: EtaxContext, data: Consump
     itSection: buildItSection(ctx, {
       procedureCode,
       kazeiKikan: { from: data.kazei_from, to: data.kazei_to },
+      // 還付先の口座は、税金が戻る申告の時だけ出す
+      refundAccount: shohiHasRefund(data),
     }),
     // RSH0030 の帳票の並び: SHA020 → SHB047 (付表 4-3) → SHB067 (付表 5-3)
     formParts: [

@@ -18,7 +18,10 @@
 --     (純損失の繰戻し還付) / 譲渡費用・家事の分・長い売った相手のある、手放した資産
 --   - 取り込みの記録 (長いファイル名・仕訳済みの明細が残る取り込み) / カードの請求額と同じ金額の引き落とし /
 --     摘要の文字で絞った家事按分 (長い文字) / 車の税金・保険 (車両費のほかの科目) / 残価設定ローンの車 /
---     2025 年に売った土地・建物 (分離課税の案内。2025 年分の消費税の課税売上・非課税売上にも入る)
+--     2025 年に売った土地・建物 (分離課税。長期の益が 2 つと、短期の損が 1 つ → 確定申告で損益の通算・特別控除・
+--     所在地を選ぶ。2025 年分の消費税の課税売上・非課税売上にも入る)
+--   - 取り込みの記録が無い明細 (前の版で取り込んだもの。まとめて消せる) / 別々の明細 2 回分を、まとめて 1 回で
+--     引き落とすカード (本会員の分と家族カードの分)
 -- 「帳簿の見直し → 取引先ごとの科目」は年で絞り込むので、2026 年を選んで見る。
 
 BEGIN;
@@ -338,6 +341,28 @@ INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, i
 UPDATE bank_transactions SET import_id = 'imp-card-old' WHERE id IN ('bt1', 'bt2', 'bt3', 'bt4', 'bt5', 'bt6');
 UPDATE bank_transactions SET import_id = 'imp-bank-1' WHERE id IN ('bt7', 'bt8', 'bt9', 'bt11', 'bt12', 'bt13');
 
+-- まとめた引き落とし・取り込みの記録が無い明細 (明細取込)。
+--   ba-card2: 本会員の分 (imp-card2-main・請求額 30,800 円) と家族カードの分 (imp-card2-family・6,600 円) が別々の CSV で、
+--     引き落としは 1 回 (bt25・37,400 円・2026-11-10)。どちらの請求額とも合わないが、2 回分を足した額と同じ
+--     → 銀行口座の明細に「明細 2 回分を足した額と同じ」の案内、カードの口座の取り込みの記録に、その引き落としが出る
+--   bt40・bt41: 取り込みの記録が無い明細 (記録を残すようになる前の版で取り込んだもの) → 「記録の無い明細をまとめて消す」
+INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES
+ ('ba-card2', '架空ファミリーカード (本会員と家族カード)', '架空ファイナンス株式会社', 'credit_card');
+INSERT INTO bank_statement_imports (id, bank_account_id, file_name, format_name, row_count, added_count, date_from, date_to,
+  total_out, total_in, statement_total, payment_date, created_at) VALUES
+ ('imp-card2-main', 'ba-card2', '架空ファミリーカード_本会員_2026年11月お支払い分.csv', '汎用 (列の名前から判別)', 2, 2, '2026-09-25', '2026-10-08',
+  30800, 0, 30800, '2026-11-10', '2026-11-01 01:00:00'),
+ ('imp-card2-family', 'ba-card2', '架空ファミリーカード_家族カード_2026年11月お支払い分.csv', '汎用 (列の名前から判別)', 1, 1, '2026-10-02', '2026-10-02',
+  6600, 0, 6600, '2026-11-10', '2026-11-01 01:05:00');
+INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, journal_id, status, import_id) VALUES
+ ('bt30', 'ba-card2', '2026-09-25', 'カクウシヨテン チヨダテン', 4400, 0, NULL, 'unmatched', 'imp-card2-main'),
+ ('bt31', 'ba-card2', '2026-10-08', 'カクウジムキ オンラインストア', 26400, 0, NULL, 'unmatched', 'imp-card2-main'),
+ ('bt32', 'ba-card2', '2026-10-02', 'カクウブングテン チヨダテン (カゾクカ-ド)', 6600, 0, NULL, 'unmatched', 'imp-card2-family'),
+ ('bt25', 'ba-bank', '2026-11-10', 'ｺｳｻﾞﾌﾘｶｴ ｶｸｳﾌｱｲﾅﾝｽ', 37400, 0, NULL, 'unmatched', 'imp-bank-1'),
+ ('bt40', 'ba-bank', '2026-08-03', 'ﾌﾘｺﾐﾃｽｳﾘﾖｳ', 440, 0, NULL, 'unmatched', NULL),
+ ('bt41', 'ba-bank', '2026-08-20', 'ｶｸｳｽｲﾄﾞｳｷﾖｸ', 3300, 0, NULL, 'unmatched', NULL);
+UPDATE bank_statement_imports SET row_count = 8, added_count = 8, total_out = 2891819 WHERE id = 'imp-bank-1';
+
 -- 摘要の文字で絞った家事按分・車の維持費 (家事按分)。fa1 (事業専用割合 80% の車) があるので、車の案内が出る。
 --   va1: 租税公課の自動車税 / va3: 損害保険料の自動車保険 → 「車両費のほかの科目に入っている、車の維持費らしい支払い」に出る
 --   va2 (個人事業税)・va4 (火災保険) は車の支払いではない → 出ない
@@ -367,7 +392,8 @@ INSERT INTO biz_allocations (id, account_code, account_name, business_ratio, fis
 -- 残価設定ローンの車 (固定資産台帳の「手放す → 返した」) と、2025 年に売った土地・建物 (確定申告の「土地・建物の譲渡」)。
 --   fa6: 2023-12 に残価設定ローンで買ったワゴン車 (持っている)。2026-01-01 の開始仕訳 (fj6) で、前の年までの残高と
 --     ローンの残り (長期借入金 1,800,000 円) を帳簿に入れてある → 「返した」を選ぶと、ローンの残高との見比べが出る
---   fa7・fa8: 2015 年に取得して 2025-08-31 に売った事務所の建物と土地 (台帳だけ。長期の分離課税 → 案内だけ)
+--   fa7・fa8: 2015 年に取得して 2025-08-31 に売った事務所の建物と土地 (台帳だけ。長期の分離課税)
+--   fa9: 2022 年に取得して 2025-11-20 に売った倉庫 (短期の分離課税・損 → 長期の益と通算する)
 INSERT INTO journals (id, date, description, receipt_id, is_adjustment) VALUES
  ('fj6', '2026-01-01', '開始仕訳 (架空: 残価設定ローンで買ったワゴン車と、ローンの残り)', NULL, 0);
 INSERT INTO journal_lines (id, journal_id, account_code, account_name, debit_amount, credit_amount, tax_code, tax_amount) VALUES
@@ -379,6 +405,8 @@ INSERT INTO fixed_assets (id, name, asset_account_code, acquisition_date, acquis
  ('fa7', '事務所の建物 (架空・木造)', '160', '2015-04-01', 12000000, 22, 'straight_line', 100, 'sold', '2025-08-31', 'sale', 9000000, 297000,
   '架空不動産 (架空県架空市千代田1-1-1)'),
  ('fa8', '事務所の土地 (架空)', '164', '2015-04-01', 8000000, NULL, 'none', 100, 'sold', '2025-08-31', 'sale', 10000000, 330000,
-  '架空不動産 (架空県架空市千代田1-1-1)');
+  '架空不動産 (架空県架空市千代田1-1-1)'),
+ ('fa9', '倉庫 (架空・軽量鉄骨。とても長い名前の例: 千代田第二倉庫 資材置場の建物)', '160', '2022-05-01', 3000000, 19, 'straight_line', 100, 'sold',
+  '2025-11-20', 'sale', 1500000, 55000, '架空商事');
 
 COMMIT;

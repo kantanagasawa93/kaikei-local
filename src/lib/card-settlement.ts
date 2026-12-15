@@ -172,21 +172,37 @@ export interface CardUsageRow {
  * 何と同じ金額だったか:
  *   statement_total — 取り込んだカードの明細の、今回の請求額
  *   import          — 取り込んだカードの明細 1 回分の、利用の合計 (利用 − 返金)
+ *   combined        — 同じ支払いの回の明細 2〜3 回分を足した額 (同じ会社のカード 2 枚・本会員と家族カードを、まとめて引き落とす時)
  *   period          — 締め日で区切った 1 か月の、利用の合計 (明細を月ごとに取り込んでいない時)
  */
-export type SettlementBasis = "statement_total" | "import" | "period";
+export type SettlementBasis = "statement_total" | "import" | "combined" | "period";
+
+/** まとめて引き落とされた明細の 1 回分 (basis = combined の時の内訳) */
+export interface SettlementEvidencePart {
+  cardAccountId: string;
+  cardAccountName: string;
+  importId: string;
+  from: string;
+  to: string;
+  count: number;
+  /** この明細の請求額 (分からない明細は、利用の合計) */
+  total: number;
+}
 
 /** 銀行口座からの出金が、カードの請求額と同じ金額だという根拠 */
 export interface SettlementEvidence {
+  /** combined の時は、内訳の最初の明細のカード */
   cardAccountId: string;
   cardAccountName: string;
   basis: SettlementBasis;
   importId: string | null;
-  /** 対象の利用の期間・件数・金額 */
+  /** 対象の利用の期間・件数・金額 (combined の時は、内訳を合わせたもの) */
   from: string;
   to: string;
   count: number;
   total: number;
+  /** combined の時: 足した明細 (2〜3 回分) */
+  parts?: SettlementEvidencePart[];
 }
 
 /**
@@ -209,6 +225,84 @@ export function matchStatementUnit(
   if (!(withdrawal.amount > 0) || !withinSettlementWindow(withdrawal.date, unit)) return null;
   if (unit.statementTotal !== null && unit.statementTotal === withdrawal.amount) return "statement_total";
   if (unit.netTotal === withdrawal.amount) return "import";
+  return null;
+}
+
+/** まとめて引き落とされる明細として足す額: 請求額が分かる明細は請求額、分からない明細は利用の合計 */
+const unitAmount = (unit: CardStatementUnit): number => unit.statementTotal ?? unit.netTotal;
+
+/**
+ * 2 つの明細が、同じ支払いの回のものでありうるか。
+ *   どちらも支払日が分かる: 支払日が 3 日以内
+ *   それ以外:               2 つの利用の期間を合わせても 31 日に収まる (1 回の締めの期間に入りうる)。
+ *                           同じカードの続きの月 (3 月分と 4 月分) は、合わせると 2 か月になるので足さない
+ */
+function sameSettlementCycle(a: CardStatementUnit, b: CardStatementUnit): boolean {
+  if (a.paymentDate && b.paymentDate) return Math.abs(dayDiff(a.paymentDate, b.paymentDate)) <= 3;
+  const from = a.dateFrom < b.dateFrom ? a.dateFrom : b.dateFrom;
+  const to = a.dateTo > b.dateTo ? a.dateTo : b.dateTo;
+  return dayDiff(to, from) <= 31;
+}
+
+/** まとめて引き落とす明細の数の上限 (これより多い組は探さない) */
+const COMBINED_UNITS_MAX = 3;
+
+/**
+ * 出金が、同じ支払いの回の明細 2〜3 回分を足した額と同じか (純関数)。
+ * 同じ会社のカードを 2 枚持っている・本会員と家族カードの明細が別、のように、明細は別々で引き落としが 1 回の時。
+ * 少ない組から探し、同じ数の組が 2 つ以上あって決められない時は、根拠にしない
+ */
+export function findCombinedEvidence(
+  withdrawal: { date: string; amount: number },
+  units: readonly CardStatementUnit[],
+): SettlementEvidence | null {
+  if (!(withdrawal.amount > 0)) return null;
+  const candidates = units.filter(
+    (u) => unitAmount(u) > 0 && unitAmount(u) < withdrawal.amount && withinSettlementWindow(withdrawal.date, u),
+  );
+  if (candidates.length < 2) return null;
+  for (let size = 2; size <= Math.min(COMBINED_UNITS_MAX, candidates.length); size++) {
+    const found: CardStatementUnit[][] = [];
+    const pick = (start: number, chosen: CardStatementUnit[], sum: number) => {
+      if (found.length > 1) return;
+      if (chosen.length === size) {
+        if (sum === withdrawal.amount) found.push([...chosen]);
+        return;
+      }
+      for (let i = start; i < candidates.length; i++) {
+        const u = candidates[i];
+        if (sum + unitAmount(u) > withdrawal.amount) continue;
+        if (!chosen.every((c) => sameSettlementCycle(c, u))) continue;
+        chosen.push(u);
+        pick(i + 1, chosen, sum + unitAmount(u));
+        chosen.pop();
+      }
+    };
+    pick(0, [], 0);
+    if (found.length > 1) return null;
+    if (found.length === 1) {
+      const parts = [...found[0]].sort((a, b) => a.dateFrom.localeCompare(b.dateFrom) || a.cardAccountName.localeCompare(b.cardAccountName));
+      return {
+        cardAccountId: parts[0].cardAccountId,
+        cardAccountName: parts[0].cardAccountName,
+        basis: "combined",
+        importId: null,
+        from: parts.reduce((m, u) => (u.dateFrom < m ? u.dateFrom : m), parts[0].dateFrom),
+        to: parts.reduce((m, u) => (u.dateTo > m ? u.dateTo : m), parts[0].dateTo),
+        count: parts.reduce((s, u) => s + u.count, 0),
+        total: withdrawal.amount,
+        parts: parts.map((u) => ({
+          cardAccountId: u.cardAccountId,
+          cardAccountName: u.cardAccountName,
+          importId: u.importId,
+          from: u.dateFrom,
+          to: u.dateTo,
+          count: u.count,
+          total: unitAmount(u),
+        })),
+      };
+    }
+  }
   return null;
 }
 
@@ -304,13 +398,38 @@ function periodEvidence(withdrawal: { date: string; amount: number }, usage: Car
 
 /**
  * 銀行口座からの出金と同じ金額の、カードの請求を探す (純関数)。
- * 取り込んだ明細の請求額 → 取り込んだ明細 1 回分の利用の合計 → 締め日で区切った 1 か月の利用の合計、の順に探す。
- * 同じ順位の明細が 2 つある時は、利用日が新しい方
+ * 取り込んだ明細の請求額 → 取り込んだ明細 1 回分の利用の合計 → 同じ支払いの回の明細 2〜3 回分を足した額 →
+ * 締め日で区切った 1 か月の利用の合計、の順に探す。同じ順位の明細が 2 つある時は、利用日が新しい方
  */
 export function findSettlementEvidence(
   withdrawal: { date: string; amount: number },
   units: readonly CardStatementUnit[],
   usage: ReadonlyMap<string, CardUsageIndex>,
+): SettlementEvidence | null {
+  return (
+    findSingleEvidence(withdrawal, units) ??
+    findCombinedEvidence(withdrawal, units) ??
+    findPeriodEvidence(withdrawal, usage)
+  );
+}
+
+/** 締め日で区切った 1 か月の利用の合計が、出金の額と同じカードを探す (純関数) */
+function findPeriodEvidence(
+  withdrawal: { date: string; amount: number },
+  usage: ReadonlyMap<string, CardUsageIndex>,
+): SettlementEvidence | null {
+  if (!(withdrawal.amount > 0)) return null;
+  for (const index of usage.values()) {
+    const found = periodEvidence(withdrawal, index);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** 取り込んだ明細 1 回分の請求額 (か利用の合計) と同じ金額の出金か (純関数) */
+function findSingleEvidence(
+  withdrawal: { date: string; amount: number },
+  units: readonly CardStatementUnit[],
 ): SettlementEvidence | null {
   if (!(withdrawal.amount > 0)) return null;
   let best: { unit: CardStatementUnit; basis: Exclude<SettlementBasis, "period"> } | null = null;
@@ -336,10 +455,6 @@ export function findSettlementEvidence(
       total: withdrawal.amount,
     };
   }
-  for (const index of usage.values()) {
-    const found = periodEvidence(withdrawal, index);
-    if (found) return found;
-  }
   return null;
 }
 
@@ -353,6 +468,12 @@ export function settlementEvidenceText(e: SettlementEvidence): string {
   }
   if (e.basis === "import") {
     return `カード「${e.cardAccountName}」の明細 (${period} の利用 ${e.count} 件) の合計 ${yenText(e.total)}と同じ金額です。`;
+  }
+  if (e.basis === "combined") {
+    const parts = (e.parts ?? []).map(
+      (p) => `「${p.cardAccountName}」の明細 (${p.from === p.to ? p.from : `${p.from}〜${p.to}`} の利用 ${p.count} 件) ${yenText(p.total)}`,
+    );
+    return `カードの明細 ${parts.length} 回分 (${parts.join(" + ")}) を足した額 ${yenText(e.total)}と同じ金額です (まとめて引き落とされた分)。`;
   }
   return `カード「${e.cardAccountName}」の ${period} の利用 ${e.count} 件の合計 ${yenText(e.total)}と同じ金額です。`;
 }
@@ -435,8 +556,23 @@ export async function loadSettlementEvidence(
     })),
   );
 
+  // 1 回分の明細とそのまま合う出金を先に決める。まとめた引き落としは、まだどの出金にも当たっていない明細だけで探す
+  // (それぞれ単独で引き落とされた 2 枚のカードの合計が、たまたま別の出金と同じ、を根拠にしない)
+  const usedUnits = new Set<string>();
+  const rest: typeof targets = [];
   for (const w of targets) {
-    const found = findSettlementEvidence({ date: w.date, amount: Number(w.amount) }, units, usage);
+    const single = findSingleEvidence({ date: w.date, amount: Number(w.amount) }, units);
+    if (single) {
+      out.set(w.id, single);
+      if (single.importId) usedUnits.add(single.importId);
+    } else {
+      rest.push(w);
+    }
+  }
+  const freeUnits = units.filter((u) => !usedUnits.has(u.importId));
+  for (const w of rest) {
+    const withdrawal = { date: w.date, amount: Number(w.amount) };
+    const found = findCombinedEvidence(withdrawal, freeUnits) ?? findPeriodEvidence(withdrawal, usage);
     if (found) out.set(w.id, found);
   }
   return out;
@@ -444,8 +580,11 @@ export async function loadSettlementEvidence(
 
 /** カードの明細の取り込み 1 回分と、銀行口座からの引き落としの突き合わせ */
 export interface ImportSettlement {
-  /** 請求額 (か利用の合計) と同じ金額の引き落とし。見つからなければ null */
-  match: { tx: BankTransaction; accountName: string; basis: Exclude<SettlementBasis, "period"> } | null;
+  /**
+   * 請求額 (か利用の合計) と同じ金額の引き落とし。見つからなければ null。
+   * basis = combined の時は、ほかの明細と足した額の引き落とし (others = 足した相手のカードの名前)
+   */
+  match: { tx: BankTransaction; accountName: string; basis: Exclude<SettlementBasis, "period">; others?: string[] } | null;
   /** 支払いがありうる期間に取り込んである、銀行口座からの出金の数 (0 なら、その期間の銀行の明細をまだ取り込んでいない) */
   withdrawalsInWindow: number;
 }
@@ -463,9 +602,8 @@ export async function loadImportSettlements(
   if (units.length === 0) return out;
   const { data: accountRows, error: accountsError } = await db.from("bank_accounts").select("id, name, account_type");
   if (accountsError) throw accountsError;
-  const banks = ((accountRows as Pick<BankAccount, "id" | "name" | "account_type">[] | null) ?? []).filter(
-    (a) => a.account_type !== "credit_card",
-  );
+  const accounts = (accountRows as Pick<BankAccount, "id" | "name" | "account_type">[] | null) ?? [];
+  const banks = accounts.filter((a) => a.account_type !== "credit_card");
   if (banks.length === 0) return out;
   const bankName = new Map(banks.map((a) => [a.id, a.name]));
 
@@ -500,6 +638,55 @@ export async function loadImportSettlements(
       }
     }
     out.set(unit.importId, { match, withdrawalsInWindow: inWindow });
+  }
+
+  // 1 回分では合わない明細: ほかの明細 (ほかのカード・同じカードの別の CSV) と足した額の引き落としを探す
+  const unmatched = units.filter((u) => out.get(u.importId)?.match === null && (out.get(u.importId)?.withdrawalsInWindow ?? 0) > 0);
+  if (unmatched.length === 0) return out;
+  const cardName = new Map(accounts.filter((a) => a.account_type === "credit_card").map((a) => [a.id, a.name]));
+  const ownIds = new Set(units.map((u) => u.importId));
+  const otherRecords = await selectIn<ImportRecord>(
+    "bank_statement_imports",
+    "id, bank_account_id, date_from, date_to, row_count, total_out, total_in, statement_total, payment_date",
+    "bank_account_id",
+    [...cardName.keys()],
+  );
+  const allUnits = [
+    ...units,
+    ...otherRecords
+      .filter((m) => !ownIds.has(m.id))
+      .map((m) => unitOf(m, cardName.get(m.bank_account_id) ?? ""))
+      .filter((u): u is CardStatementUnit => u !== null),
+  ];
+  const candidates = withdrawals.filter((t) => !cannotBeCardSettlementText(t.description ?? ""));
+  // そのまま 1 回分と合う出金・明細は、足す組には使わない
+  const usedUnits = new Set<string>();
+  const usedWithdrawals = new Set<string>();
+  for (const t of candidates) {
+    const single = findSingleEvidence({ date: t.date, amount: Number(t.amount) }, allUnits);
+    if (single?.importId) {
+      usedUnits.add(single.importId);
+      usedWithdrawals.add(t.id);
+    }
+  }
+  const freeUnits = allUnits.filter((u) => !usedUnits.has(u.importId));
+  for (const t of candidates) {
+    if (usedWithdrawals.has(t.id)) continue;
+    const combined = findCombinedEvidence({ date: t.date, amount: Number(t.amount) }, freeUnits);
+    if (!combined?.parts) continue;
+    for (const part of combined.parts) {
+      const current = out.get(part.importId);
+      if (!current || current.match) continue;
+      out.set(part.importId, {
+        ...current,
+        match: {
+          tx: t,
+          accountName: bankName.get(t.bank_account_id) ?? "",
+          basis: "combined",
+          others: combined.parts.filter((p) => p.importId !== part.importId).map((p) => p.cardAccountName),
+        },
+      });
+    }
   }
   return out;
 }

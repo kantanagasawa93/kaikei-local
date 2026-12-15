@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { installTestDb, type TestDb } from "@/test-stubs/test-db";
 import {
   cannotBeCardSettlementText,
+  findCombinedEvidence,
   findSettlementEvidence,
   findSettlementsBookedAsExpense,
   indexCardUsage,
@@ -326,8 +327,100 @@ describe("金額で突き合わせる (カードの請求額 ↔ 銀行口座か
     });
   });
 
+  describe("まとめて引き落とされた明細 (同じ会社のカード 2 枚・本会員と家族カード)", () => {
+    const second = (over: Partial<CardStatementUnit> = {}) =>
+      unit({ importId: "b", cardAccountId: "card2", cardAccountName: "もう 1 枚のカード", dateFrom: "2026-03-02", dateTo: "2026-03-30", count: 5, netTotal: 12_500, ...over });
+
+    it("同じ支払いの回の明細 2 回分を足した額と同じ出金", () => {
+      const a = unit({ importId: "a", netTotal: 30_000 });
+      const b = second();
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 42_500 }, [a, b])).toEqual({
+        cardAccountId: "card",
+        cardAccountName: "事業用カード",
+        basis: "combined",
+        importId: null,
+        from: "2026-03-01",
+        to: "2026-03-31",
+        count: 17,
+        total: 42_500,
+        parts: [
+          { cardAccountId: "card", cardAccountName: "事業用カード", importId: "a", from: "2026-03-01", to: "2026-03-31", count: 12, total: 30_000 },
+          { cardAccountId: "card2", cardAccountName: "もう 1 枚のカード", importId: "b", from: "2026-03-02", to: "2026-03-30", count: 5, total: 12_500 },
+        ],
+      });
+      // 1 回分とそのまま合う出金は、そちらが先
+      expect(findSettlementEvidence({ date: "2026-04-27", amount: 30_000 }, [a, b], none)).toMatchObject({ basis: "import", importId: "a" });
+      expect(findSettlementEvidence({ date: "2026-04-27", amount: 42_500 }, [a, b], none)).toMatchObject({ basis: "combined" });
+      // 足しても合わない・明細が 1 回分しか無い
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 42_501 }, [a, b])).toBeNull();
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 42_500 }, [a])).toBeNull();
+      // 利用が 0 円・返金だけの明細は足さない
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 30_000 }, [a, second({ netTotal: 0 })])).toBeNull();
+    });
+
+    it("同じカードの続きの月 (3 月分と 4 月分) は、足さない (支払いの回が違う)", () => {
+      const march = unit({ importId: "mar", netTotal: 30_000 });
+      const april = unit({ importId: "apr", dateFrom: "2026-04-01", dateTo: "2026-04-30", netTotal: 12_500 });
+      expect(findCombinedEvidence({ date: "2026-05-27", amount: 42_500 }, [march, april])).toBeNull();
+    });
+
+    it("請求額・支払日が分かる明細は、請求額を足す。支払日が違う明細は足さない", () => {
+      const p1 = unit({ importId: "p1", netTotal: 100_000, statementTotal: 20_000, paymentDate: "2026-04-27" });
+      const p2 = second({ importId: "p2", dateFrom: "2026-02-16", dateTo: "2026-03-15", count: 12, netTotal: 15_000, statementTotal: 15_000, paymentDate: "2026-04-27" });
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 35_000 }, [p1, p2])).toMatchObject({
+        cardAccountId: "card2",
+        from: "2026-02-16",
+        to: "2026-03-31",
+        count: 24,
+        parts: [
+          { importId: "p2", total: 15_000 },
+          { importId: "p1", total: 20_000 },
+        ],
+      });
+      const other = { ...p2, paymentDate: "2026-04-10" };
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 35_000 }, [p1, other])).toBeNull();
+      expect(findCombinedEvidence({ date: "2026-04-10", amount: 35_000 }, [p1, other])).toBeNull();
+      // 片方だけ支払日が分かる時は、利用の期間が 1 回の締めに収まるかで見る
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 32_500 }, [p1, second()])).toMatchObject({ count: 17, total: 32_500 });
+    });
+
+    it("3 回分まで足す。同じ数の組が 2 つあって決められない時は、根拠にしない", () => {
+      const a = unit({ importId: "a", netTotal: 10_000 });
+      const b = second({ importId: "b", netTotal: 7_000 });
+      const c = second({ importId: "c", cardAccountId: "card3", cardAccountName: "3 枚目のカード", netTotal: 5_500 });
+      expect(
+        findCombinedEvidence({ date: "2026-04-27", amount: 22_500 }, [a, b, c])
+          ?.parts?.map((p) => p.importId)
+          .sort(),
+      ).toEqual(["a", "b", "c"]);
+      const d = second({ importId: "d", cardAccountId: "card4", cardAccountName: "4 枚目のカード", netTotal: 1_000 });
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 23_500 }, [a, b, c, d])).toBeNull(); // 4 回分は探さない
+      // 10,000 + 20,000 が 2 通り
+      const x = unit({ importId: "x", netTotal: 10_000 });
+      const y = second({ importId: "y", netTotal: 10_000 });
+      const z = second({ importId: "z", cardAccountId: "card3", cardAccountName: "3 枚目のカード", netTotal: 20_000 });
+      expect(findCombinedEvidence({ date: "2026-04-27", amount: 30_000 }, [x, y, z])).toBeNull();
+    });
+  });
+
   it("根拠の文", () => {
     const base = { cardAccountId: "card", cardAccountName: "事業用カード", importId: "i", from: "2026-03-01", to: "2026-03-31", count: 12, total: 52_300 };
+    expect(
+      settlementEvidenceText({
+        ...base,
+        basis: "combined",
+        importId: null,
+        count: 17,
+        total: 42_500,
+        parts: [
+          { cardAccountId: "card", cardAccountName: "事業用カード", importId: "a", from: "2026-03-01", to: "2026-03-31", count: 12, total: 30_000 },
+          { cardAccountId: "card2", cardAccountName: "もう 1 枚のカード", importId: "b", from: "2026-03-30", to: "2026-03-30", count: 5, total: 12_500 },
+        ],
+      }),
+    ).toBe(
+      "カードの明細 2 回分 (「事業用カード」の明細 (2026-03-01〜2026-03-31 の利用 12 件) 30,000 円 + " +
+        "「もう 1 枚のカード」の明細 (2026-03-30 の利用 5 件) 12,500 円) を足した額 42,500 円と同じ金額です (まとめて引き落とされた分)。",
+    );
     expect(settlementEvidenceText({ ...base, basis: "statement_total" })).toBe(
       "カード「事業用カード」の明細 (2026-03-01〜2026-03-31 の利用 12 件) の今回の請求額 52,300 円と同じ金額です。",
     );
@@ -432,6 +525,57 @@ describe("金額で突き合わせる (DB)", () => {
     expect(result.get(april.importId!)).toEqual({ match: null, withdrawalsInWindow: 3 });
     // 5 月分: 支払日の前後の銀行の明細を、まだ取り込んでいない
     expect(result.get(may.importId!)).toEqual({ match: null, withdrawalsInWindow: 0 });
+  });
+
+  it("カード 2 枚の明細をまとめた引き落とし: 足した額と同じ金額の出金を、銀行の側・カードの側の両方で見つける", async () => {
+    t.raw.exec("INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES ('card2', '家族カード', 'サンプルカード', 'credit_card')");
+    const main = await importBankTransactions("card", [parsed("2026-03-03", "架空の文具店", 12_000), parsed("2026-03-31", "架空の本屋", 8_800)]);
+    const family = await importBankTransactions("card2", [parsed("2026-03-05", "架空のクラウド", 3_300), parsed("2026-03-20", "架空の喫茶店", 5_500)]);
+    await importBankTransactions("bank", [
+      parsed("2026-04-27", "口座振替３ カクウフアイナンス", 29_600), // 20,800 + 8,800
+      parsed("2026-04-30", "電気料金", 7_700),
+    ]);
+    const evidence = await loadSettlementEvidence(bankRows());
+    expect(evidence.size).toBe(1);
+    const withdrawal = bankRows().find((r) => r.amount === 29_600)!;
+    expect(evidence.get(withdrawal.id)).toMatchObject({
+      basis: "combined",
+      importId: null,
+      from: "2026-03-03",
+      to: "2026-03-31",
+      count: 4,
+      total: 29_600,
+      parts: [
+        { cardAccountName: "事業用カード", importId: main.importId, total: 20_800 },
+        { cardAccountName: "家族カード", importId: family.importId, total: 8_800 },
+      ],
+    });
+    // カードの側から
+    const mainSide = await loadImportSettlements(await loadStatementImports("card"), "事業用カード");
+    expect(mainSide.get(main.importId!)).toMatchObject({
+      match: { accountName: "事業用口座", basis: "combined", others: ["家族カード"], tx: { id: withdrawal.id, amount: 29_600 } },
+    });
+    const familySide = await loadImportSettlements(await loadStatementImports("card2"), "家族カード");
+    expect(familySide.get(family.importId!)).toMatchObject({ match: { basis: "combined", others: ["事業用カード"], tx: { id: withdrawal.id } } });
+  });
+
+  it("それぞれ別に引き落とされた 2 枚のカードの合計と、たまたま同じ金額の出金は、根拠にしない", async () => {
+    t.raw.exec("INSERT INTO bank_accounts (id, name, bank_name, account_type) VALUES ('card2', '家族カード', 'サンプルカード', 'credit_card')");
+    const main = await importBankTransactions("card", [parsed("2026-03-03", "架空の文具店", 12_000), parsed("2026-03-31", "架空の本屋", 8_800)]);
+    await importBankTransactions("card2", [parsed("2026-03-05", "架空のクラウド", 3_300), parsed("2026-03-20", "架空の喫茶店", 5_500)]);
+    await importBankTransactions("bank", [
+      parsed("2026-04-27", "口座振替３ カクウフアイナンス", 20_800),
+      parsed("2026-04-27", "口座振替４ カクウフアイナンス", 8_800),
+      parsed("2026-04-28", "口座振替５ ベツノシハライ", 29_600),
+    ]);
+    const evidence = await loadSettlementEvidence(bankRows());
+    const amounts = new Map(bankRows().map((r) => [r.id, r.amount]));
+    expect([...evidence.entries()].map(([id, e]) => [amounts.get(id), e.basis]).sort()).toEqual([
+      [20_800, "import"],
+      [8_800, "import"],
+    ]);
+    const mainSide = await loadImportSettlements(await loadStatementImports("card"), "事業用カード");
+    expect(mainSide.get(main.importId!)).toMatchObject({ match: { basis: "import", tx: { amount: 20_800 } } });
   });
 
   it("銀行の口座が無い時は、何も返さない", async () => {

@@ -22,6 +22,7 @@ import type { EtaxContext } from "./types";
 import { type XmlNode, elc, ref } from "./xml-builder";
 import { itRef } from "./it-section";
 import { group, yen } from "./parts";
+import { refundAccountRef } from "./refund-account";
 
 /** 税率ごとの金額 (reduced = 軽減 8% → 国税 6.24% / standard = 10% → 国税 7.8%) */
 export interface ShohiRateAmounts {
@@ -119,8 +120,16 @@ function nameRefs(ctx: EtaxContext, p: string, yagoGroup: string, yago: string, 
   ];
 }
 
-/** 第一表の納税者等部 (AAI00000 / ABH00000) */
-export function buildShohiHeader1(ctx: EtaxContext, t: ShohiTags): XmlNode {
+/** 税金が戻る申告か (消費税及び地方消費税の合計税額がマイナス)。還付先の口座を出すかを、これで決める */
+export function shohiHasRefund(d: Pick<ShohiCommonData, "total_nofu">): boolean {
+  return d.total_nofu < 0;
+}
+
+/**
+ * 第一表の納税者等部 (AAI00000 / ABH00000)。
+ * refund: 税金が戻る申告の時は、「還付を受けようとする金融機関等」(…00190) から IT 部の口座を指す
+ */
+export function buildShohiHeader1(ctx: EtaxContext, t: ShohiTags, opts: { refund?: boolean } = {}): XmlNode {
   const p = t.header1;
   return elc(
     `${p}00000`,
@@ -132,6 +141,7 @@ export function buildShohiHeader1(ctx: EtaxContext, t: ShohiTags): XmlNode {
       ...nameRefs(ctx, p, "00050", "00070", "00090", "00100", "00110"),
       elc(`${p}00120`, [ref(`${p}00130`, "KAZEI_KIKAN_FROM"), ref(`${p}00140`, "KAZEI_KIKAN_TO")]),
       ref(`${p}00150`, "SHINKOKU_KBN"),
+      opts.refund ? refundAccountRef(ctx.taxpayer, `${p}00190`) : null,
     ].filter((n): n is XmlNode => !!n)
   );
 }

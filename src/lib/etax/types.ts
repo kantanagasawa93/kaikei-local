@@ -51,6 +51,27 @@ export type PostalCode = string;
  *
  * e-Tax の IT 部要素 (ZEIMUSHO / NOZEISHA_* / JIGYOSHO_*) に対応。
  */
+/**
+ * 還付される税金の受取口座 (本人名義)。税金が戻る申告書・請求書にだけ書く (refund-account.ts)。
+ * 種類の値は e-Tax の区分: bank_kind 1 銀行 / 2 金庫 / 3 組合 / 4 農協 / 5 漁協、
+ * branch_kind 1 本店 / 2 支店 / 3 本所 / 4 支所 / 5 出張所、deposit_kind 1 普通 / 2 当座 / 3 納税準備 / 4 通知 / 5 別段 / 6 貯蓄
+ */
+export interface RefundAccount {
+  /** bank = 銀行など / yucho = ゆうちょ銀行の貯金口座 (記号番号) */
+  kind: "bank" | "yucho";
+  bank_name?: string;
+  bank_kind?: "1" | "2" | "3" | "4" | "5";
+  branch_name?: string;
+  branch_kind?: "1" | "2" | "3" | "4" | "5";
+  deposit_kind?: "1" | "2" | "3" | "4" | "5" | "6";
+  /** 口座番号 (数字 10 桁まで) */
+  account_number?: string;
+  /** ゆうちょ銀行の記号 (5 桁) */
+  yucho_kigo?: string;
+  /** ゆうちょ銀行の番号 (8 桁まで) */
+  yucho_bango?: string;
+}
+
 export interface TaxpayerInfo {
   // 税務署
   zeimusho_cd: string; // 5桁税務署コード (例: "01101")
@@ -78,6 +99,9 @@ export interface TaxpayerInfo {
 
   // 利用者識別番号 (16桁)
   riyosha_shikibetsu_bango: string;
+
+  /** 還付される税金の受取口座 (任意。税金が戻る申告書・請求書にだけ書く) */
+  refund_account?: RefundAccount;
 }
 
 // ──────────────────────────────────────────────────────────

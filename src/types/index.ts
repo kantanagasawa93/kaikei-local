@@ -332,6 +332,8 @@ export interface BankTransaction {
   is_income: boolean;
   journal_id: string | null;
   status: "unmatched" | "matched" | "ignored";
+  /** どの取り込み (bank_statement_imports) で入ったか。記録を残すようになる前に取り込んだ明細は null (migration v21) */
+  import_id?: string | null;
   created_at: string;
 }
 
@@ -410,6 +412,10 @@ export interface TaxReturn {
   transfer_income?: number | null;
   /** 総合課税の譲渡所得の内訳 (JSON。income-tax-return.ts TransferDetail[]) */
   transfer_detail?: string | null;
+  /** 土地・建物の譲渡 (分離課税) の、利用者の選択と計算結果 (JSON。separate-transfer.ts SeparateDetail。migration v22) */
+  separate_detail?: string | null;
+  /** 分離課税の税額。income_tax はこれを含んだ額 (申告書の ㉜)、taxable_income は総合課税の分だけ */
+  separate_tax?: number | null;
   /** 特定親族特別控除・障害者控除・寡婦控除/ひとり親控除・寄附金控除 (migration v20) */
   specific_relative_deduction?: number | null;
   disability_deduction?: number | null;

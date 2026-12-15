@@ -43,6 +43,9 @@ import {
 } from "@/lib/depreciation";
 import { todayLocal } from "@/lib/date-utils";
 import { PRIVATE_PART_SUFFIX, type TransferPart } from "@/lib/income-tax-return";
+import type { SeparateTransferPart } from "@/lib/separate-transfer";
+
+export type { SeparateTransferPart } from "@/lib/separate-transfer";
 
 export { subsidyOf, depreciableCost, DISPOSAL_KIND_SHORT, disposalKindOf, isTransferKind } from "@/lib/depreciation";
 export type { DisposalKind } from "@/lib/depreciation";
@@ -53,6 +56,9 @@ const yenInt = (v: number | null | undefined) => Math.max(0, Math.round(Number(v
 
 /** 固定資産の科目 (台帳に載せる科目) */
 export const ASSET_ACCOUNT_CODES = ["160", "161", "162", "163", "164", "165"] as const;
+
+/** 土地の科目 */
+const LAND_ACCOUNT_CODE = "164";
 
 /** 償却する資産の科目 (土地 164 は償却しない) */
 const DEPRECIABLE_ACCOUNT_CODES: ReadonlySet<string> = new Set(["160", "161", "162", "163", "165"]);
@@ -859,7 +865,7 @@ export function planDisposal(asset: FixedAsset, input: DisposalInput): DisposalP
 
 /**
  * year 年分の確定申告に入れる、手放した資産の譲渡所得。
- * separate: 土地・建物 (分離課税で、この計算には入れない) の名前
+ * separate: 土地・建物 (分離課税。ここには入れない) の名前。内訳は separateTransferPartsForYear
  */
 export function transferPartsForYear(assets: FixedAsset[], year: number): { parts: TransferPart[]; separate: string[] } {
   const parts: TransferPart[] = [];
@@ -879,29 +885,6 @@ export function transferPartsForYear(assets: FixedAsset[], year: number): { part
   return { parts, separate };
 }
 
-/** 土地・建物を手放した時の、分離課税の譲渡所得の内訳 (確定申告ページで見せるだけで、税額の計算には入れない) */
-export interface SeparateTransferPart {
-  name: string;
-  /** 資産の種類 (土地・建物・建物附属設備) */
-  assetKind: string;
-  /** long = 譲渡した年の 1 月 1 日で、持っていた期間が 5 年を超える (長期譲渡所得) / short = 5 年以下 (短期譲渡所得) */
-  term: "long" | "short";
-  acquiredAt: string;
-  disposedAt: string;
-  /** 譲渡価額 (家事で使っていた分も含む全体。分離課税は、事業で使っていたかどうかで分けない) */
-  revenue: number;
-  /**
-   * 取得費 = 取得価額 − 償却費相当額。事業の分は手放した時の帳簿価額、家事の分は耐用年数の 1.5 倍の年数の旧定額法で
-   * 減った分を引いた額。家事の分の減った額を求められない時 (1.5 倍の年数が償却率の表に無い) は null
-   */
-  cost: number | null;
-  /** 譲渡費用 (仲介手数料など) */
-  expense: number;
-  /** 差引金額 = 譲渡価額 − 取得費 − 譲渡費用 (特別控除の前)。取得費が null の時は null */
-  gain: number | null;
-  buyer?: string;
-}
-
 /**
  * 土地・建物の譲渡が長期になるか: 譲渡した年の 1 月 1 日で、持っていた期間が 5 年を超える (租税特別措置法 31 条・32 条)。
  * 2025 年中に譲渡した時は、2019-12-31 までに取得していれば長期、2020-01-01 以後の取得は短期。
@@ -914,7 +897,10 @@ export function isLongTermRealEstate(acquisitionDate: string, disposalDate: stri
   return acquired <= disposed - 6;
 }
 
-/** year 年に手放した土地・建物の、分離課税の譲渡所得の内訳 (売った・下取り・返した。除却は譲渡ではない) */
+/**
+ * year 年に手放した土地・建物の、分離課税の譲渡所得の内訳 (売った・下取り・返した。除却は譲渡ではない)。
+ * 税額の計算 (損益の通算・特別控除・税率) は separate-transfer.ts と income-tax-return.ts
+ */
 export function separateTransferPartsForYear(assets: FixedAsset[], year: number): SeparateTransferPart[] {
   const out: SeparateTransferPart[] = [];
   for (const a of assets) {
@@ -936,8 +922,10 @@ export function separateTransferPartsForYear(assets: FixedAsset[], year: number)
     const revenue = yenInt(a.disposal_price);
     const expense = yenInt(a.disposal_cost);
     const part: SeparateTransferPart = {
+      id: a.id,
       name: a.name,
       assetKind: getAccountByCode(a.asset_account_code)?.name ?? a.asset_account_code,
+      land: a.asset_account_code === LAND_ACCOUNT_CODE,
       term: isLongTermRealEstate(a.acquisition_date, a.disposed_at) ? "long" : "short",
       acquiredAt: a.acquisition_date,
       disposedAt: a.disposed_at,

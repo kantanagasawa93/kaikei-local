@@ -120,7 +120,8 @@ const ERA_BASE: Record<string, number> = { 令和: 2018, R: 2018, 平成: 1988, 
  * 明細の日付を YYYY-MM-DD にする。読めなければ null。
  *   - 2026/4/15・2026-04-15・2026.4.15・2026年4月15日・2026年 4月 15日・20260415・2026/04/15 10:23・2026/04/15(水)
  *   - 和暦: 令和8年4月15日・R8.4.15・R08/04/15・H31.4.30 (元年も)
- *   - 2 桁の年: 26/04/15・260415 (2000 年代)
+ *   - 2 桁の年: 26/04/15・260415 (2000 年代)。令和として読んだ日付が「10 年前〜明日」に入る時は令和
+ *     (「081105」= 令和 8 年 11 月 5 日。法人向けの明細は、和暦の YYMMDD で書く)
  *   - 月/日/4 桁の年: 04/15/2026 (海外のカード会社)
  *   - 年の無い 4/15: 今年。今日より先 (明日より後) になる時は去年
  */
@@ -147,12 +148,18 @@ export function parseStatementDate(raw: string | undefined | null, today: string
   if (m) return make(Number(m[1]), Number(m[2]), Number(m[3]));
   m = s.match(/^(\d{4})(\d{2})(\d{2})$/);
   if (m) return make(Number(m[1]), Number(m[2]), Number(m[3]));
+  /** 2 桁の年: 令和として読んだ日付が「10 年前〜明日」に入ればそれを、入らなければ西暦 2000 年代 */
+  const shortYear = (yy: number, mo: number, d: number): string | null => {
+    const reiwa = make(2018 + yy, mo, d);
+    if (reiwa && reiwa >= addDaysToDateString(today, -3653) && reiwa <= addDaysToDateString(today, 1)) return reiwa;
+    return make(2000 + yy, mo, d);
+  };
   m = s.match(/^(\d{2})(\d{2})(\d{2})$/);
-  if (m) return make(2000 + Number(m[1]), Number(m[2]), Number(m[3]));
+  if (m) return shortYear(Number(m[1]), Number(m[2]), Number(m[3]));
   m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
   if (m) return make(Number(m[3]), Number(m[1]), Number(m[2]));
   m = s.match(/^(\d{2})[.\/-](\d{1,2})[.\/-](\d{1,2})$/);
-  if (m) return make(2000 + Number(m[1]), Number(m[2]), Number(m[3]));
+  if (m) return shortYear(Number(m[1]), Number(m[2]), Number(m[3]));
   m = s.match(/^(\d{1,2})\s*[月.\/-]\s*(\d{1,2})\s*日?$/);
   if (m) {
     const thisYear = make(ty, Number(m[1]), Number(m[2]));
@@ -235,6 +242,10 @@ export interface BankColumns {
   /** 入出金の区分の列 (「受入」「払出」・「入金」「支払」・1 / 2)。signed の金額の符号はこの列で決める */
   kubun?: number;
   balance?: number;
+  /** 摘要が空の行で、代わりに摘要にする列 (「振込依頼人名」・「取引区分」。左から順に、数字だけでない最初の値) */
+  descFallback?: number[];
+  /** 取消の印の列 (法人向けの明細の「明細区分」)。「取消」の行は、摘要に「(取消)」を足す */
+  flag?: number;
 }
 
 /** カードの明細の列 */
@@ -252,6 +263,8 @@ export interface CardColumns {
   billed?: number;
   /** 支払日の列 (PayPayカードの「当月お支払日」) */
   paymentDate?: number;
+  /** 利用の種類の列 (ライフカードの「契約」・「種別」)。「キャッシング」の行は、摘要に「(キャッシング)」を足す */
+  kind?: number;
 }
 
 function findHeader(headers: string[], keywords: string[], exclude: Set<number>, reject?: (h: string) => boolean): number {
@@ -262,7 +275,7 @@ function findHeader(headers: string[], keywords: string[], exclude: Set<number>,
   return -1;
 }
 
-const DATE_KEYS = ["日付", "年月日", "取引日", "取り引き日", "取扱日", "利用日", "date"];
+const DATE_KEYS = ["日付", "年月日", "取引日", "取り引き日", "取扱日", "勘定日", "利用日", "date"];
 const BANK_DESC_KEYS = ["摘要", "内容", "description", "取引先", "相手先", "お取り扱い", "取扱", "詳細"];
 const isDateLike = (h: string) => h.includes("内容") || h.includes("摘要");
 
@@ -341,6 +354,7 @@ export function detectBankColumns(headers: string[]): BankColumns | null {
   if (withdrawal >= 0 || deposit >= 0) {
     if (withdrawal >= 0) cols.withdrawal = withdrawal;
     if (deposit >= 0) cols.deposit = deposit;
+    addBankExtras(headers, cols, used);
     return cols;
   }
   const signed = findHeader(headers, ["入出金", "金額", "amount"], used, (h) => h.includes("区分"));
@@ -348,8 +362,22 @@ export function detectBankColumns(headers: string[]): BankColumns | null {
   cols.signed = signed;
   used.add(signed);
   const kubun = findHeader(headers, ["受払区分", "入出金区分", "入払区分", "取引区分", "取引名"], used);
-  if (kubun >= 0) cols.kubun = kubun;
+  if (kubun >= 0) {
+    cols.kubun = kubun;
+    used.add(kubun);
+  }
+  addBankExtras(headers, cols, used);
   return cols;
+}
+
+/** 摘要が空の時の代わりの列・取消の印の列を足す */
+function addBankExtras(headers: string[], cols: BankColumns, used: Set<number>): void {
+  const fallback = ["依頼人名", "取引区分", "取引名"]
+    .map((k) => headers.findIndex((h, i) => !used.has(i) && h.includes(k)))
+    .filter((i) => i >= 0);
+  if (fallback.length > 0) cols.descFallback = [...new Set(fallback)];
+  const flag = headers.findIndex((h, i) => !used.has(i) && h === "明細区分");
+  if (flag >= 0) cols.flag = flag;
 }
 
 /** 利用金額ではない列の名前 (外貨の額・手数料・この明細で払う額・繰り越す額など) */
@@ -389,7 +417,7 @@ export function detectCardColumns(headers: string[]): CardColumns | null {
   // この明細で請求される額: 「当月請求額」(楽天カードの新しい形式) を、月の名前の付いた「N月支払金額」より先に
   const billed = findHeader(
     headers,
-    ["当月請求額", "当月支払金額", "今回ご請求額", "今回請求", "お支払い金額", "お支払金額", "支払金額"],
+    ["当月請求額", "当月ご請求額", "当月支払金額", "今回ご請求額", "今回請求", "お支払い金額", "お支払金額", "支払金額"],
     used,
     (h) => /手数料|残高|回数|総額|繰越|以降/.test(h) && !h.includes("今回ご請求額"),
   );
@@ -398,7 +426,12 @@ export function detectCardColumns(headers: string[]): CardColumns | null {
     used.add(billed);
   }
   const paymentDate = findHeader(headers, ["お支払日", "お支払い日", "支払日"], used);
-  if (paymentDate >= 0) cols.paymentDate = paymentDate;
+  if (paymentDate >= 0) {
+    cols.paymentDate = paymentDate;
+    used.add(paymentDate);
+  }
+  const kind = headers.findIndex((h, i) => !used.has(i) && (h === "契約" || h.startsWith("種別")));
+  if (kind >= 0) cols.kind = kind;
   return cols;
 }
 
@@ -429,10 +462,18 @@ export function parseBankColumns(rows: string[][], ctx: ParseContext, cols: Bank
       // 年・月・日を 1 つの日付にしてから渡す (読めない時は、元の文字のまま渡して「読めなかった行」に数える)
       rawDate = any ? (composeSplitDate(row[y], row[m], row[d], ctx.today) ?? `${row[y] ?? ""}/${row[m] ?? ""}/${row[d] ?? ""}`) : "";
     }
-    const description = [cell(row, cols.desc), cell(row, cols.desc2)]
+    let description = [cell(row, cols.desc), cell(row, cols.desc2)]
       .map((s) => (s ?? "").trim())
       .filter(Boolean)
       .join(" ");
+    if (!description && cols.descFallback) {
+      // 摘要が空の行 (法人向けの明細の振込は、振込依頼人名にしか相手が書かれない)。コード (数字だけ) は摘要にしない
+      description =
+        cols.descFallback
+          .map((i) => (row[i] ?? "").trim())
+          .find((s) => s !== "" && !/^[\d\s]+$/.test(s.normalize("NFKC"))) ?? "";
+    }
+    if (description && cols.flag !== undefined && (row[cols.flag] ?? "").includes("取消")) description += " (取消)";
     const t = ctx.tx(rawDate, description, amount, numberCell(cell(row, cols.balance)));
     if (t) out.push(t);
   }
@@ -457,7 +498,11 @@ export function parseCardColumns(rows: string[][], ctx: ParseContext, cols: Card
   for (const row of rows) {
     if (row.every((c) => !(c ?? "").trim())) continue;
     const rawDate = (row[cols.date] ?? "").trim();
-    const desc = (row[cols.desc] ?? "").trim();
+    let desc = (row[cols.desc] ?? "").trim();
+    // キャッシング (借入れ) の行は、買い物と見分けられるように摘要に書く
+    if (desc && cols.kind !== undefined && (row[cols.kind] ?? "").includes("キャッシング") && !desc.includes("キャッシング")) {
+      desc += " (キャッシング)";
+    }
     /** 利用は +・返品は − */
     let amt: number | null;
     if (cols.amount >= 0) {
@@ -546,6 +591,8 @@ interface StatementFormat {
   category: BankCategory;
   /** 見出しの行 (NFKC + 小文字) を見て見分ける */
   match: (headers: string[]) => boolean;
+  /** 明細の後に、列の並びが違う別の表が続く形式: その始まりの行 (1 列目の文字で見分ける)。そこで読むのをやめる */
+  endsAt?: (firstCell: string) => boolean;
 }
 
 const has = (h: string[], k: string) => h.some((x) => x.includes(k));
@@ -630,6 +677,22 @@ const FORMATS: StatementFormat[] = [
     // レコード区分,年,月,日,…,取引名,取扱日付 年,取扱日付 月,取扱日付 日,金額,取引後残高,摘要,コメント
     match: (h) => includesAll(h, ["レコード区分", "取引名", "取引後残高", "摘要"]),
   },
+  {
+    id: "anser-ib",
+    name: "法人向けネットバンキング (入出金明細照会)",
+    category: "bank",
+    // "照会口座","番号","勘定日","(起算日)","出金金額(円)","入金金額(円)","小切手区分","残高(円)","取引区分","明細区分","金融機関名","支店名","摘要"
+    // (多くの銀行の法人向けサービスで共通の形。「出金(円)」「入金(円)」と書く銀行・「メモ」の列が付く銀行・残高を書かない銀行がある)
+    match: (h) => includesAll(h, ["照会口座", "勘定日", "取引区分", "摘要"]) && has(h, "出金") && has(h, "入金"),
+  },
+  {
+    id: "mufg-bizstation",
+    name: "三菱UFJ銀行 BizSTATION (入出金明細)",
+    category: "bank",
+    // "金融機関コード","金融機関名","支店コード","支店名","科目","口座番号","口座名","取引日","入払区分","取引区分","取引金額",…,"振込依頼人名",…,"摘要","EDI情報"
+    // 取引日は和暦の YYMMDD・入払区分は 1 = 入金 / 2 = 出金・取引金額は 12 桁。残高の列は無い
+    match: (h) => includesAll(h, ["金融機関コード", "入払区分", "取引金額", "振込依頼人名", "摘要"]),
+  },
 
   // ── クレジットカード ──
   {
@@ -652,6 +715,24 @@ const FORMATS: StatementFormat[] = [
     category: "card",
     // 利用日,ご利用店名及び商品名,本人・家族区分,支払区分名称,締前入金区分,利用金額,備考 (カード名称・お支払日・今回ご請求額の後)
     match: (h) => hasExact(h, "利用日") && includesAll(h, ["ご利用店名及び商品名", "利用金額"]),
+  },
+  {
+    id: "orico-card",
+    name: "オリコカード",
+    category: "card",
+    // ご利用日,ご利用先など,新旧,ご利用者,支払開始年月,支払区分,お支払回数,何回目,ご利用金額,手数料・利息,年利%,その他,当月ご請求額,翌月繰越残高
+    // (お支払日・ご請求総額などの行と「<利用明細>」の後。明細の後に「<消費税課税対象の内訳>」の表が続く)
+    match: (h) => includesAll(h, ["ご利用日", "ご利用先など", "ご利用金額", "当月ご請求額"]),
+    endsAt: (c) => /^<.*>$/.test(c) || c.startsWith("※"),
+  },
+  {
+    id: "life-card",
+    name: "ライフカード",
+    category: "card",
+    // 明細No.,契約,回数,利用日,利用先,利用金額,ATM利用料,手数料,支払総額,支払回数/何回目,当月支払金額,支払残高
+    // (支払日・当月ご請求金額などの行の後。明細の後に「…内訳表」が続く)
+    match: (h) => includesAll(h, ["明細no", "契約", "利用日", "利用先", "利用金額", "当月支払金額"]),
+    endsAt: (c) => /内訳表$/.test(c),
   },
   {
     id: "jcb-card",
@@ -702,6 +783,9 @@ const VPASS_FORMATS = {
   smcc: { id: "smcc-card", name: "三井住友カード" },
   dcard: { id: "dcard", name: "dカード" },
 } as const;
+
+/** 見出しの無い、銀行の形式 (1 列目がレコードの種類) */
+const BIZSTATION_RECORDS = { id: "mufg-bizstation-all", name: "三菱UFJ銀行 BizSTATION (明細照会)" } as const;
 
 // ──────────────────────────────────────────────────────────
 // 読み取りの結果
@@ -774,6 +858,8 @@ const normalizeHeaders = (row: string[]) => row.map((h) => (h ?? "").normalize("
  *   ビュー: お支払日,2020年05月07日 / 今回お支払金額,"3,524"
  *   イオン: お支払い日,2026年 7月 2日 / 今回ご請求金額,6150
  *   JCB:   "","","今回のお支払日","2026/06/10" / "","","今回のお支払金額合計(￥)","…"
+ *   オリコ: お支払日,2026年12月28日 / ご請求総額,"\1,234"
+ *   ライフ: 支払日,2026年12月28日 / 当月ご請求金額 合計（弁済金・分割支払金）,1234
  */
 function readPreamble(rows: string[][], today: string): { paymentDate: string | null; total: number | null } {
   let paymentDate: string | null = null;
@@ -784,9 +870,9 @@ function readPreamble(rows: string[][], today: string): { paymentDate: string | 
       if (!label) continue;
       const value = row.slice(i + 1).find((c) => (c ?? "").trim() !== "");
       if (value === undefined) continue;
-      if (paymentDate === null && /^(今回の?)?お支払い?日$/.test(label)) {
+      if (paymentDate === null && /^(今回の?)?お?支払い?日$/.test(label)) {
         paymentDate = parseStatementDate(value, today);
-      } else if (total === null && /^今回の?(ご請求|お支払い?)(金)?額(合計)?(\(.*\))?$/.test(label)) {
+      } else if (total === null && /^(今回の?|当月)?(ご請求|お支払い?)(金)?(総)?額(合計)?(\(.*\))?$/.test(label)) {
         total = numberCell(value);
       }
     }
@@ -872,10 +958,17 @@ function bankResult(
  * 見出しの後の行から、読む範囲を決める。途中に別の見出しの行があれば、そこで止める
  * (イオンカードの「分割・ボーナス払い明細」は列の並びが違う。同じ見出しの繰り返しは飛ばして続ける)
  */
-function bodyRows(allRows: string[][], headerIndex: number, kind: BankCategory): { body: string[][]; otherSectionRows: number } {
+function bodyRows(
+  allRows: string[][],
+  headerIndex: number,
+  kind: BankCategory,
+  endsAt?: (firstCell: string) => boolean,
+): { body: string[][]; otherSectionRows: number } {
   const header = normalizeHeaders(allRows[headerIndex]).join("\u0000");
   const body: string[][] = [];
   for (let i = headerIndex + 1; i < allRows.length; i++) {
+    // 形式ごとに決まっている、別の表の始まり (その後の行は数えない: 明細ではなく、内訳の表)
+    if (endsAt && endsAt((allRows[i][0] ?? "").normalize("NFKC").trim())) return { body, otherSectionRows: 0 };
     const normalized = normalizeHeaders(allRows[i]);
     const headerLike = (kind === "bank" ? detectBankColumns(normalized) : detectCardColumns(normalized)) !== null;
     if (!headerLike) {
@@ -941,11 +1034,47 @@ function readHeaderlessCard(allRows: string[][], today: string): CsvDetectionRes
   );
 }
 
+/**
+ * 三菱UFJ銀行 BizSTATION の「明細照会 (全明細)」を読む。見出しの行が無く、1 列目がレコードの種類:
+ *   "1", 支店番号, 支店名, 科目コード, …, "全明細", 操作日, …      (口座と照会期間)
+ *   "2", 指定日 (2026.11.5), 取引区分, 摘要, 支払金額, 入金金額, 残高   (明細。使わない側の金額は 0)
+ *   "8"                                                                (明細の終わり)
+ *   "9", 件数, 件数, , 支払の合計, 入金の合計, 取引前残高, 取引後残高
+ * 摘要は「取引区分 + 摘要」(同じ銀行の個人向けの「摘要 + 摘要内容」と同じ並び)
+ */
+function readBizStationRecords(allRows: string[][], today: string): CsvDetectionResult | null {
+  const rows = allRows.filter((r) => r.some((c) => (c ?? "").trim() !== ""));
+  const kindOf = (r: string[]) => (r[0] ?? "").normalize("NFKC").trim();
+  if (rows.length < 2 || kindOf(rows[0]) !== "1") return null;
+  if (!rows.every((r) => ["1", "2", "8", "9"].includes(kindOf(r)))) return null;
+  const details = rows.filter((r) => kindOf(r) === "2");
+  if (details.length === 0 || !details.every((r) => r.length >= 7)) return null;
+  if (!details.some((r) => parseStatementDate(r[1], today) !== null)) return null;
+  const ctx = makeContext([], today);
+  const parsed: ParsedTransaction[] = [];
+  for (const r of details) {
+    const paid = amountCell(r[4]);
+    const received = amountCell(r[5]);
+    const amount = paid === null || received === null ? null : Math.abs(received) - Math.abs(paid);
+    const description = [r[2], r[3]]
+      .map((s) => (s ?? "").trim())
+      .filter(Boolean)
+      .join(" ");
+    const t = ctx.tx(r[1], description, amount, numberCell(r[6]));
+    if (t) parsed.push(t);
+  }
+  if (parsed.length === 0 && ctx.skipped === 0) return null;
+  return bankResult({ bankId: BIZSTATION_RECORDS.id, bankName: BIZSTATION_RECORDS.name, fallback: false }, parsed, ctx, 0);
+}
+
 /** 銀行・カードのどちらかとして読む。その種類の明細として読めなければ null */
 function readAs(allRows: string[][], kind: BankCategory, today: string): CsvDetectionResult | null {
   if (kind === "card") {
     const vpass = readVpassStyle(allRows, today);
     if (vpass) return vpass;
+  } else {
+    const records = readBizStationRecords(allRows, today);
+    if (records) return records;
   }
   const limit = Math.min(HEADER_SEARCH_ROWS, allRows.length - 1);
   /** 見出しらしい行はあったが、明細が 1 件も読めなかった時の結果 (ほかの行に本当の見出しが無ければ、これを返す) */
@@ -973,12 +1102,12 @@ function readAs(allRows: string[][], kind: BankCategory, today: string): CsvDete
     if (kind === "bank") {
       const cols = detectBankColumns(headers);
       if (!cols) continue;
-      const { body, otherSectionRows } = bodyRows(allRows, h, kind);
+      const { body, otherSectionRows } = bodyRows(allRows, h, kind, format?.endsAt);
       result = bankResult(base, parseBankColumns(body, ctx, cols), ctx, otherSectionRows);
     } else {
       const cols = detectCardColumns(headers);
       if (!cols) continue;
-      const { body, otherSectionRows } = bodyRows(allRows, h, kind);
+      const { body, otherSectionRows } = bodyRows(allRows, h, kind, format?.endsAt);
       result = cardResult(base, parseCardColumns(body, ctx, cols), ctx, readPreamble(allRows.slice(0, h), today), otherSectionRows);
     }
     if (result.transactions.length > 0 || format) return result;
@@ -1059,6 +1188,7 @@ export function supportedBanks(): {
 }[] {
   return [
     ...FORMATS.map((f) => ({ id: f.id, name: f.name, category: f.category })),
+    { ...BIZSTATION_RECORDS, category: "bank" as const },
     ...Object.values(VPASS_FORMATS).map((f) => ({ id: f.id, name: f.name, category: "card" as const })),
   ];
 }

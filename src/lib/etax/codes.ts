@@ -103,6 +103,8 @@ export const PROCEDURE_CODES = {
   SHOHI_KOJIN_IPPAN: "RSH0010",
   /** 消費税及び地方消費税申告 (簡易課税・個人) */
   SHOHI_KOJIN_KANI: "RSH0030",
+  /** 純損失の金額の繰戻しによる所得税の還付請求 (確定申告とは別の手続き。請求書 KOZ090 が 1 枚) */
+  KURIMODOSHI_KANPU: "PKO0220",
 } as const;
 
 export type ProcedureCode = (typeof PROCEDURE_CODES)[keyof typeof PROCEDURE_CODES];
@@ -115,6 +117,7 @@ export const PROCEDURE_NAMES: Record<ProcedureCode, string> = {
   RKO0010: "所得税及び復興特別所得税申告",
   RSH0010: "消費税及び地方消費税申告(一般・個人)",
   RSH0030: "消費税及び地方消費税申告(簡易課税・個人)",
+  PKO0220: "純損失の金額の繰戻しによる所得税の還付請求",
 };
 
 /**
@@ -124,6 +127,7 @@ export const PROCEDURE_NAMES: Record<ProcedureCode, string> = {
  *   - RKO0010: 25.0.0 (2025-08-15) 所得税申告 手続ID wrapper (令和7年分)
  *   - RSH0010: 23.2.0 (2023-11-27) 消費税 (一般・個人) ※令和7年分未公開、最新流用
  *   - RSH0030: 23.2.0 (2023-11-27) 消費税 (簡易・個人) ※同上
+ *   - PKO0220: 23.1.0 (2023-10-05) 純損失の金額の繰戻しによる所得税の還付請求
  *
  * 内包帳票:
  *   - KOA020: 23.0 (2025-08-15) 申告書第一表・第二表 (令和7年分)
@@ -133,6 +137,7 @@ export const FORM_VERSIONS = {
   [PROCEDURE_CODES.SHOTOKU_SHINKOKU]: "25.0.0",
   [PROCEDURE_CODES.SHOHI_KOJIN_IPPAN]: "23.2.0",
   [PROCEDURE_CODES.SHOHI_KOJIN_KANI]: "23.2.0",
+  [PROCEDURE_CODES.KURIMODOSHI_KANPU]: "23.1.0",
 } as const;
 
 /**
@@ -143,6 +148,10 @@ export const EMBEDDED_FORM_VERSIONS = {
   KOA210: "11.0",
   /** 国庫補助金等の総収入金額不算入に関する明細書 (固定資産を買うための補助金) */
   KOB210: "3.0",
+  /** 譲渡所得の内訳書 (確定申告書付表)【総合譲渡用】 (車・機械などを売った年。資産ごとに 1 枚) */
+  KOC020: "8.0",
+  /** 純損失の金額の繰戻しによる所得税の還付請求書 — PKO0220 の中 */
+  KOZ090: "7.0",
   /** 消費税の申告書 (一般用) 第一表・第二表 — RSH0010 の中 */
   SHA010: "10.0",
   /** 消費税の申告書 (簡易課税用) 第一表・第二表 — RSH0030 の中 */

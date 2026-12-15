@@ -209,21 +209,40 @@ describe("確定申告の計算に入れる", () => {
     expect(taxReturnColumns(base, without)).toMatchObject({ transfer_income: 0, transfer_detail: null });
   });
 
-  it("事業の赤字は譲渡益と通算する。土地・建物は分離課税なので注意だけ", () => {
+  it("事業の赤字は譲渡益 (総合課税) と通算する。土地・建物 (分離課税) の益とは通算しない", () => {
     const r = computeIncomeTaxReturn(
       input({
         revenue: 1_000_000,
         expense: 1_800_000,
         transfers: [part("short", 1_500_000, 500_000)],
-        separateTransfers: ["資材置き場 (架空)"],
+        separateTransfers: [
+          {
+            id: "land-1",
+            name: "資材置き場 (架空)",
+            assetKind: "土地",
+            land: true,
+            term: "long",
+            acquiredAt: "2015-04-01",
+            disposedAt: "2026-06-30",
+            revenue: 3_000_000,
+            cost: 2_400_000,
+            expense: 100_000,
+            gain: 500_000,
+          },
+        ],
       }),
     );
     // 事業 −80 万 + 短期 (100 万 − 50 万) = −30 万
     expect(r.grossIncome).toBe(-300_000);
-    expect(r.totalIncome).toBe(0);
+    // 合計所得金額 = 総合課税 0 (赤字は土地の益から引けない) + 土地の益 50 万
+    expect(r.totalIncome).toBe(500_000);
+    expect(r.netLoss).toBe(300_000);
     // 申告書の「総合譲渡・一時」(⑪) は、事業の赤字を差し引いた後 (0)
     expect(r.transferIncome).toBe(0);
-    expect(r.notes.some((n) => n.includes("分離課税"))).toBe(true);
+    // 土地の益 50 万は、所得控除 (基礎控除 104 万) で 0 になる
+    expect(r.separateTax).toMatchObject({ deductionLong: 500_000, longTaxable: 0, tax: 0 });
+    expect(r.incomeTax).toBe(0);
+    expect(r.info.some((s) => s.includes("分離課税"))).toBe(true);
     expect(r.info.some((s) => s.includes("損益通算"))).toBe(true);
   });
 

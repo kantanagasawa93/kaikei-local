@@ -6,7 +6,7 @@
  */
 
 import type { EtaxContext, TaxpayerInfo } from "./types";
-import type { IncomeReturnData } from "./koa020";
+import type { IncomeReturnData, SeparateReturnData } from "./koa020";
 import type { BlueReturnData } from "./koa210";
 import type { ConsumptionTaxStandardData } from "./rsh0010";
 import type { ConsumptionTaxSimplifiedData } from "./rsh0030";
@@ -38,6 +38,16 @@ export const TAXPAYER_FULL: TaxpayerInfo = {
   jigyosho_postal: "100-0001",
   jigyosho_address: "東京都千代田区千代田1-1-1 サンプルビル2階",
   jigyosho_phone: "0312345679",
+  // 還付金の受取口座 (架空)。税金が戻る申告書・請求書にだけ出る
+  refund_account: {
+    kind: "bank",
+    bank_name: "サンプル銀行",
+    bank_kind: "1",
+    branch_name: "千代田支店",
+    branch_kind: "2",
+    deposit_kind: "1",
+    account_number: "1234567",
+  },
 };
 
 export function fixtureContext(taxpayer: TaxpayerInfo = TAXPAYER_FULL, fiscalYear = 2025): EtaxContext {
@@ -66,6 +76,40 @@ export const INCOME_MINIMAL: IncomeReturnData = {
   shinkoku_nouzei: 333_300,
   osameru_zeikin: 333_300,
   aoiro_tokubetsu_kojo: 650_000,
+};
+
+/**
+ * 土地・建物の譲渡 (分離課税) の欄を全部埋めたもの: 短期と長期の両方・損益の通算 (下の段の括弧書き)・
+ * 特別控除・条文 3 つ (条の 2・条の 4 のある条文)・長い所在地と使えない文字。金額の辻褄は合わせていない (XSD の形だけを見る)
+ */
+export const SEPARATE_FULL: SeparateReturnData = {
+  short: {
+    income: 8_000_001,
+    expense: 9_000_002,
+    gross: -1_000_001,
+    net: 0,
+    special: 0,
+    kazei: 0,
+    zei: 0,
+    place: "東京都千代田区千代田1-1-1 サンプルビルディング弐番館 🏢 の敷地の一部と、その上の建物の持分 (架空の所在地)",
+  },
+  long: {
+    income: 60_000_003,
+    expense: 20_000_004,
+    gross: 39_999_999,
+    net: 38_999_998,
+    special: 30_000_000,
+    kazei: 8_999_000,
+    zei: 1_349_850,
+    place: "東京都千代田区千代田2-2",
+  },
+  kazei_sogo: 3_770_000,
+  zei_sogo: 326_500,
+  articles: [
+    { jo: 33, no: 4, ko: 1 },
+    { jo: 35, ko: 1 },
+    { jo: 35, no: 2, ko: 1 },
+  ],
 };
 
 /** 型にある欄を全部埋めた申告書 (第一表 + 第二表) */
@@ -129,6 +173,9 @@ export const INCOME_FULL: IncomeReturnData = {
   kurikoshi_sonshitsu: 300_036,
   shotoku_kingaku_chosei: 50_000,
 
+  // 土地・建物の譲渡 (分離課税)。第四表を付ける申告書なので、第三表ではなく第四表 (一) の分離譲渡の行に出る
+  bunri: SEPARATE_FULL,
+
   // 第四表: 3 年前・2 年前・前年の損失 (金額の辻褄は合わせていない。XSD の形だけを見る)
   sonshitsu: {
     keijo_shotoku: 5_561_099,
@@ -141,10 +188,6 @@ export const INCOME_FULL: IncomeReturnData = {
     income_after_carryforward: 5_261_063,
   },
 
-  kanpu_ginko: "サンプル銀行",
-  kanpu_shiten: "千代田支店",
-  kanpu_yokin_shubetsu: "普通",
-  kanpu_koza_bango: "1234567",
 
   income_details: [
     {
@@ -246,6 +289,13 @@ export const INCOME_MANY_ROWS: IncomeReturnData = {
   })),
 };
 
+/** 土地・建物を売った年の申告書 (第一表・第二表・第三表。第四表は無い) */
+export const INCOME_SEPARATE: IncomeReturnData = {
+  ...INCOME_MINIMAL,
+  shotokuzei: 326_500 + 1_349_850,
+  bunri: SEPARATE_FULL,
+};
+
 /** 還付になる申告書 (納める税金ではなく、還付される税金の欄を使う) */
 export const INCOME_REFUND: IncomeReturnData = {
   ...INCOME_MINIMAL,
@@ -253,10 +303,6 @@ export const INCOME_REFUND: IncomeReturnData = {
   shinkoku_nouzei: -66_644,
   osameru_zeikin: undefined,
   kanpu_zeikin: 66_644,
-  kanpu_ginko: "サンプル銀行",
-  kanpu_shiten: "千代田支店",
-  kanpu_yokin_shubetsu: "普通",
-  kanpu_koza_bango: "1234567",
 };
 
 /** 画面 (aggregateBlueReturnData) が作るのと同じ範囲の、最小の決算書 */

@@ -38,6 +38,7 @@ import {
   parseDeductionDetail,
   parseLossDetail,
   parseTransferDetail,
+  taxBeforeWithholdingForCarryback,
   taxReturnColumns,
   totalSlips,
   type Donation,
@@ -53,6 +54,13 @@ import {
 } from "@/lib/family-deductions";
 import { FamilyCard } from "@/components/tax-return/FamilyCard";
 import { DonationsCard } from "@/components/tax-return/DonationsCard";
+import { SeparateTransferCard } from "@/components/tax-return/SeparateTransferCard";
+import {
+  SEPARATE_RATE_PERCENT,
+  SEPARATE_SPECIALS,
+  parseSeparateDetail,
+  type SeparateTransferChoices,
+} from "@/lib/separate-transfer";
 import { classifyAccountCode, loadAccountCategoryMap } from "@/lib/accounts";
 import { separateTransferPartsForYear, transferPartsForYear, type SeparateTransferPart } from "@/lib/fixed-assets";
 import { toast } from "@/lib/toast";
@@ -104,8 +112,12 @@ export default function TaxReturnPage() {
   const [showCarryback, setShowCarryback] = useState(false);
   // 前の年の申告 (このアプリで計算したもの)。繰戻し還付の見込みと、家族の情報を写す時に使う
   const [prevReturn, setPrevReturn] = useState<TaxReturn | null>(null);
-  // この年に手放した土地・建物 (分離課税。税額の計算には入れず、第三表・内訳書に書く内容として見せる)
+  // この年に手放した土地・建物 (分離課税。ほかの所得と分けて税額を計算する)
   const [separateParts, setSeparateParts] = useState<SeparateTransferPart[]>([]);
+  // separateParts を読み終えた年 (読み終える前に「台帳が変わっています」を出さない)
+  const [separateLoadedYear, setSeparateLoadedYear] = useState<number | null>(null);
+  // 土地・建物ごとに利用者が決めること (受ける特別控除・所在地)。資産の id で引く
+  const [separateChoices, setSeparateChoices] = useState<SeparateTransferChoices>({});
 
   useEffect(() => {
     loadTaxReturn();
@@ -117,6 +129,7 @@ export default function TaxReturnPage() {
       const { data, error } = await supabase.from("fixed_assets").select("*");
       if (cancelled) return;
       setSeparateParts(error ? [] : separateTransferPartsForYear((data ?? []) as FixedAsset[], year));
+      setSeparateLoadedYear(year);
     })();
     return () => {
       cancelled = true;
@@ -175,6 +188,7 @@ export default function TaxReturnPage() {
       setDonations(detail.donations);
       setLossCarryback(data.loss_carryback ?? 0);
       setShowCarryback((data.loss_carryback ?? 0) > 0);
+      setSeparateChoices(parseSeparateDetail(data.separate_detail).choices);
 
       // 経費内訳を読み込み
       const { data: expData } = await supabase
@@ -202,6 +216,7 @@ export default function TaxReturnPage() {
       setDonations([]);
       setLossCarryback(0);
       setShowCarryback(false);
+      setSeparateChoices({});
     }
     setWarnings([]);
     setInfos([]);
@@ -289,7 +304,9 @@ export default function TaxReturnPage() {
     const { data: assetRows, error: assetError } = await supabase.from("fixed_assets").select("*");
     if (assetError) throw assetError;
     const transfers = transferPartsForYear((assetRows ?? []) as FixedAsset[], year);
-    setSeparateParts(separateTransferPartsForYear((assetRows ?? []) as FixedAsset[], year));
+    const separateTransfers = separateTransferPartsForYear((assetRows ?? []) as FixedAsset[], year);
+    setSeparateParts(separateTransfers);
+    setSeparateLoadedYear(year);
 
     const nextWarnings: string[] = [];
     if (unclassified.size > 0) {
@@ -331,7 +348,8 @@ export default function TaxReturnPage() {
         .map((y) => ({ year: y, available: carriedLosses[y] ?? 0 }))
         .filter((l) => l.available > 0),
       transfers: transfers.parts,
-      separateTransfers: transfers.separate,
+      separateTransfers,
+      separateChoices,
     };
     const result = computeIncomeTaxReturn(input);
     nextWarnings.push(...result.notes);
@@ -412,10 +430,27 @@ export default function TaxReturnPage() {
   // 繰戻し還付の見込み: 前の年 (青色) の課税される所得金額と、税額控除の後の所得税額から
   const prevIsBlue = prevReturn?.return_type === "blue";
   const prevTaxable = prevReturn?.taxable_income ?? 0;
-  const prevIncomeTax = prevReturn ? Math.max(0, prevReturn.income_tax - (prevReturn.housing_loan_credit ?? 0)) : 0;
+  // 土地・建物の譲渡 (分離課税) の税額は、繰戻し還付の上限に入らない
+  const prevIncomeTax = prevReturn ? taxBeforeWithholdingForCarryback(prevReturn) : 0;
   const carrybackEstimate =
     prevReturn && prevIsBlue ? estimateLossCarryback(prevTaxable, prevIncomeTax, lossCarryback) : null;
   const savedNetLoss = taxReturn?.net_loss ?? 0;
+  // 土地・建物の譲渡 (分離課税): 保存した計算結果。台帳のいまの内容と違う時は、計算し直してもらう
+  const savedSeparate = taxReturn ? parseSeparateDetail(taxReturn.separate_detail) : null;
+  const separateResult = savedSeparate?.result ?? null;
+  const separateTaxSaved = savedSeparate?.tax ?? null;
+  const separateSignature = (
+    ps: { id: string; term: string; revenue: number; cost: number | null; expense: number }[],
+  ) =>
+    ps
+      .map((p) => `${p.id}:${p.term}:${p.revenue}:${p.cost}:${p.expense}`)
+      .sort()
+      .join("|");
+  const separateStale =
+    taxReturn !== null &&
+    separateLoadedYear === year &&
+    separateSignature(separateParts.filter((p) => p.gain !== null)) !== separateSignature(separateResult?.parts ?? []);
+  const signedCurrency = (v: number) => (v < 0 ? `△${formatCurrency(-v)}` : formatCurrency(v));
 
   return (
     <div className="space-y-6">
@@ -572,6 +607,13 @@ export default function TaxReturnPage() {
           />
 
           <DonationsCard year={year} donations={donations} onChange={setDonations} />
+
+          <SeparateTransferCard
+            year={year}
+            parts={separateParts}
+            choices={separateChoices}
+            onChange={setSeparateChoices}
+          />
 
           <Card>
             <CardHeader>
@@ -734,8 +776,8 @@ export default function TaxReturnPage() {
                       <p className="text-xs text-muted-foreground">
                         繰り戻した分は、翌年には繰り越しません。繰り戻せるのは、この年の純損失までで、前の年の課税される所得金額まで
                         です (超えた分は還付にならず、繰り越しもできなくなります)。前の年も青色申告で、この年の申告を期限内に出す時
-                        だけ使えます。「純損失の金額の繰戻しによる所得税の還付請求書」は、e-Tax
-                        用のファイルには入りません (e-Tax の「申請・届出」か書面で、確定申告書と一緒に出します)。
+                        だけ使えます。「純損失の金額の繰戻しによる所得税の還付請求書」は、確定申告書とは別のファイルです。
+                        e-Tax ページで作って、確定申告書と同じ期限までに出します (e-Tax の「申請・届出」)。
                         住民税には繰戻しが無いので、住民税ではこの分も繰り越されます。
                       </p>
                       {savedNetLoss > 0 ? (
@@ -1069,7 +1111,8 @@ export default function TaxReturnPage() {
                               })}
                             </ul>
                             <p className="text-muted-foreground">
-                              内訳書は e-Tax 用のファイルに入りません。e-Tax で読み込んだ後、帳票を追加して、この内容を入れてください。
+                              内訳書は、e-Tax 用のファイルに入れます (e-Tax ページで作る時に、この内容から作ります)。
+                              売った相手の住所・職業などの、台帳に無い項目は、e-Tax で読み込んだ後に入れてください。
                             </p>
                           </div>
                         )}
@@ -1077,49 +1120,141 @@ export default function TaxReturnPage() {
                     </div>
                   )}
 
-                  {separateParts.length > 0 && (
-                    <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 space-y-2">
-                      <p className="font-medium text-sm">土地・建物の譲渡（分離課税。この計算には入れていません）</p>
-                      <ul className="space-y-2">
-                        {separateParts.map((p, i) => (
-                          <li key={`${p.name}-${i}`} className="space-y-0.5">
-                            <div className="font-medium [overflow-wrap:anywhere]">
-                              {p.assetKind}・{p.name}（{p.term === "long" ? "長期譲渡" : "短期譲渡"}）
-                            </div>
-                            <div className="[overflow-wrap:anywhere]">
-                              取得した日 {p.acquiredAt} ・ 譲渡した日 {p.disposedAt} ・ 売った相手{" "}
-                              {p.buyer || "(固定資産台帳に入っていません)"}
-                            </div>
-                            <div>
-                              譲渡価額 {formatCurrency(p.revenue)} ・ 取得費{" "}
-                              {p.cost === null ? "(下の説明を見てください)" : formatCurrency(p.cost)} ・ 譲渡費用{" "}
-                              {formatCurrency(p.expense)}
-                              {p.gain === null ? "" : ` ・ 差引金額 ${formatCurrency(p.gain)}`}
-                            </div>
-                            {p.cost === null && (
-                              <div>
-                                家事でも使っていた建物で、家事の分の償却費相当額 (耐用年数の 1.5 倍の年数で計算します)
-                                を、このアプリでは求められません。取得費は、内訳書の計算で求めてください。
+                  {(separateResult || separateParts.length > 0) && (
+                    <div>
+                      <h3 className="font-semibold text-sm text-muted-foreground mb-2">土地・建物の譲渡（分離課税）</h3>
+                      <div className="space-y-2">
+                        {separateStale && (
+                          <p className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                            固定資産台帳の土地・建物の内容が、前に計算した時から変わっています。「計算する」を押して、計算し直してください。
+                          </p>
+                        )}
+                        {separateResult &&
+                          (["short", "long"] as const).map((term) => {
+                            const t = separateResult[term];
+                            if (t.revenue === 0 && t.cost === 0 && t.expense === 0) return null;
+                            return (
+                              <div key={term} className="space-y-1 text-sm">
+                                <div className="flex justify-between">
+                                  <span>{term === "short" ? "短期譲渡（5 年以下）" : "長期譲渡（5 年超）"}の収入金額</span>
+                                  <span>{formatCurrency(t.revenue)}</span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span>取得費・譲渡費用</span>
+                                  <span className="text-red-600">-{formatCurrency(t.cost + t.expense)}</span>
+                                </div>
+                                <div className="flex justify-between font-medium">
+                                  <span>差引金額</span>
+                                  <span>{signedCurrency(t.gross)}</span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        {separateResult && (separateResult.short.gross < 0 || separateResult.long.gross < 0) && (
+                          <div className="flex justify-between text-sm">
+                            <span>短期と長期の損益を通算した後の益</span>
+                            <span>{formatCurrency(separateResult.net)}</span>
+                          </div>
+                        )}
+                        {separateResult?.specials.map((sp) => (
+                          <div key={sp.kind} className="flex justify-between text-sm">
+                            <span>特別控除（{SEPARATE_SPECIALS[sp.kind].short}）</span>
+                            <span className="text-red-600">-{formatCurrency(sp.amount)}</span>
+                          </div>
+                        ))}
+                        {separateTaxSaved && separateTaxSaved.deductionShort + separateTaxSaved.deductionLong > 0 && (
+                          <div className="flex justify-between text-sm">
+                            <span>所得控除のうち、ほかの所得から引き切れなかった分</span>
+                            <span className="text-red-600">
+                              -{formatCurrency(separateTaxSaved.deductionShort + separateTaxSaved.deductionLong)}
+                            </span>
+                          </div>
+                        )}
+                        {separateTaxSaved && (
+                          <>
+                            {(separateTaxSaved.shortTaxable > 0 || (separateResult?.short.income ?? 0) > 0) && (
+                              <div className="flex justify-between text-sm">
+                                <span>
+                                  短期: 課税される所得金額 {formatCurrency(separateTaxSaved.shortTaxable)} ×{" "}
+                                  {SEPARATE_RATE_PERCENT.short}%
+                                </span>
+                                <span>{formatCurrency(separateTaxSaved.shortTax)}</span>
                               </div>
                             )}
-                          </li>
-                        ))}
-                      </ul>
-                      <p>
-                        土地・建物の譲渡は、ほかの所得と分けて税額を計算します (長期・短期は、譲渡した年の 1 月 1 日で 5
-                        年を超えて持っていたかで決まります)。申告書第三表（分離課税用）と「譲渡所得の内訳書【土地・建物用】」に、
-                        上の内容を書きます。どちらも e-Tax 用のファイルには入りません。特別控除などの特例は入れていません。
-                      </p>
-                      <p>
-                        譲渡の益は合計所得金額に入るので、基礎控除・配偶者控除などの判定と税額が、この画面の計算と変わることがあります。
-                        損が出ても、事業の所得などからは差し引けません。申告の前に、税務署か税理士に確かめてください。
-                      </p>
+                            {(separateTaxSaved.longTaxable > 0 || (separateResult?.long.income ?? 0) > 0) && (
+                              <div className="flex justify-between text-sm">
+                                <span>
+                                  長期: 課税される所得金額 {formatCurrency(separateTaxSaved.longTaxable)} ×{" "}
+                                  {SEPARATE_RATE_PERCENT.long}%
+                                </span>
+                                <span>{formatCurrency(separateTaxSaved.longTax)}</span>
+                              </div>
+                            )}
+                            <div className="flex justify-between font-bold">
+                              <span>土地・建物の譲渡の税額（所得税）</span>
+                              <span>{formatCurrency(separateTaxSaved.tax)}</span>
+                            </div>
+                          </>
+                        )}
+                        {separateResult && !separateTaxSaved && separateResult.parts.length > 0 && (
+                          <p className="text-xs text-muted-foreground">
+                            益が出ていないので、申告書には入れていません
+                            {separateResult.ignoredLoss > 0
+                              ? ` (損 ${formatCurrency(separateResult.ignoredLoss)} は、事業や給与などの所得からは差し引けません)`
+                              : ""}
+                            。
+                          </p>
+                        )}
+                        {separateParts.length > 0 && (
+                          <div className="rounded-md bg-muted/60 px-3 py-2 text-xs space-y-2">
+                            <p className="font-medium">
+                              資産ごとの内訳（「譲渡所得の内訳書（確定申告書付表兼計算明細書）【土地・建物用】」に書く内容）
+                            </p>
+                            <ul className="space-y-2">
+                              {separateParts.map((p) => {
+                                const choice = savedSeparate?.choices[p.id];
+                                return (
+                                  <li key={p.id} className="space-y-0.5">
+                                    <div className="font-medium [overflow-wrap:anywhere]">
+                                      {p.assetKind}・{p.name}（{p.term === "long" ? "長期譲渡" : "短期譲渡"}）
+                                    </div>
+                                    <div className="text-muted-foreground [overflow-wrap:anywhere]">
+                                      所在地 {choice?.location || "(入力のタブで入れてください)"} ・ 取得した日 {p.acquiredAt} ・
+                                      譲渡した日 {p.disposedAt} ・ 売った相手 {p.buyer || "(固定資産台帳に入っていません)"}
+                                    </div>
+                                    <div>
+                                      譲渡価額 {formatCurrency(p.revenue)} ・ 取得費{" "}
+                                      {p.cost === null ? "(求められません)" : formatCurrency(p.cost)} ・ 譲渡費用{" "}
+                                      {formatCurrency(p.expense)}
+                                      {p.gain === null ? "" : ` ・ 差引金額 ${signedCurrency(p.gain)}`}
+                                      {choice?.special ? ` ・ 特別控除: ${SEPARATE_SPECIALS[choice.special].short}` : ""}
+                                    </div>
+                                    {p.cost === null && (
+                                      <div className="text-amber-800">
+                                        家事でも使っていた建物で、家事の分の償却費相当額 (耐用年数の 1.5 倍の年数で計算します)
+                                        を、このアプリでは求められません。この資産は計算に入れていません。
+                                      </div>
+                                    )}
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                            <p className="text-muted-foreground">
+                              e-Tax 用のファイルでは、申告書第三表（分離課税用）に書きます
+                              (赤字や繰越損失で第四表を付ける年は、第四表の「分離譲渡」の行)。内訳書【土地・建物用】は入らないので、e-Tax
+                              で読み込んだ後に帳票を追加して、この内容 (と、土地の面積・買主の住所・代金を受け取った日など) を入れてください。
+                              住民税 (短期 9%・長期 5%) は、この申告をもとに市区町村が計算します。
+                            </p>
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
                   {((taxReturn.salary_revenue ?? 0) > 0 ||
                     (taxReturn.pension_revenue ?? 0) > 0 ||
                     transferDetail ||
+                    (separateResult?.net ?? 0) > 0 ||
                     (taxReturn.net_loss ?? 0) > 0 ||
                     (taxReturn.loss_carryforward_used ?? 0) > 0) && (
                     <div className="space-y-2">
@@ -1129,6 +1264,9 @@ export default function TaxReturnPage() {
                           {taxReturn.income_total - taxReturn.blue_special_deduction < 0 &&
                           (taxReturn.salary_revenue ?? 0) + (taxReturn.pension_revenue ?? 0) > 0
                             ? "（事業の赤字をほかの所得から差し引き）"
+                            : ""}
+                          {(separateResult?.net ?? 0) > 0
+                            ? `（土地・建物の譲渡の益 ${formatCurrency(separateResult?.net ?? 0)} を含む）`
                             : ""}
                         </span>
                         <span>
@@ -1174,7 +1312,7 @@ export default function TaxReturnPage() {
                             期限内に、第四表 (損失申告用) を付けて申告すると、翌年から 3 年間の所得から差し引けます
                             (e-Tax 用のファイルには第四表を入れます)。
                             {(taxReturn.loss_carryback ?? 0) > 0 &&
-                              " 繰り戻す分は、還付請求書を確定申告書と一緒に出します (e-Tax 用のファイルには入りません)。"}
+                              " 繰り戻す分は、還付請求書を確定申告書と一緒に出します (e-Tax ページで、確定申告書とは別のファイルとして作れます)。"}
                           </p>
                         </div>
                       )}
@@ -1207,7 +1345,7 @@ export default function TaxReturnPage() {
                     <h3 className="font-semibold text-sm text-muted-foreground mb-2">税額計算</h3>
                     <div className="space-y-2">
                       <div className="flex justify-between">
-                        <span>課税所得金額</span>
+                        <span>課税所得金額{separateTaxSaved ? "（総合課税）" : ""}</span>
                         <span className="font-medium">{formatCurrency(taxReturn.taxable_income)}</span>
                       </div>
                       {bracketInfo && (
@@ -1216,9 +1354,21 @@ export default function TaxReturnPage() {
                         </p>
                       )}
                       <div className="flex justify-between">
-                        <span>所得税額</span>
-                        <span>{formatCurrency(taxReturn.income_tax)}</span>
+                        <span>所得税額{separateTaxSaved ? "（総合課税）" : ""}</span>
+                        <span>{formatCurrency(taxReturn.income_tax - (taxReturn.separate_tax ?? 0))}</span>
                       </div>
+                      {separateTaxSaved && (
+                        <>
+                          <div className="flex justify-between">
+                            <span>土地・建物の譲渡の税額（分離課税）</span>
+                            <span>{formatCurrency(taxReturn.separate_tax ?? 0)}</span>
+                          </div>
+                          <div className="flex justify-between font-medium">
+                            <span>所得税額の合計（申告書の ㉜）</span>
+                            <span>{formatCurrency(taxReturn.income_tax)}</span>
+                          </div>
+                        </>
+                      )}
                       {(taxReturn.housing_loan_credit_input ?? 0) > 0 && (
                         <>
                           <div className="flex justify-between">

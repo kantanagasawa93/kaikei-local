@@ -18,13 +18,19 @@ import type { EtaxContext, IsoDate } from "./types";
 import { type XmlNode, elc, el, ref } from "./xml-builder";
 import { PROCEDURE_NAMES, type ProcedureCode, isoToWareki } from "./codes";
 import { etaxText, genTel, genYyOfYear, genYymmdd, genZip, isValidWareki } from "./parts";
+import { refundAccountNodes } from "./refund-account";
 
 /** 申告の内容のうち、IT 部に書くもの */
 export interface ItFiling {
-  /** 手続き (RKO0010 / RSH0010 / RSH0030)。IT 部の TETSUZUKI に書く */
+  /** 手続き (RKO0010 / RSH0010 / RSH0030 / PKO0220)。IT 部の TETSUZUKI に書く */
   procedureCode: ProcedureCode;
   /** 課税期間 (消費税の手続きだけ)。KAZEI_KIKAN_FROM / KAZEI_KIKAN_TO に書く */
   kazeiKikan?: { from: IsoDate; to: IsoDate };
+  /**
+   * 還付される税金の受取口座 (KANPU_KINYUKIKAN) を出す。税金が戻る申告書・請求書の時だけ true にする
+   * (納める申告書に口座を入れない)。帳票の側の参照 (refundAccountRef) と同じ条件で渡す
+   */
+  refundAccount?: boolean;
 }
 
 /**
@@ -42,7 +48,7 @@ function textEl(tag: string, value: string): XmlNode {
 /**
  * 納税者の情報から作る要素 (ITdefinition.xsd の 1〜33 番)。出せない項目は入れない。
  */
-function taxpayerElements(ctx: EtaxContext): XmlNode[] {
+function taxpayerElements(ctx: EtaxContext, opts: { refundAccount?: boolean } = {}): XmlNode[] {
   const t = ctx.taxpayer;
   const out: XmlNode[] = [];
 
@@ -94,7 +100,9 @@ function taxpayerElements(ctx: EtaxContext): XmlNode[] {
   const shokugyo = etaxText(t.shokugyo, 20);
   if (shokugyo) out.push(textEl("SHOKUGYO", shokugyo));
 
-  // 27 還付先の口座 (KANPU_KINYUKIKAN) は出していない: 入力する画面が無い
+  // 27 還付先の口座 (税金が戻る申告書・請求書の時だけ。口座の項目が足りない時は出さない)
+  const account = opts.refundAccount ? refundAccountNodes(t.refund_account) : null;
+  if (account) out.push(elc("KANPU_KINYUKIKAN", account, { ID: "KANPU_KINYUKIKAN" }));
 
   // 29〜33 事業所
   const jigyoshoNm = etaxText(t.jigyosho_nm);
@@ -109,7 +117,7 @@ function taxpayerElements(ctx: EtaxContext): XmlNode[] {
   return out;
 }
 
-/** 納税者の情報のうち、IT 部に出る要素の ID */
+/** 納税者の情報のうち、IT 部に出る要素の ID (還付先の口座は含めない。口座への参照は refundAccountRef で作る) */
 export function itTaxpayerIds(ctx: EtaxContext): Set<string> {
   return new Set(taxpayerElements(ctx).map((n) => String(n.attrs?.ID)));
 }
@@ -126,7 +134,7 @@ export function itRef(ctx: EtaxContext, tag: string, idref: string): XmlNode | n
  * IT 部 (<IT VR="1.5" id="IT">…) を作る。
  */
 export function buildItSection(ctx: EtaxContext, filing: ItFiling): XmlNode {
-  const children: XmlNode[] = taxpayerElements(ctx);
+  const children: XmlNode[] = taxpayerElements(ctx, { refundAccount: filing.refundAccount });
 
   // 51 手続き (必須)。子は手続きの XSD が定義する (接頭辞なし)
   children.push(
@@ -137,7 +145,7 @@ export function buildItSection(ctx: EtaxContext, filing: ItFiling): XmlNode {
     )
   );
 
-  // 52 年分 (所得税)
+  // 52 年分 (所得税の申告)。繰戻し還付請求 (PKO0220) は、請求書の中に年分の欄があるので出さない
   if (filing.procedureCode === "RKO0010") {
     children.push(elc("NENBUN", genYyOfYear(ctx.fiscalYear), { ID: "NENBUN" }));
   }
@@ -150,14 +158,16 @@ export function buildItSection(ctx: EtaxContext, filing: ItFiling): XmlNode {
     );
   }
 
-  // 59 申告の種類
-  children.push(
-    elc(
-      "SHINKOKU_KBN",
-      [el("kubun_CD", SHINKOKU_KBN_KAKUTEI.code), el("kubun_NM", SHINKOKU_KBN_KAKUTEI.name)],
-      { ID: "SHINKOKU_KBN" }
-    )
-  );
+  // 59 申告の種類 (申告の手続きだけ。請求書には無い)
+  if (filing.procedureCode !== "PKO0220") {
+    children.push(
+      elc(
+        "SHINKOKU_KBN",
+        [el("kubun_CD", SHINKOKU_KBN_KAKUTEI.code), el("kubun_NM", SHINKOKU_KBN_KAKUTEI.name)],
+        { ID: "SHINKOKU_KBN" }
+      )
+    );
+  }
 
   return elc("IT", children, { VR: "1.5", id: "IT" });
 }

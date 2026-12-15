@@ -9,6 +9,8 @@
  * 構成:
  *   page 1: 確定申告書第一表 (KOA020-1)
  *   page 2: 確定申告書第二表 (KOA020-2) + 納税者情報
+ *   (土地・建物を売った年) 第三表 (KOA020-3)。第四表を付ける年は、第四表のページに分離譲渡の行を出す
+ *   (純損失の年・繰越損失を差し引く年) 第四表 (KOA020-4・5)
  *   page 3: 青色申告決算書 損益計算書 (KOA210-1)
  *   page 4: 月別売上仕入 + 貸借対照表 (KOA210-2, 4)
  *   page 5: 減価償却明細 (KOA210-3)
@@ -21,7 +23,16 @@ import type {
   BlueReturnData,
   TaxpayerInfo,
 } from "./index";
-import { lossFormAmounts, needsLossForm, type LossReturnData } from "./koa020";
+import {
+  bracketedAmount,
+  lossFormAmounts,
+  needsLossForm,
+  separateArticleText,
+  separateTaxTotal,
+  type LossReturnData,
+  type SeparateReturnData,
+  type SeparateReturnTerm,
+} from "./koa020";
 import { yearToWareki, formatWareki } from "./codes";
 
 interface PageCtx {
@@ -205,8 +216,14 @@ function drawIncomeReturnFirst(
   ctx = nextPageIfNeeded(ctx, 220);
   ctx.y -= 4;
   heading(ctx, "4. 税金の計算");
-  row(ctx, "課税される所得金額", d.kazei_shotoku);
-  row(ctx, "上記に対する税額", d.shotokuzei);
+  if (d.bunri) {
+    // 土地・建物を売った年: 第一表の課税される所得金額は空欄で、税額は総合課税と分離課税の合計
+    row(ctx, "課税される所得金額 (分離課税がある年は書かない)", "(空欄)");
+    row(ctx, "税額 (総合課税と分離課税の合計)", d.shotokuzei);
+  } else {
+    row(ctx, "課税される所得金額", d.kazei_shotoku);
+    row(ctx, "上記に対する税額", d.shotokuzei);
+  }
   if (d.jutaku_kojo) row(ctx, "住宅借入金等特別控除", d.jutaku_kojo);
   if (d.sashihiki_shotokuzei != null)
     row(ctx, "差引所得税額", d.sashihiki_shotokuzei);
@@ -248,13 +265,100 @@ function drawIncomeReturnFirst(
 }
 
 // ──────────────────────────────────────────────────────────
+// 第三表 (分離課税用)・第四表の分離譲渡の行
+// ──────────────────────────────────────────────────────────
+
+const SEPARATE_TERM_LABELS: Array<{ key: "short" | "long"; label: string }> = [
+  { key: "short", label: "短期・一般" },
+  { key: "long", label: "長期・一般" },
+];
+
+/** 土地・建物の譲渡の、区分ごとの行 (所在地・収入・必要経費・差引金額・特別控除額) */
+function drawSeparateTerm(ctx: PageCtx, label: string, t: SeparateReturnTerm) {
+  text(ctx, label, 60, { bold: true });
+  text(ctx, fitText(ctx, `所得の生ずる場所: ${t.place?.trim() || "(入っていません)"}`, ctx.width - 190), 140);
+  ctx.y -= 14;
+  row(ctx, "収入金額", t.income, { indent: 80 });
+  row(ctx, "必要経費 (取得費 + 譲渡費用)", t.expense, { indent: 80 });
+  const netted = Math.round(t.net) !== Math.round(t.gross);
+  row(ctx, netted ? `差引金額 (短期と長期を通算した後。通算する前 ${bracketedAmount(t.gross)})` : "差引金額", t.net, {
+    indent: 80,
+  });
+  if (t.special > 0) row(ctx, "特別控除額", t.special, { indent: 80 });
+}
+
+/** 特例適用条文の行。条文が 3 つあると金額の列には収まらないので、名前のすぐ右から書く */
+function drawSeparateArticles(ctx: PageCtx, b: SeparateReturnData) {
+  const articles = (b.articles ?? []).map(separateArticleText).join("、");
+  if (!articles) return;
+  text(ctx, "特例適用条文", 60);
+  text(ctx, fitText(ctx, articles, ctx.width - 200), 150);
+  ctx.y -= 14;
+}
+
+function drawSeparateReturn(ctx: PageCtx, d: IncomeReturnData, b: SeparateReturnData) {
+  text(ctx, "確定申告書 第三表 (分離課税用)", 40, { size: 16, bold: true });
+  ctx.y -= 24;
+  heading(ctx, "1. 分離課税の短期・長期譲渡所得に関する事項 (土地・建物)");
+  for (const { key, label } of SEPARATE_TERM_LABELS) {
+    const t = b[key];
+    if (t) drawSeparateTerm(ctx, label, t);
+  }
+  const special = Math.round(b.short?.special ?? 0) + Math.round(b.long?.special ?? 0);
+  row(ctx, "差引金額の合計額 (合計所得金額に足す額)", Math.round(b.short?.net ?? 0) + Math.round(b.long?.net ?? 0), {
+    bold: true,
+  });
+  if (special > 0) row(ctx, "特別控除額の合計額", special, { bold: true });
+  drawSeparateArticles(ctx, b);
+
+  ctx.y -= 4;
+  heading(ctx, "2. 所得金額 (差引金額 − 特別控除額)");
+  if (b.short) row(ctx, "短期譲渡 一般分", Math.round(b.short.net) - Math.round(b.short.special));
+  if (b.long) row(ctx, "長期譲渡 一般分", Math.round(b.long.net) - Math.round(b.long.special));
+
+  ctx.y -= 4;
+  heading(ctx, "3. 税金の計算");
+  if (d.goukei_shotoku != null) row(ctx, "総合課税の合計額 (第一表の合計)", d.goukei_shotoku);
+  if (d.kojo_goukei != null) row(ctx, "所得から差し引かれる金額 (第一表の控除合計)", d.kojo_goukei);
+  row(ctx, "課税される所得金額: 総合課税", b.kazei_sogo);
+  if (b.short) row(ctx, "課税される所得金額: 短期譲渡", b.short.kazei);
+  if (b.long) row(ctx, "課税される所得金額: 長期譲渡", b.long.kazei);
+  row(ctx, "税額: 総合課税", b.zei_sogo);
+  if (b.short) row(ctx, "税額: 短期譲渡 (30%)", b.short.zei);
+  if (b.long) row(ctx, "税額: 長期譲渡 (15%)", b.long.zei);
+  row(ctx, "税額の合計 (第一表の税額に書く)", separateTaxTotal(b), { bold: true });
+  ctx.y -= 6;
+  text(ctx, "※ 譲渡所得の内訳書【土地・建物用】は、このファイルに入っていません (e-Tax の画面で追加します)。", 60, {
+    size: 9,
+    color: [0.35, 0.35, 0.35],
+  });
+  ctx.y -= 14;
+}
+
+// ──────────────────────────────────────────────────────────
 // 第四表 (損失申告用)
 // ──────────────────────────────────────────────────────────
 
-function drawLossReturn(ctx: PageCtx, year: number, loss: LossReturnData) {
+function drawLossReturn(ctx: PageCtx, year: number, loss: LossReturnData, bunri?: SeparateReturnData) {
   text(ctx, "確定申告書 第四表 (損失申告用)", 40, { size: 16, bold: true });
   ctx.y -= 24;
   const v = lossFormAmounts(loss);
+  if (bunri) {
+    // 第四表を付ける年は、第三表を出さない。土地・建物の譲渡は、第四表 (一) の分離譲渡の行に書く
+    heading(ctx, "分離譲渡 (土地・建物。ほかの所得とは通算しない)");
+    for (const { key, label } of SEPARATE_TERM_LABELS) {
+      const t = bunri[key];
+      if (t) drawSeparateTerm(ctx, label, t);
+    }
+    const special = Math.round(bunri.short?.special ?? 0) + Math.round(bunri.long?.special ?? 0);
+    if (special > 0) row(ctx, "分離課税の譲渡所得の特別控除額の合計額", special, { bold: true });
+    drawSeparateArticles(ctx, bunri);
+    row(ctx, "税額: 総合課税", bunri.zei_sogo);
+    if (bunri.short) row(ctx, "税額: 短期譲渡 (課税される所得金額 × 30%)", bunri.short.zei);
+    if (bunri.long) row(ctx, "税額: 長期譲渡 (課税される所得金額 × 15%)", bunri.long.zei);
+    row(ctx, "税額の合計 (第一表の税額に書く)", separateTaxTotal(bunri), { bold: true });
+    ctx.y -= 4;
+  }
   if (loss.jouto) {
     heading(ctx, "1. 損失額又は所得金額 (損益の通算の前)");
     row(ctx, "経常所得 (事業・給与・公的年金等)", v.keijo, { bold: true });
@@ -293,8 +397,11 @@ function drawLossReturn(ctx: PageCtx, year: number, loss: LossReturnData) {
         c.year === year - 3 ? 0 : c.available - c.used
       );
     }
-    if (loss.income_after_carryforward != null)
-      row(ctx, "医療費控除などの計算に使う所得金額", loss.income_after_carryforward, { bold: true });
+  }
+  // 繰越損失を差し引く年と、土地・建物の譲渡 (分離課税) がある年に書く
+  if ((carried.length > 0 || bunri) && loss.income_after_carryforward != null) {
+    if (carried.length === 0) ctx.y -= 4;
+    row(ctx, "医療費控除などの計算に使う所得金額", loss.income_after_carryforward, { bold: true });
   }
 }
 
@@ -648,9 +755,15 @@ export async function buildEtaxConfirmationPdf(
   drawIncomeReturnSecond(ctx, input.income);
 
   // 第四表 (損失申告用): 純損失の年・前の年の損失を差し引く年
-  if (needsLossForm(input.income.sonshitsu)) {
+  const withLossForm = needsLossForm(input.income.sonshitsu);
+  // 第三表 (分離課税用): 土地・建物を売った年。第四表を付ける年は出さない
+  if (input.income.bunri && !withLossForm) {
     ctx = addPage(pdf, font, bold);
-    drawLossReturn(ctx, input.year, input.income.sonshitsu);
+    drawSeparateReturn(ctx, input.income, input.income.bunri);
+  }
+  if (withLossForm) {
+    ctx = addPage(pdf, font, bold);
+    drawLossReturn(ctx, input.year, input.income.sonshitsu!, input.income.bunri);
   }
 
   // Page 3+: 青色申告決算書

@@ -913,3 +913,18 @@ CREATE INDEX IF NOT EXISTS idx_bank_imports_acc ON bank_statement_imports(bank_a
 ALTER TABLE bank_transactions ADD COLUMN import_id TEXT REFERENCES bank_statement_imports(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_bank_tx_import ON bank_transactions(import_id);
 "#;
+
+/// v22: 土地・建物の譲渡 (分離課税) を、確定申告の計算に入れる。
+///
+/// tax_returns:
+///   separate_detail — 利用者の選択 (資産ごとの特別控除・所在地) と計算結果 (短期・長期の収入・取得費・譲渡費用・
+///                     通算した後の益・特別控除・課税される所得金額・税額) の JSON (separate-transfer.ts SeparateDetail)。
+///                     手放した土地・建物が無い年は NULL
+///   separate_tax    — 分離課税の税額 (申告書第三表の (87) + (88))。income_tax (申告書の ㉜) は、これを含んだ額。
+///                     taxable_income は総合課税の分だけ (第三表の (78))。繰戻し還付の上限は、income_tax からこの額を除いて求める
+///
+/// これまでの行は、土地・建物の譲渡を計算に入れていなかったので 0 / NULL (計算し直すと入る)
+pub const SCHEMA_V22_SQL: &str = r#"
+ALTER TABLE tax_returns ADD COLUMN separate_detail TEXT;
+ALTER TABLE tax_returns ADD COLUMN separate_tax INTEGER NOT NULL DEFAULT 0;
+"#;

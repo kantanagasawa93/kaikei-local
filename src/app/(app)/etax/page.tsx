@@ -38,7 +38,7 @@ import {
 } from "lucide-react";
 import type { TaxReturn, JournalLine, WithholdingSlip, FixedAsset, FixedAssetDepreciation } from "@/types";
 import { loadAccountDirectory, type AccountCategoryMap } from "@/lib/accounts";
-import { LOSS_CARRYFORWARD_YEARS } from "@/lib/income-tax-return";
+import { LOSS_CARRYFORWARD_YEARS, carrybackClaimFromReturns } from "@/lib/income-tax-return";
 import {
   EMPTY_YOTEI_NOUZEI,
   aggregateBlueReturnData,
@@ -46,6 +46,7 @@ import {
   buildConsumptionTaxSimplifiedXtx,
   buildConsumptionTaxStandardXtx,
   buildEtaxConfirmationPdf,
+  buildLossCarrybackClaimXtx,
   buildShotokuShinkokuXtx,
   computeBlueProfitLoss,
   consumptionResultToSimplifiedData,
@@ -53,19 +54,26 @@ import {
   consumptionResultToStandardData,
   crossCheckCarriedLosses,
   crossCheckFixedAssets,
+  crossCheckSeparateTransfers,
   crossCheckShotoku,
   fixedAssetsToDepreciationItems,
   fixedAssetsToSubsidyStatements,
+  hasRefundAccount,
+  lossCarrybackClaimNotes,
+  lossCarrybackClaimProblems,
   loadTaxpayerInfo,
   loadYoteiNouzei,
   saveYoteiNouzei,
+  shohiHasRefund,
   splitErrors,
   taxReturnToIncomeReturnData,
+  taxReturnToTransferStatements,
   validateTaxpayer,
   applyWithholdingSlips,
   type BalanceSheetAggregate,
   type EtaxContext,
   type JournalLike,
+  type LossCarrybackClaimData,
   type TaxpayerInfo,
   type YoteiNouzei,
 } from "@/lib/etax";
@@ -98,6 +106,8 @@ interface ShohiState {
 interface YearData {
   year: number;
   taxReturn: TaxReturn | null;
+  /** 前の年の申告 (純損失の繰戻し還付請求書の計算に使う)。無ければ null */
+  prevReturn: TaxReturn | null;
   yotei: YoteiNouzei;
   /** 予定納税額を読めなかった (0 円として申告書を作らないよう、所得税の生成を止める) */
   yoteiFailed: boolean;
@@ -120,6 +130,10 @@ interface Generated {
   shotokuWarnings?: string[];
   shohi?: GeneratedFile;
   pdf?: { name: string; bytes: Blob; url: string };
+  /** 純損失の繰戻し還付請求書 (確定申告とは別の手続きのファイル) */
+  claim?: GeneratedFile;
+  /** 請求書について、利用者に知らせること */
+  claimNotes?: string[];
 }
 
 const yenText = (n: number): string => `¥${Math.round(n).toLocaleString("ja-JP")}`;
@@ -143,10 +157,11 @@ async function loadShohiState(year: number): Promise<ShohiState> {
 
 async function loadYearData(year: number): Promise<YearData> {
   const errors: string[] = [];
-  const [tr, yotei, shohi] = await Promise.allSettled([
+  const [tr, yotei, shohi, prev] = await Promise.allSettled([
     supabase.from("tax_returns").select("*").eq("year", year).limit(1),
     loadYoteiNouzei(year),
     loadShohiState(year),
+    supabase.from("tax_returns").select("*").eq("year", year - 1).limit(1),
   ]);
 
   let taxReturn: TaxReturn | null = null;
@@ -155,6 +170,9 @@ async function loadYearData(year: number): Promise<YearData> {
   } else {
     errors.push("確定申告の計算結果を読み込めませんでした。");
   }
+  // 前の年の申告は、繰戻し還付請求書を作る時にだけ使う (読めない時は、請求書を作れないだけ)
+  const prevReturn =
+    prev.status === "fulfilled" && !prev.value.error ? (((prev.value.data as TaxReturn[] | null) ?? [])[0] ?? null) : null;
   if (yotei.status === "rejected") {
     errors.push("予定納税額を読み込めませんでした。読み込めるまで、所得税の申告の XTX は作れません。");
   }
@@ -165,11 +183,24 @@ async function loadYearData(year: number): Promise<YearData> {
   return {
     year,
     taxReturn,
+    prevReturn,
     yotei: yotei.status === "fulfilled" ? yotei.value : { ...EMPTY_YOTEI_NOUZEI },
     yoteiFailed: yotei.status === "rejected",
     shohi: shohi.status === "fulfilled" ? shohi.value : null,
     errors,
   };
+}
+
+/**
+ * 純損失の繰戻し還付請求書の中身。この年分が青色申告で、繰り戻す額を入れていて、前の年の申告 (青色) がある時だけ。
+ * 還付金額は、前の年の申告 (このアプリの計算) から、請求書の計算書と同じ順に求める
+ */
+function claimDataOf(year: number, taxReturn: TaxReturn | null, prevReturn: TaxReturn | null): LossCarrybackClaimData | null {
+  if (!taxReturn || taxReturn.return_type !== "blue") return null;
+  const carryback = taxReturn.loss_carryback ?? 0;
+  if (carryback <= 0) return null;
+  const claim = carrybackClaimFromReturns(prevReturn, carryback);
+  return claim ? { lossYear: year, netLoss: taxReturn.net_loss ?? 0, claim } : null;
 }
 
 /** localDb は失敗しても投げないので、error を見てから data を使う */
@@ -189,7 +220,7 @@ export default function EtaxPage() {
   const [message, setMessage] = useState<string | null>(null);
   const [generated, setGenerated] = useState<Generated | null>(null);
   // 「生成済みのXTX/PDFを画面上で見る」プレビュー切替
-  const [preview, setPreview] = useState<"none" | "shotoku" | "shohi" | "pdf">("none");
+  const [preview, setPreview] = useState<"none" | "shotoku" | "shohi" | "pdf" | "claim">("none");
   // 確認用 PDF の Object URL (作り直す時・年分を切り替える時・ページを離れる時に破棄する)
   const pdfUrlRef = useRef<string | null>(null);
 
@@ -261,6 +292,12 @@ export default function EtaxPage() {
 
   // 第 3 期分の税額 (納める税金 / 還付される税金) の見込み。XTX に入るのと同じ計算
   const incomePreview = taxReturn ? taxReturnToIncomeReturnData(taxReturn, { yoteiNouzei: yoteiTotal }) : null;
+
+  // 純損失の繰戻し還付請求書 (青色申告の年に、繰り戻す額を入れた時だけ)
+  const claimData = claimDataOf(year, taxReturn, data?.prevReturn ?? null);
+  const carryback = taxReturn?.return_type === "blue" ? (taxReturn.loss_carryback ?? 0) : 0;
+  const claimProblems = claimData ? lossCarrybackClaimProblems(claimData) : [];
+  const canGenerateClaim = taxpayerOk && !!claimData && claimProblems.length === 0;
 
   // ── 予定納税額 ──
   const editYotei = (key: keyof YoteiNouzei, raw: string) => {
@@ -374,14 +411,17 @@ export default function EtaxPage() {
 
       // 補助金を受けて買った資産があれば、国庫補助金等の明細書を付ける (白色でも)
       const subsidies = fixedAssetsToSubsidyStatements(assets, targetYear);
+      // 車・機械などを売った年は、譲渡所得の内訳書【総合譲渡用】を資産ごとに付ける (確定申告ページの計算結果から)
+      const transfers = taxReturnToTransferStatements(taxReturn);
       const assetLines = journalsAll.flatMap((j) => (j.lines ?? []).map((l) => ({ ...l, date: j.date })));
       const warnings = [
         // 税額が変わる食い違いを先に出す
         ...crossCheckCarriedLosses(taxReturn, priorReturns),
-        ...crossCheckShotoku(income, blue, { balanceSheet }),
+        ...crossCheckSeparateTransfers(taxReturn, assets),
+        ...crossCheckShotoku(income, blue, { balanceSheet, transfers, refundAccount: hasRefundAccount(taxpayer) }),
         ...crossCheckFixedAssets(assets, assetLines, targetYear, subsidies),
       ];
-      const xtx = buildShotokuShinkokuXtx(ctx, { income, blue, subsidies });
+      const xtx = buildShotokuShinkokuXtx(ctx, { income, blue, subsidies, transfers });
       const blob = new Blob([xtx.xml], { type: "application/xml" });
 
       // 内容確認用 PDF も一緒に作る
@@ -445,7 +485,59 @@ export default function EtaxPage() {
         ...(p?.year === targetYear ? p : { year: targetYear }),
         shohi: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
       }));
-      setMessage(`消費税の申告 (${result.methodName}) の XTX を作りました: ${xtx.suggestedFileName}`);
+      setMessage(
+        `消費税の申告 (${result.methodName}) の XTX を作りました: ${xtx.suggestedFileName}` +
+          (shohiHasRefund({ total_nofu: result.total }) && !hasRefundAccount(taxpayer)
+            ? "\n還付になる申告ですが、還付金の受取口座が入っていません。納税者情報の設定で口座を登録して作り直すか、e-Tax の画面で入れてください。"
+            : "")
+      );
+    } catch (e) {
+      setMessage(`生成失敗: ${errorText(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // ── 生成: 純損失の繰戻し還付請求の XTX (PKO0220) ──
+  const handleGenerateClaim = async () => {
+    if (!taxpayer || !taxpayerOk) return;
+    const targetYear = year;
+    setBusy(true);
+    setMessage(null);
+    try {
+      // 作る直前に、この年分と前の年分の申告を読み直す (ほかのページで計算し直した後の額で作る)
+      const fresh = await loadYearData(targetYear);
+      setLoaded((p) => (p?.year === targetYear ? fresh : p));
+      const freshData = claimDataOf(targetYear, fresh.taxReturn, fresh.prevReturn);
+      if (!freshData) {
+        setMessage(
+          `${targetYear - 1}年分の申告 (青色申告) が、このアプリにありません。繰戻し還付請求書は、e-Tax の画面か書面で作ってください。`
+        );
+        return;
+      }
+      const problems = lossCarrybackClaimProblems(freshData);
+      if (problems.length > 0) {
+        setMessage(`繰戻し還付請求書を作れません: ${problems.join(" ")}`);
+        return;
+      }
+      const ctx = buildContext(targetYear, taxpayer);
+      const xtx = buildLossCarrybackClaimXtx(ctx, freshData);
+      const notes = lossCarrybackClaimNotes(ctx, freshData);
+      const entered = fresh.taxReturn?.loss_carryback ?? 0;
+      if (entered > freshData.claim.used) {
+        notes.unshift(
+          `繰り戻す額として入れた ${yenText(entered)} のうち、${targetYear - 1}年分の課税される所得金額 ` +
+            `(${yenText(freshData.claim.prevTaxable)}) を超える分は、還付にも繰越しにもなりません。` +
+            "確定申告ページで、繰り戻す額を見直してください。"
+        );
+      }
+      const blob = new Blob([xtx.xml], { type: "application/xml" });
+      setGenerated((p) => ({
+        ...(p?.year === targetYear ? p : { year: targetYear }),
+        claim: { name: xtx.suggestedFileName, bytes: blob, xml: xtx.xml },
+        claimNotes: notes,
+      }));
+      setMessage(`純損失の繰戻し還付請求書の XTX を作りました: ${xtx.suggestedFileName}`);
     } catch (e) {
       setMessage(`生成失敗: ${errorText(e)}`);
     } finally {
@@ -616,7 +708,9 @@ export default function EtaxPage() {
         <CardContent className="space-y-3">
           <p className="text-sm text-muted-foreground">
             確定申告書 (KOA020) {taxReturn?.return_type === "blue" ? "と青色申告決算書 (KOA210) " : ""}
-            を入れた 1 つの XTX ファイル (RKO0010) を作ります。作ったファイルは、下の ③
+            を入れた 1 つの XTX ファイル (RKO0010) を作ります。補助金を受けて買った資産がある年は国庫補助金等の明細書を、
+            車・機械などを売った年は譲渡所得の内訳書【総合譲渡用】を、土地・建物を売った年は申告書第三表 (分離課税用)
+            を、同じファイルに付けます (譲渡所得の内訳書【土地・建物用】は入りません)。作ったファイルは、下の ③
             の手順で e-Tax に読み込んで、内容を確かめてください。
           </p>
 
@@ -713,6 +807,73 @@ export default function EtaxPage() {
               </ul>
             </div>
           )}
+
+          {/* 純損失の繰戻し還付請求書 (確定申告とは別の手続きのファイル)。繰り戻す額を入れた年だけ */}
+          {carryback > 0 && (
+            <div className="rounded-md border p-3 space-y-2">
+              <p className="text-sm font-medium">
+                純損失の繰戻し還付請求書{" "}
+                <span className="font-normal text-muted-foreground">(確定申告とは別のファイル。同じ期限までに出します)</span>
+              </p>
+              {claimData ? (
+                <>
+                  <p className="text-sm tabular-nums">
+                    {year}年分の純損失 {yenText(claimData.netLoss)} のうち {yenText(claimData.claim.used)} を、{year - 1}
+                    年分に繰り戻す → <b>還付請求金額 {yenText(claimData.claim.refund)}</b>
+                  </p>
+                  <dl className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-0.5 text-xs text-muted-foreground tabular-nums max-w-xl">
+                    <dt>⑦ {year - 1}年分の課税される所得金額</dt>
+                    <dd className="text-right">{yenText(claimData.claim.prevTaxable)}</dd>
+                    <dt>⑬ ⑦ に対する税額 (百円未満切捨て)</dt>
+                    <dd className="text-right">{yenText(claimData.claim.prevTaxTotal)}</dd>
+                    <dt>⑭ {year - 1}年分の、源泉徴収税額を差し引く前の所得税額</dt>
+                    <dd className="text-right">{yenText(claimData.claim.prevTaxBeforeWithholding)}</dd>
+                    <dt>⑮ 繰戻し後の課税される所得金額 (千円未満切捨て)</dt>
+                    <dd className="text-right">{yenText(claimData.claim.afterTaxable)}</dd>
+                    <dt>㉑ ⑮ に対する税額 (百円未満切捨て)</dt>
+                    <dd className="text-right">{yenText(claimData.claim.afterTaxTotal)}</dd>
+                    <dt>㉒ 還付金額 (⑬ − ㉑ と ⑭ の少ない方)</dt>
+                    <dd className="text-right">{yenText(claimData.claim.refund)}</dd>
+                  </dl>
+                </>
+              ) : (
+                <p className="text-sm text-yellow-700">
+                  {year - 1}年分の申告 (青色申告) が、このアプリにありません。繰戻し還付請求書は、e-Tax の画面か書面で作ってください。
+                </p>
+              )}
+              {claimProblems.map((text) => (
+                <p key={text} className="text-xs text-yellow-700">
+                  {text}
+                </p>
+              ))}
+              <div className="flex gap-2 flex-wrap">
+                <Button variant="outline" onClick={handleGenerateClaim} disabled={!canGenerateClaim || busy}>
+                  <FileText className="h-4 w-4 mr-1" />
+                  繰戻し還付請求書を作る
+                </Button>
+                {gen?.claim && (
+                  <>
+                    <Button variant="outline" onClick={() => downloadBlob(gen.claim!.name, gen.claim!.bytes)}>
+                      <Download className="h-4 w-4 mr-1" />
+                      請求書をダウンロード
+                    </Button>
+                    <Button variant="ghost" onClick={() => setPreview(preview === "claim" ? "none" : "claim")}>
+                      {preview === "claim" ? <EyeOff className="h-4 w-4 mr-1" /> : <Eye className="h-4 w-4 mr-1" />}
+                      請求書の中身
+                    </Button>
+                  </>
+                )}
+              </div>
+              {gen?.claim && <p className="text-xs text-muted-foreground font-mono">{gen.claim.name}</p>}
+              {gen?.claimNotes && gen.claimNotes.length > 0 && (
+                <ul className="list-disc pl-5 space-y-1 text-xs text-muted-foreground">
+                  {gen.claimNotes.map((text) => (
+                    <li key={text}>{text}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </CardContent>
       </Card>
 
@@ -770,6 +931,7 @@ export default function EtaxPage() {
               <span>
                 {preview === "shotoku" && "所得税申告 XTX の中身"}
                 {preview === "shohi" && "消費税申告 XTX の中身"}
+                {preview === "claim" && "繰戻し還付請求書 XTX の中身"}
                 {preview === "pdf" && "確認用 PDF プレビュー"}
               </span>
               <Button variant="ghost" size="sm" onClick={() => setPreview("none")}>
@@ -787,6 +949,11 @@ export default function EtaxPage() {
             {preview === "shohi" && gen.shohi && (
               <pre className="text-xs font-mono bg-muted/50 border rounded-md p-3 max-h-[60vh] overflow-auto whitespace-pre-wrap break-all">
                 {gen.shohi.xml}
+              </pre>
+            )}
+            {preview === "claim" && gen.claim && (
+              <pre className="text-xs font-mono bg-muted/50 border rounded-md p-3 max-h-[60vh] overflow-auto whitespace-pre-wrap break-all">
+                {gen.claim.xml}
               </pre>
             )}
             {preview === "pdf" && gen.pdf && (
@@ -898,18 +1065,19 @@ export default function EtaxPage() {
       <div className="rounded-md bg-muted/50 border p-4 text-xs space-y-1 text-muted-foreground">
         <p className="font-medium text-foreground">⚠️ このファイルについて、確かめてあること・いないこと</p>
         <p>
-          XTX は、国税庁が公開している e-Tax 仕様書の XML スキーマ (確定申告書 KOA020 v23.0 = 令和7年分 / 青色申告決算書
-          KOA210 v11.0 / 消費税の申告書 SHA010 v10.0・SHA020 v9.0 / 付表 1-3・2-3・4-3・5-3・6) に合う形で作っています。
-          アプリの側で確かめているのは「スキーマに合っていること」までです。
+          XTX は、国税庁が公開している e-Tax 仕様書の XML スキーマ (確定申告書 KOA020 v23.0 = 令和7年分・第一表〜第四表 / 青色申告決算書
+          KOA210 v11.0 / 国庫補助金等の明細書 KOB210 v3.0 / 譲渡所得の内訳書【総合譲渡用】 KOC020 v8.0 /
+          繰戻し還付請求書 KOZ090 v7.0 / 消費税の申告書 SHA010 v10.0・SHA020 v9.0 / 付表 1-3・2-3・4-3・5-3・6)
+          に合う形で作っています。アプリの側で確かめているのは「スキーマに合っていること」までです。
         </p>
         <p>
           e-Tax が実際に読み込めるか・帳票どうしの金額の照合に通るかは、上の「内容確認」で読み込んで確かめてください。
           令和7年分以外の年分でも同じ様式で作るので、年分に合った様式かどうかも「内容確認」の表示で確かめてください。
         </p>
         <p>
-          還付を受ける口座・マイナンバー (本人・配偶者・親族) は、ファイルに入っていません。譲渡所得の内訳書・
-          住宅借入金等特別控除額の計算明細書・純損失の繰戻し還付請求書も入りません (当てはまる年は、ファイルを作った時に
-          案内します)。未署名なので、署名と送信は e-Tax の側で行います。
+          マイナンバー (本人・配偶者・親族) は、ファイルに入っていません。還付金の受取口座は、納税者情報に登録してある時に、
+          税金が戻る申告書・請求書にだけ入れます。住宅借入金等特別控除額の計算明細書は入りません
+          (当てはまる年は、ファイルを作った時に案内します)。未署名なので、署名と送信は e-Tax の側で行います。
         </p>
       </div>
     </div>

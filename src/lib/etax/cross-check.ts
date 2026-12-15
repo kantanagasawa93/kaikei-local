@@ -10,8 +10,13 @@
  *   - 「所得の内訳」で源泉徴収税額を書いた行には、支払者の名前 (ABD00040) と所在地・法人番号 (ABD00030) が要る
  *   - 申告書の給与の収入 (ABB00080) = 給与の源泉徴収票の支払金額の合計 (確定申告ページで計算し直したか)
  *   - 申告書の公的年金等の収入 (ABB00100) = 公的年金等の源泉徴収票の支払金額の合計
- *   - 所得金額調整控除 (第一表の「区分」と、第二表の対象の人)・住宅借入金等特別控除・家族のマイナンバー・寄附金・
- *     総合課税の譲渡所得・純損失の繰戻し還付は、このファイルに入れていない書類・欄があるので案内する
+ *   - 所得金額調整控除 (第一表の「区分」と、第二表の対象の人)・住宅借入金等特別控除・家族のマイナンバー・寄附金は、
+ *     このファイルに入れていない書類・欄があるので案内する
+ *   - 純損失の繰戻し還付: 還付請求書は別の手続きのファイル (e-Tax ページで作る) なので、出し忘れないよう案内する
+ *   - 税金が戻る申告で、還付金の受取口座が登録されていない時は案内する
+ *   - 総合課税の譲渡所得: 譲渡所得の内訳書【総合譲渡用】を付けた時は、アプリが書かない欄を案内する
+ *   - 土地・建物の譲渡 (分離課税): 第三表に入れたこと・内訳書【土地・建物用】は入っていないこと・所在地の入れ忘れ・
+ *     e-Tax がエラーにする組み合わせ (居住用の特別控除と住宅借入金等特別控除)・台帳が計算の後で変わっていないか
  *   - 第四表 (損失申告用) を付ける年: 第四表 (一) の合計 = 第一表の合計 (⑫)
  *   - 決算書の減価償却費 (AMF00290) = 減価償却費の計算 (3 ページ目) の本年分の必要経費算入額の合計
  *   - 貸借対照表の期末: 資産の合計 (AMG00440) = 負債・資本の合計 (AMG00760)
@@ -21,13 +26,15 @@
  * 見つけても、ファイルは作る (止めない)。利用者に見せて、元のデータを直してもらう。
  */
 
-import { lossFormAmounts, needsLossForm, type IncomeReturnData } from "./koa020";
+import { lossFormAmounts, needsLossForm, separateTaxTotal, type IncomeReturnData } from "./koa020";
 import { INCOME_DETAIL_KIND } from "./mapping";
 import { INCOME_ADJUSTMENT_SALARY_THRESHOLD } from "@/lib/tax-calculator";
 import { type BlueReturnData, computeBlueProfitLoss } from "./koa210";
 import type { BalanceSheetAggregate } from "./mapping";
 import type { SubsidyStatement } from "./kob210";
-import { compareLedgerWithBooks, subsidyReceivedLater } from "@/lib/fixed-assets";
+import type { GeneralTransferStatement } from "./koc020";
+import { compareLedgerWithBooks, separateTransferPartsForYear, subsidyReceivedLater } from "@/lib/fixed-assets";
+import { parseSeparateDetail } from "@/lib/separate-transfer";
 import { carriedLossMismatches, parseLossDetail } from "@/lib/income-tax-return";
 import type { FixedAsset, TaxReturn } from "@/types";
 
@@ -58,6 +65,31 @@ export function crossCheckCarriedLosses(
   );
 }
 
+/**
+ * 土地・建物の譲渡 (分離課税): 固定資産台帳のいまの内容と、確定申告ページで計算した時の内容の食い違い。
+ * 台帳で土地・建物を手放した (取り消した・金額を直した) 後に計算し直していないと、申告書に入る額が古いままになる。
+ * この機能が入る前に計算した申告 (列が空) で、その年に土地・建物を手放している時も、ここで分かる
+ */
+export function crossCheckSeparateTransfers(
+  taxReturn: Pick<TaxReturn, "year" | "separate_detail">,
+  assets: FixedAsset[],
+): string[] {
+  const signature = (ps: { id: string; term: string; revenue: number; cost: number | null; expense: number }[]) =>
+    ps
+      .map((p) => `${p.id}:${p.term}:${p.revenue}:${p.cost}:${p.expense}`)
+      .sort()
+      .join("|");
+  const now = separateTransferPartsForYear(assets, Number(taxReturn.year)).filter((p) => p.gain !== null);
+  const saved = parseSeparateDetail(taxReturn.separate_detail).result?.parts ?? [];
+  if (signature(now) === signature(saved)) return [];
+  return [
+    `${taxReturn.year}年に手放した土地・建物 (固定資産台帳) の内容が、確定申告ページで計算した時と違います` +
+      (saved.length === 0 ? " (土地・建物の譲渡が、まだ計算に入っていません)" : "") +
+      "。土地・建物の譲渡は、ほかの所得と分けて税額を計算し、申告書第三表に書きます。確定申告ページで計算し直してから、" +
+      "もう一度ファイルを作ってください。",
+  ];
+}
+
 /** 辻褄が合わない点を、利用者に見せる文で返す。空なら問題なし */
 export function crossCheckShotoku(
   income: IncomeReturnData,
@@ -65,6 +97,10 @@ export function crossCheckShotoku(
   opts: {
     /** 貸借対照表を作った時の情報 (buildBalanceSheet)。合わない時の原因を示すのに使う */
     balanceSheet?: BalanceSheetAggregate;
+    /** このファイルに付ける譲渡所得の内訳書【総合譲渡用】(資産ごと) */
+    transfers?: GeneralTransferStatement[];
+    /** 還付金の受取口座を書けるか (hasRefundAccount)。false の時だけ、税金が戻る申告で案内する */
+    refundAccount?: boolean;
   } = {},
 ): string[] {
   const issues: string[] = [];
@@ -166,17 +202,93 @@ export function crossCheckShotoku(
           : "")
     );
   }
-  if ((income.jouto_ichiji ?? []).length > 0) {
+  const statements = opts.transfers ?? [];
+  if (statements.length > 0) {
+    const noBuyer = statements.filter((s) => !(s.buyer ?? "").trim()).map((s) => s.name);
     issues.push(
-      "総合課税の譲渡所得 (手放した資産) があります。「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」は、このファイルに入っていません。" +
-        "e-Tax で読み込んだ後、画面で作って付けてください (資産の種類・取得した日・売った相手・取得費・譲渡費用は、確定申告ページの説明に出ています)。"
+      `総合課税の譲渡所得 (手放した資産) の「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」を ${statements.length} 枚付けました (資産ごとに 1 枚)。` +
+        "売買契約の日・売った相手の住所・購入先・代金の受領状況は入っていません。e-Tax で読み込んだ後、内容を確かめて、要るものを足してください。" +
+        (noBuyer.length > 0
+          ? ` 売った相手が入っていない資産があります (${noBuyer.join("・")})。固定資産台帳の「直す」で入れて、確定申告ページで計算し直すと入ります。`
+          : "")
     );
+  } else if ((income.jouto_ichiji ?? []).length > 0) {
+    issues.push(
+      "総合課税の譲渡所得 (手放した資産) があります。「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」は、このファイルに入っていません" +
+        "(資産ごとの内訳が保存されていないため)。確定申告ページで計算し直してから、もう一度ファイルを作ってください。"
+    );
+  }
+  const bunri = income.bunri;
+  if (bunri) {
+    const withLossForm = needsLossForm(income.sonshitsu);
+    const terms = [
+      { label: "短期", t: bunri.short },
+      { label: "長期", t: bunri.long },
+    ].filter((r): r is { label: string; t: NonNullable<typeof bunri.short> } => !!r.t);
+    const total = separateTaxTotal(bunri);
+    if (Math.round(income.shotokuzei) !== total) {
+      issues.push(
+        `申告書第一表の税額 (${yen(income.shotokuzei)}) と、総合課税・分離課税の税額の合計 (${yen(total)}) が違います。` +
+          "確定申告ページで計算し直してください。"
+      );
+    }
+    issues.push(
+      (withLossForm
+        ? "土地・建物の譲渡 (分離課税) を、第四表 (一) の「分離譲渡」の行に書きました (第四表を付ける年は、第三表を出しません)。" +
+          "この組み合わせは、e-Tax の「内容確認」でまだ確かめていません。読み込んだ後、第四表 (一) の分離譲渡の行と、第一表の税額 (㉜) を確かめてください。"
+        : "土地・建物の譲渡 (分離課税) を、申告書第三表に書きました。第一表の「課税される所得金額」(㉛) は空欄で、" +
+          "「税額」(㉜) に第三表の合計 (94) を書いています。") +
+        "「譲渡所得の内訳書（確定申告書付表兼計算明細書）【土地・建物用】」は、このファイルに入っていません。" +
+        "e-Tax で読み込んだ後に帳票を追加して、確定申告ページの「資産ごとの内訳」の内容 (と、土地の面積・買主の住所・" +
+        "代金を受け取った日など) を入れてください。"
+    );
+    const noPlace = terms.filter((r) => !(r.t.place ?? "").trim()).map((r) => r.label);
+    if (noPlace.length > 0) {
+      issues.push(
+        `土地・建物の所在地 (「所得の生ずる場所」) が入っていません (${noPlace.join("・")})。確定申告ページの「土地・建物の譲渡」で` +
+          "所在地を入れて計算し直すか、e-Tax で読み込んだ後に画面で入れてください。"
+      );
+    }
+    if (terms.some((r) => Math.round(r.t.net) !== Math.round(r.t.gross))) {
+      issues.push(
+        "短期と長期の譲渡の損益を通算しています。「差引金額」には通算した後の額を、その下の段に通算する前の額を括弧書きで" +
+          "書いています。e-Tax で読み込んだ後、表示を確かめてください。"
+      );
+    }
+    const articles = bunri.articles ?? [];
+    if (articles.length > 3) {
+      issues.push(
+        `特例適用条文が ${articles.length} つあります。申告書第三表に書けるのは 3 つまでなので、4 つ目からは e-Tax の画面で確かめてください。`
+      );
+    }
+    if (articles.length > 0) {
+      issues.push(
+        "土地・建物の譲渡の特別控除を受ける時は、特例ごとに決められた書類 (収用証明書・住民票の写しなど) を付けます。" +
+          "このファイルには入っていません。e-Tax の画面で添付するか、別に出してください。"
+      );
+    }
+    // 住宅借入金等特別控除は、住み始めた年・その前の 2 年・後の 3 年に、居住用財産の 3,000 万円控除 (措法 35 条 1 項) を
+    // 受けると使えない。e-Tax は、内訳書【土地・建物用】にこの条文を書いて、住宅借入金等特別控除も入れた申告をエラーにする
+    if ((income.jutaku_kojo ?? 0) > 0 && articles.some((a) => a.jo === 35 && !a.no)) {
+      issues.push(
+        "住宅借入金等特別控除と、居住用財産の 3,000 万円の特別控除 (措法 35 条 1 項) の両方が入っています。" +
+          "同じ年には受けられません (e-Tax も、内訳書【土地・建物用】にこの条文を書くとエラーにします)。" +
+          "確定申告ページで、どちらかを外して計算し直してください。"
+      );
+    }
   }
   if ((income.kurimodoshi ?? 0) > 0) {
     issues.push(
       `純損失のうち ${yen(income.kurimodoshi ?? 0)} を、前の年に繰り戻す計算にしています。「純損失の金額の繰戻しによる所得税の還付請求書」は、` +
-        "このファイルに入っていません。確定申告書と同じ時 (期限内) に、e-Tax の「申請・届出」か書面で出してください" +
-        "(出さないと、この分は翌年に繰り越せません。第四表の「翌年以後に繰り越す損失額」から除いています)。"
+        "確定申告とは別の手続きなので、このファイルには入りません。このページの「繰戻し還付請求書を作る」で請求書のファイルを作り、" +
+        "確定申告書と同じ時 (期限内) に出してください" +
+        "(出さないと、この分は還付も繰越しもされません。第四表の「翌年以後に繰り越す損失額」から除いています)。"
+    );
+  }
+  if (opts.refundAccount === false && (income.kanpu_zeikin ?? 0) > 0) {
+    issues.push(
+      `還付される税金 (${yen(income.kanpu_zeikin ?? 0)}) がありますが、還付金の受取口座が入っていません。` +
+        "納税者情報の設定で口座を登録して作り直すか、e-Tax で読み込んだ後に画面で入れてください。"
     );
   }
   if ((income.jutaku_kojo ?? 0) > 0) {

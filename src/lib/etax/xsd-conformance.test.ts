@@ -26,11 +26,13 @@ import path from "node:path";
 import { NAMESPACES, PROCEDURE_CODES, FORM_VERSIONS } from "./codes";
 import { wrapInEnvelope } from "./envelope";
 import { buildItSection } from "./it-section";
-import { buildKOA020Part, type IncomeReturnData } from "./koa020";
+import { bracketedAmount, buildKOA020Part, separateArticleText, type IncomeReturnData } from "./koa020";
 import { buildKOA210Part, computeBlueProfitLoss, type BlueReturnData } from "./koa210";
-import { crossCheckShotoku } from "./cross-check";
+import { crossCheckSeparateTransfers, crossCheckShotoku } from "./cross-check";
 import { buildShotokuShinkokuXtx } from "./rko0010";
 import { buildKOB210Part } from "./kob210";
+import { buildKOC020Part } from "./koc020";
+import { buildLossCarrybackClaimXtx, lossCarrybackClaimNotes, lossCarrybackClaimProblems } from "./koz090";
 import { buildConsumptionTaxStandardXtx } from "./rsh0010";
 import { buildConsumptionTaxSimplifiedXtx } from "./rsh0030";
 import {
@@ -43,11 +45,13 @@ import {
   fixedAssetsToSubsidyStatements,
   applyWithholdingSlips,
   taxReturnToIncomeReturnData,
+  taxReturnToTransferStatements,
   withholdingSlipsToIncomeDetails,
 } from "./mapping";
-import { computeIncomeTaxReturn, type TransferPart } from "@/lib/income-tax-return";
+import { computeIncomeTaxReturn, lossCarrybackClaim, type TransferPart } from "@/lib/income-tax-return";
 import type { FamilyInfo } from "@/lib/family-deductions";
-import { transferPartsForYear } from "@/lib/fixed-assets";
+import type { SeparateTransferPart } from "@/lib/separate-transfer";
+import { separateTransferPartsForYear, transferPartsForYear } from "@/lib/fixed-assets";
 import type { FixedAsset, FixedAssetDepreciation } from "@/types";
 import { SIMPLIFIED_BUSINESS_TYPES, computeConsumptionTax } from "@/lib/consumption-tax";
 import type { EtaxContext } from "./types";
@@ -68,6 +72,7 @@ import {
   INCOME_MANY_ROWS,
   INCOME_MINIMAL,
   INCOME_REFUND,
+  INCOME_SEPARATE,
   SHOHI_SIMPLIFIED,
   SHOHI_SIMPLIFIED_FULL,
   SHOHI_STANDARD,
@@ -84,6 +89,7 @@ const SCHEMAS = {
   RKO0010: "shotoku/RKO0010-250.xsd",
   RSH0010: "shohi/RSH0010-232.xsd",
   RSH0030: "shohi/RSH0030-232.xsd",
+  PKO0220: "shotoku/PKO0220-231.xsd",
 } as const;
 
 const missing = [
@@ -144,6 +150,7 @@ const incomeCases: Array<[string, IncomeReturnData]> = [
   ["最小 (画面が作る範囲)", INCOME_MINIMAL],
   ["全部の欄", INCOME_FULL],
   ["還付", INCOME_REFUND],
+  ["土地・建物を売った年 (第三表。短期と長期の通算・特別控除・条文 3 つ・長い所在地)", INCOME_SEPARATE],
   ["行が多い (次葉)・長い文字・使えない文字", INCOME_MANY_ROWS],
 ];
 const blueCases: Array<[string, BlueReturnData]> = [
@@ -276,6 +283,198 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
       expect(xml.indexOf("<BUM00000>")).toBeLessThan(xml.indexOf("<BUD00000"));
       expect(xml).toContain("<BUJ00020>");
       expect(validate(xml, "RKO0010", "KOB210-kind-fixed")).toEqual([]);
+    });
+  });
+
+  describe("KOC020 譲渡所得の内訳書【総合譲渡用】 (shotoku/KOC020-008.xsd)", () => {
+    it("短期 (全部の欄)・長期の損・長い名前と使えない文字・読めない日付", () => {
+      const ctx = fixtureContext(TAXPAYER_MINIMAL);
+      const xml = shotokuDocument(ctx, [
+        buildKOC020Part(ctx, {
+          name: "前の車 (架空)",
+          assetKind: "車両運搬具",
+          usage: "事業用・家事用",
+          buyer: "架空モータース株式会社 東京営業所",
+          disposedAt: "2025-06-15",
+          acquiredAt: "2022-01-10",
+          term: "short",
+          revenue: 2_000_000,
+          acquisitionCost: 1_800_000,
+          cost: 997_200,
+          expense: 30_000,
+          specialDeduction: 500_000,
+        }),
+        buildKOC020Part(
+          ctx,
+          {
+            name: "ｲﾝｻﾂｷ とても長い名前の業務用印刷機 (架空)".repeat(4),
+            assetKind: "工具器具備品 (とても長い種類の名前)",
+            buyer: "架空リサイクル😀".repeat(8),
+            disposedAt: "2025-13-40",
+            acquiredAt: "1988-12-31",
+            term: "long",
+            revenue: 100_000,
+            cost: 400_000,
+            expense: 0,
+            specialDeduction: 0,
+          },
+          2,
+        ),
+      ]);
+      expect(validate(xml, "RKO0010", "KOC020-short-long")).toEqual([]);
+    });
+
+    it("屋号・職業・電話番号のある納税者 (IT 部の参照)", () => {
+      const ctx = fixtureContext();
+      const xml = shotokuDocument(ctx, [
+        buildKOC020Part(ctx, { name: "機械 (架空)", term: "long", revenue: 300_000, cost: 1, expense: 0, specialDeduction: 299_999 }),
+      ]);
+      expect(xml).toContain('<EBB00080 IDREF="SHOKUGYO"/>');
+      expect(validate(xml, "RKO0010", "KOC020-full-taxpayer")).toEqual([]);
+    });
+  });
+
+  describe("還付金の受取口座 (general/General.xsd の account)", () => {
+    const ACCOUNT_XML =
+      '<KANPU_KINYUKIKAN ID="KANPU_KINYUKIKAN"><gen:kinyukikan_NM kinyukikan_KB="1">サンプル</gen:kinyukikan_NM>' +
+      '<gen:shiten_NM shiten_KB="2">千代田</gen:shiten_NM><gen:yokin>1</gen:yokin><gen:koza>1234567</gen:koza></KANPU_KINYUKIKAN>';
+
+    it("所得税: 還付になる申告書だけに口座を入れる (第一表の「還付される税金の受取場所」から指す)", () => {
+      const refund = buildShotokuShinkokuXtx(fixtureContext(), { income: INCOME_REFUND });
+      expect(refund.xml).toContain(ACCOUNT_XML);
+      expect(refund.xml).toContain('<ABB00940><ABB00950 IDREF="KANPU_KINYUKIKAN"/></ABB00940>');
+      expect(validate(refund.xml, "RKO0010", "RKO0010-refund-account")).toEqual([]);
+
+      // 納める申告書には、口座を入れない
+      const due = buildShotokuShinkokuXtx(fixtureContext(), { income: INCOME_FULL, blue: BLUE_FULL });
+      expect(due.xml).not.toContain("KANPU_KINYUKIKAN");
+      expect(due.xml).not.toContain("<ABB00940>");
+    });
+
+    it("所得税: 口座を登録していない人・途中まで入れた人の還付の申告書は、口座の欄ごと出さない", () => {
+      const none = buildShotokuShinkokuXtx(fixtureContext(TAXPAYER_MINIMAL), { income: INCOME_REFUND });
+      expect(none.xml).not.toContain("KANPU_KINYUKIKAN");
+      expect(none.xml).not.toContain("<ABB00940>");
+      expect(validate(none.xml, "RKO0010", "RKO0010-refund-no-account")).toEqual([]);
+
+      const partial = buildShotokuShinkokuXtx(
+        fixtureContext({ ...TAXPAYER_FULL, refund_account: { kind: "bank", bank_name: "サンプル銀行", account_number: "1234567" } }),
+        { income: INCOME_REFUND },
+      );
+      expect(partial.xml).not.toContain("KANPU_KINYUKIKAN");
+      expect(validate(partial.xml, "RKO0010", "RKO0010-refund-partial-account")).toEqual([]);
+    });
+
+    it("所得税: ゆうちょ銀行の記号番号・信用金庫の本店", () => {
+      const yucho = buildShotokuShinkokuXtx(
+        fixtureContext({ ...TAXPAYER_FULL, refund_account: { kind: "yucho", yucho_kigo: "12345", yucho_bango: "12345671" } }),
+        { income: INCOME_REFUND },
+      );
+      expect(yucho.xml).toContain(
+        '<KANPU_KINYUKIKAN ID="KANPU_KINYUKIKAN"><gen:kigobango1>12345</gen:kigobango1><gen:kigobango2>12345671</gen:kigobango2></KANPU_KINYUKIKAN>',
+      );
+      expect(validate(yucho.xml, "RKO0010", "RKO0010-refund-yucho")).toEqual([]);
+
+      const shinkin = buildShotokuShinkokuXtx(
+        fixtureContext({
+          ...TAXPAYER_FULL,
+          refund_account: {
+            kind: "bank",
+            bank_name: "とても長い名前のサンプル信用金庫😀",
+            bank_kind: "2",
+            branch_name: "本店",
+            branch_kind: "1",
+            deposit_kind: "6",
+            account_number: "0000012345",
+          },
+        }),
+        { income: INCOME_REFUND },
+      );
+      expect(validate(shinkin.xml, "RKO0010", "RKO0010-refund-shinkin")).toEqual([]);
+    });
+
+    it("消費税 (一般用・簡易課税用): 還付になる申告書だけに口座を入れる", () => {
+      const refund = buildConsumptionTaxStandardXtx(fixtureContext(), SHOHI_STANDARD_REFUND);
+      expect(refund.xml).toContain(ACCOUNT_XML);
+      expect(refund.xml).toContain('<AAI00190 IDREF="KANPU_KINYUKIKAN"/>');
+      expect(validate(refund.xml, "RSH0010", "RSH0010-refund-account")).toEqual([]);
+      const due = buildConsumptionTaxStandardXtx(fixtureContext(), SHOHI_STANDARD_FULL);
+      expect(due.xml).not.toContain("KANPU_KINYUKIKAN");
+
+      // 簡易課税で還付になるのは、中間納付の方が多かった時
+      const simplifiedRefund = buildConsumptionTaxSimplifiedXtx(fixtureContext(), { ...SHOHI_SIMPLIFIED_FULL, total_nofu: -12_300 });
+      expect(simplifiedRefund.xml).toContain('<ABH00190 IDREF="KANPU_KINYUKIKAN"/>');
+      expect(validate(simplifiedRefund.xml, "RSH0030", "RSH0030-refund-account")).toEqual([]);
+      expect(buildConsumptionTaxSimplifiedXtx(fixtureContext(), SHOHI_SIMPLIFIED_FULL).xml).not.toContain("KANPU_KINYUKIKAN");
+    });
+  });
+
+  describe("PKO0220 純損失の金額の繰戻しによる所得税の還付請求 (XTX まるごと・shotoku/PKO0220-231.xsd)", () => {
+    // 令和 7 年分の純損失 2,000,000 円のうち 1,000,000 円を、令和 6 年分 (課税される所得金額 4,000,000 円) に繰り戻す:
+    //   ⑩ 4,000,000 × 20% − 427,500 = 372,500 / ⑮ 3,000,000 / ⑱ 3,000,000 × 10% − 97,500 = 202,500 / ㉒ 170,000
+    const data = { lossYear: 2025, netLoss: 2_000_000, claim: lossCarrybackClaim(4_000_000, 372_500, 1_000_000) };
+
+    it("請求書 (口座・職業・電話番号のある納税者)", () => {
+      const ctx = fixtureContext();
+      const xtx = buildLossCarrybackClaimXtx(ctx, data);
+      expect(xtx.procedureCode).toBe("PKO0220");
+      expect(xtx.suggestedFileName).toBe("PKO0220_令和7年分の純損失_20260220.xtx");
+      expect(xtx.xml).toContain('<PKO0220 xmlns="http://xml.e-tax.nta.go.jp/XSD/shotoku"');
+      expect(xtx.xml).toContain('VR="23.1.0" id="PKO0220"');
+      // 請求書には、年分 (NENBUN)・申告の種類 (SHINKOKU_KBN) の IT 部の要素は無い
+      expect(xtx.xml).not.toContain("<NENBUN");
+      expect(xtx.xml).not.toContain("<SHINKOKU_KBN");
+      expect(xtx.xml).toContain("<procedure_CD>PKO0220</procedure_CD>");
+      // 純損失の生じた年分 = 令和 7 年・繰り戻す年分 = 令和 6 年
+      expect(xtx.xml).toContain("<FJE00000><gen:era>5</gen:era><gen:yy>7</gen:yy></FJE00000>");
+      expect(xtx.xml).toContain("<FJF00000><gen:era>5</gen:era><gen:yy>6</gen:yy></FJF00000>");
+      expect(xtx.xml).toContain("<FJD00000>170000</FJD00000>");
+      expect(xtx.xml).toContain("<FJH00000><kubun_CD>2</kubun_CD></FJH00000>");
+      expect(xtx.xml).toContain("<FJI00030><FJI00040><FJI00060>2000000</FJI00060></FJI00040></FJI00030>");
+      expect(xtx.xml).toContain("<FJI00100><FJI00110><FJI00130>1000000</FJI00130></FJI00110></FJI00100>");
+      expect(xtx.xml).toContain(
+        "<FJI00180><FJI00190><FJI00200>4000000</FJI00200></FJI00190>" +
+          "<FJI00240><FJI00250>372500</FJI00250><FJI00290>372500</FJI00290></FJI00240><FJI00320>372500</FJI00320></FJI00180>",
+      );
+      expect(xtx.xml).toContain(
+        "<FJI00330><FJI00340><FJI00350>3000000</FJI00350></FJI00340>" +
+          "<FJI00390><FJI00400>202500</FJI00400><FJI00440>202500</FJI00440></FJI00390><FJI00470>170000</FJI00470></FJI00330>",
+      );
+      expect(xtx.xml).toContain('<FJJ00000 IDREF="KANPU_KINYUKIKAN"/>');
+      expect(xtx.xml).toContain('<KANPU_KINYUKIKAN ID="KANPU_KINYUKIKAN">');
+      expect(validate(xtx.xml, "PKO0220", "PKO0220-full")).toEqual([]);
+      // 口座がある時は、口座の案内を出さない
+      expect(lossCarrybackClaimNotes(ctx, data).some((n) => n.includes("受取口座が入っていません"))).toBe(false);
+      // 繰り戻す年が 2024 年分 (定額減税のあった年) の時だけ、定額減税を計算していないことを知らせる
+      expect(lossCarrybackClaimNotes(ctx, data).some((n) => n.includes("定額減税"))).toBe(true);
+      expect(lossCarrybackClaimNotes(ctx, { ...data, lossYear: 2026 }).some((n) => n.includes("定額減税"))).toBe(false);
+    });
+
+    it("必須の項目だけの納税者 (口座・職業が無い) でも通る。口座が無いことを案内する", () => {
+      const ctx = fixtureContext(TAXPAYER_MINIMAL);
+      const xtx = buildLossCarrybackClaimXtx(ctx, data);
+      expect(xtx.xml).not.toContain("KANPU_KINYUKIKAN");
+      expect(xtx.xml).not.toContain("FJC00050");
+      expect(validate(xtx.xml, "PKO0220", "PKO0220-minimal")).toEqual([]);
+      expect(lossCarrybackClaimNotes(ctx, data).some((n) => n.includes("受取口座が入っていません"))).toBe(true);
+    });
+
+    it("作れない内容の時は、ファイルを作らずに理由を返す", () => {
+      const ctx = fixtureContext();
+      const noUse = { lossYear: 2025, netLoss: 2_000_000, claim: lossCarrybackClaim(0, 0, 1_000_000) };
+      expect(lossCarrybackClaimProblems(noUse)).toEqual([
+        "前の年に繰り戻す額がありません (前の年の課税される所得金額が 0 円です)。",
+      ]);
+      expect(() => buildLossCarrybackClaimXtx(ctx, noUse)).toThrow("前の年に繰り戻す額がありません");
+      // 前の年の税額が税額控除で 0 円だった時
+      const noTax = { lossYear: 2025, netLoss: 2_000_000, claim: lossCarrybackClaim(4_000_000, 0, 1_000_000) };
+      expect(lossCarrybackClaimProblems(noTax)).toEqual([
+        "還付される金額が 0 円です (前の年に、源泉徴収税額を差し引く前の所得税額がありません)。",
+      ]);
+      expect(lossCarrybackClaimProblems({ ...data, netLoss: 500_000 })).toEqual([
+        "繰り戻す額が、この年の純損失より多くなっています。確定申告ページで計算し直してください。",
+      ]);
+      expect(lossCarrybackClaimProblems(data)).toEqual([]);
     });
   });
 
@@ -464,14 +663,30 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
         ["パソコン (架空)", "一括償却資産", 0, 0, "", 120_000],
       ]);
 
-      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income, blue });
+      // 譲渡所得の内訳書【総合譲渡用】: 資産ごとに 1 枚。特別控除 50 万円は短期 (前の車) に割り当てる
+      const transfers = taxReturnToTransferStatements(taxReturn);
+      expect(transfers.map((s) => [s.name, s.term, s.revenue, s.cost, s.specialDeduction])).toEqual([
+        ["前の車 (架空)", "short", 2_000_000, 997_200, 500_000],
+        ["印刷機 (架空)", "long", 300_000, 1, 0],
+      ]);
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income, blue, transfers });
       expect(xtx.xml).toContain("<ABX00250>譲渡（短期）</ABX00250>");
       // 第二表の譲渡所得の内訳 (ABX) は、所得の内訳 (ABD) の後ろ・事業専従者 (ABE) の前
       expect(xtx.xml.indexOf("<ABX00000>")).toBeGreaterThan(xtx.xml.indexOf("<ABD00000>"));
+      // 内訳書 (KOC020) は、青色申告決算書 (KOA210) の後ろに 2 枚。CATALOG からも id で指す
+      expect(xtx.xml.indexOf("<KOC020 ")).toBeGreaterThan(xtx.xml.indexOf("<KOA210 "));
+      expect(xtx.xml).toContain('id="KOC020-2"');
+      expect(xtx.xml).toContain('about="#KOC020-2"');
+      // 内訳書の譲渡所得金額: 短期 1,002,800 − 500,000 = 502,800 / 長期 299,999 (1/2 にする前)
+      expect(xtx.xml).toContain("<EBG00160>502800</EBG00160>");
+      expect(xtx.xml).toContain("<EBG00350>299999</EBG00350>");
       expect(validate(xtx.xml, "RKO0010", "RKO0010-app-transfer")).toEqual([]);
 
-      // 譲渡所得の内訳書は、このファイルに入らないので案内する。第四表は付けない年
-      expect(crossCheckShotoku(income).some((m) => m.includes("譲渡所得の内訳書"))).toBe(true);
+      // 内訳書を付けた時は、アプリが書かない欄を案内する。付けない時 (内訳が保存されていない) は、計算し直すよう案内する
+      const withStatements = crossCheckShotoku(income, undefined, { transfers });
+      expect(withStatements.some((m) => m.includes("譲渡所得の内訳書") && m.includes("2 枚付けました"))).toBe(true);
+      expect(withStatements.some((m) => m.includes("売った相手が入っていない資産"))).toBe(true);
+      expect(crossCheckShotoku(income).some((m) => m.includes("譲渡所得の内訳書") && m.includes("入っていません"))).toBe(true);
       expect(crossCheckShotoku(income).some((m) => m.includes("第四表"))).toBe(false);
 
       // 前の年の赤字を差し引く年は第四表を付ける。総合譲渡の欄 (差引金額 → 特別控除 → 所得) も書く
@@ -537,6 +752,241 @@ describe.skipIf(!canValidate)("e-Tax XSD 適合 (xmllint)", () => {
         { kind: "譲渡（長期）", income: 900_000, expense: 120_000 },
       ]);
       expect(validate(xml, "RKO0010", "RKO0010-app-loss-with-transfer")).toEqual([]);
+    });
+
+    // 土地・建物の譲渡 (分離課税)。架空の土地と建物
+    const separatePart = (
+      id: string,
+      term: "short" | "long",
+      revenue: number,
+      cost: number,
+      expense: number,
+      land = true,
+    ): SeparateTransferPart => ({
+      id,
+      name: `架空の${land ? "土地" : "建物"} ${id}`,
+      assetKind: land ? "土地" : "建物",
+      land,
+      term,
+      acquiredAt: term === "long" ? "2012-04-01" : "2022-04-01",
+      disposedAt: "2025-06-30",
+      revenue,
+      cost,
+      expense,
+      gain: revenue - cost - expense,
+    });
+
+    it("所得税: 土地を売った年 (第三表。国税庁「譲渡所得の申告のしかた」の記載例と同じ数字)", () => {
+      // 記載例: 第一表 ⑫ 4,930,000・㉚ 680,000 / 長期 (一般) の収入 50,124,000・必要経費 4,308,700・差引金額 45,815,300 /
+      // (78) 4,250,000 → (86) 422,500 / (80) 45,815,000 → (88) 6,872,250 / (94) 7,294,750。
+      // 必要経費の内訳・所得控除の内訳・所在地は、ここで仮に置いた
+      const input = {
+        ...APP_RETURN_INPUT,
+        slips: [],
+        revenue: 5_580_000,
+        expense: 0,
+        extraSocialInsurance: 680_000,
+        separateTransfers: [separatePart("a", "long", 50_124_000, 2_506_200, 1_802_500)],
+        separateChoices: { a: { location: "東京都千代田区千代田2-2" } },
+      };
+      const taxReturn = appTaxReturn(input);
+      expect(taxReturn).toMatchObject({ taxable_income: 4_250_000, income_tax: 7_294_750, separate_tax: 6_872_250, total_income: 50_745_300 });
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      expect(income.bunri).toEqual({
+        short: undefined,
+        long: {
+          income: 50_124_000,
+          expense: 4_308_700,
+          gross: 45_815_300,
+          net: 45_815_300,
+          special: 0,
+          kazei: 45_815_000,
+          zei: 6_872_250,
+          place: "東京都千代田区千代田2-2",
+        },
+        kazei_sogo: 4_250_000,
+        zei_sogo: 422_500,
+        articles: [],
+      });
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      const xml = xtx.xml;
+      // 第一表: ⑫ はそのまま・㉛ (課税される所得金額) は空欄・㉜ (税額) は第三表の (94)
+      expect(xml).toContain("<ABB00410>4930000</ABB00410>");
+      expect(xml).not.toContain("<ABB00580>");
+      expect(xml).toContain("<ABB00590>7294750</ABB00590>");
+      // 第三表: 収入金額 (セ)・所得金額 (69)
+      expect(xml).toContain("<ABL00010><ABL00020><ABL00060><ABL00070>50124000</ABL00070></ABL00060></ABL00020></ABL00010>");
+      expect(xml).toContain("<ABL00190><ABL00200><ABL00240><ABL00250>45815300</ABL00250></ABL00240></ABL00200></ABL00190>");
+      // 税金の計算: ⑫・㉚・(78)・(80) / (86)・(88) / (94)
+      expect(xml).toContain(
+        "<ABL00430><ABL00440>4930000</ABL00440><ABL00450>680000</ABL00450>" +
+          "<ABL00460><ABL00470>4250000</ABL00470><ABL00490>45815000</ABL00490></ABL00460>" +
+          "<ABL00540><ABL00550>422500</ABL00550><ABL00570>6872250</ABL00570></ABL00540>" +
+          "<ABL00620>7294750</ABL00620></ABL00430>"
+      );
+      // 分離課税の短期・長期譲渡所得に関する事項: 区分・所得の生ずる場所・必要経費・差引金額 / (100)。特別控除は無い
+      expect(xml).toContain(
+        "<ABL00720><ABL00730><ABL00740>長期・一般</ABL00740><ABL00750>東京都千代田区千代田2-2</ABL00750>" +
+          "<ABL00780>4308700</ABL00780><ABL00790>45815300</ABL00790></ABL00730><ABL00860>45815300</ABL00860></ABL00720>"
+      );
+      expect(xml).not.toContain("<ABL00640>");
+      expect(xml).not.toContain("<ABL00863>");
+      expect(xml).toContain("<KOA020-3");
+      expect(xml).not.toContain("<KOA020-4");
+      const issues = crossCheckShotoku(income);
+      expect(issues.some((m) => m.includes("第三表") && m.includes("【土地・建物用】"))).toBe(true);
+      expect(issues.some((m) => m.includes("所在地"))).toBe(false);
+      expect(validate(xml, "RKO0010", "RKO0010-app-separate-guide")).toEqual([]);
+    });
+
+    it("所得税: 建物の損を土地の益と通算する年 (第三表の差引金額は通算した後・下の段に通算する前の額)・特別控除と条文", () => {
+      // 事業 4,350,000 + 給与所得 550,000 = ⑫ 4,900,000
+      // 長期 (土地): 30,000,000 − 10,000,000 − 1,000,000 = 19,000,000 / 短期 (建物): 5,000,000 − 6,000,000 = −1,000,000
+      // 通算: 長期 18,000,000・短期 0 / 特別控除 (34 条の 2・1,500 万円) → 長期の所得 3,000,000
+      // 合計所得金額 22,900,000 → 基礎控除 580,000 + 社会保険料 600,000 = ㉚ 1,180,000
+      // (78) 3,720,000 → 316,500 / (80) 3,000,000 × 15% = 450,000 / (94) 766,500
+      // 復興 766,500 × 2.1% = 16,096 / 782,596 − 源泉 20,000 = 762,596 → 762,500
+      const input = {
+        ...APP_RETURN_INPUT,
+        separateTransfers: [
+          separatePart("land", "long", 30_000_000, 10_000_000, 1_000_000),
+          separatePart("shop", "short", 5_000_000, 6_000_000, 0, false),
+        ],
+        separateChoices: { land: { special: "s34_2" as const }, shop: { location: "東京都千代田区千代田1-1-1" } },
+      };
+      const taxReturn = appTaxReturn(input);
+      expect(taxReturn).toMatchObject({
+        total_income: 22_900_000,
+        basic_deduction: 580_000,
+        taxable_income: 3_720_000,
+        income_tax: 766_500,
+        separate_tax: 450_000,
+        reconstruction_tax: 16_096,
+        tax_due: 762_500,
+      });
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      applyWithholdingSlips(income, input.slips);
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      const xml = xtx.xml;
+      expect(xml).not.toContain("<ABB00580>");
+      expect(xml).toContain("<ABB00590>766500</ABB00590>");
+      // 収入金額: 短期 (シ)・長期 (セ) / 所得金額: 短期 0・長期 3,000,000
+      expect(xml).toContain("<ABL00030><ABL00040>5000000</ABL00040></ABL00030><ABL00060><ABL00070>30000000</ABL00070></ABL00060>");
+      expect(xml).toContain("<ABL00210><ABL00220>0</ABL00220></ABL00210><ABL00240><ABL00250>3000000</ABL00250></ABL00240>");
+      expect(xml).toContain(
+        "<ABL00430><ABL00440>4900000</ABL00440><ABL00450>1180000</ABL00450>" +
+          "<ABL00460><ABL00470>3720000</ABL00470><ABL00480>0</ABL00480><ABL00490>3000000</ABL00490></ABL00460>" +
+          "<ABL00540><ABL00550>316500</ABL00550><ABL00560>0</ABL00560><ABL00570>450000</ABL00570></ABL00540>" +
+          "<ABL00620>766500</ABL00620></ABL00430>"
+      );
+      // 特例適用条文: 措法 (2) 34 条の 2 第 1 項
+      expect(xml).toContain(
+        "<ABL00640><ABL00650><ABL00660><kubun_CD>2</kubun_CD></ABL00660><ABL00670>34</ABL00670><ABL00680>2</ABL00680><ABL00700>1</ABL00700></ABL00650></ABL00640>"
+      );
+      // 短期の行: 差引金額は通算した後 (0)・下の段に通算する前の額 / 長期の行: 通算した後 18,000,000・特別控除 15,000,000
+      expect(xml).toContain(
+        "<ABL00730><ABL00740>短期・一般</ABL00740><ABL00750>東京都千代田区千代田1-1-1</ABL00750>" +
+          "<ABL00780>6000000</ABL00780><ABL00790>0</ABL00790><ABL00800>(△1,000,000)</ABL00800></ABL00730>"
+      );
+      expect(xml).toContain(
+        "<ABL00730><ABL00740>長期・一般</ABL00740><ABL00780>11000000</ABL00780><ABL00790>18000000</ABL00790>" +
+          "<ABL00800>(19,000,000)</ABL00800><ABL00850>15000000</ABL00850></ABL00730>"
+      );
+      expect(xml).toContain("<ABL00860>18000000</ABL00860><ABL00863>15000000</ABL00863></ABL00720>");
+      const issues = crossCheckShotoku(income);
+      // 所在地を入れていない区分 (長期)・通算したこと・特別控除の書類を案内する
+      expect(issues.some((m) => m.includes("所在地") && m.includes("長期") && !m.includes("短期・"))).toBe(true);
+      expect(issues.some((m) => m.includes("通算"))).toBe(true);
+      expect(issues.some((m) => m.includes("特別控除を受ける時"))).toBe(true);
+      expect(validate(xml, "RKO0010", "RKO0010-app-separate-netting")).toEqual([]);
+    });
+
+    it("所得税: 事業が赤字の年に土地を売った (第四表を付ける年は第三表を出さず、第四表 (一) の分離譲渡の行に書く)", () => {
+      // 事業 −3,000,000 + 給与所得 550,000 = −2,450,000 (純損失。土地の譲渡の益とは通算しない)
+      // 長期 (土地): 20,000,000 − 8,000,000 − 500,000 = 11,500,000 / 特別控除 (35 条・3,000 万円) は益まで → 11,500,000
+      // 合計所得金額 11,500,000 → 基礎控除 580,000 + 社会保険料 600,000 = 1,180,000 は、引ける所得が無い
+      const input = {
+        ...APP_RETURN_INPUT,
+        expense: 11_000_000,
+        separateTransfers: [separatePart("home", "long", 20_000_000, 8_000_000, 500_000)],
+        separateChoices: { home: { special: "s35" as const, location: "東京都千代田区千代田2-2" } },
+      };
+      const taxReturn = appTaxReturn(input);
+      expect(taxReturn).toMatchObject({ net_loss: 2_450_000, total_income: 11_500_000, taxable_income: 0, income_tax: 0, separate_tax: 0 });
+      const income = taxReturnToIncomeReturnData(taxReturn);
+      applyWithholdingSlips(income, input.slips);
+      expect(income.bunri?.long).toMatchObject({ net: 11_500_000, special: 11_500_000, kazei: 0, zei: 0 });
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      const xml = xtx.xml;
+      expect(xml).not.toContain("<KOA020-3");
+      expect(xml).toContain("<KOA020-4");
+      expect(xml).not.toContain("<ABB00580>");
+      expect(xml).toContain("<ABB00590>0</ABB00590>");
+      // 第四表 (一): 経常所得の後に、長期の分離譲渡 (一般分) の行。損失額又は所得金額は、特別控除を差し引く前
+      expect(xml).toContain(
+        "<ABN00040><ABN00050><ABN00220><ABN00230><ABN00242><ABN00244><kubun_CD>1</kubun_CD></ABN00244></ABN00242>" +
+          "<ABN00250>東京都千代田区千代田2-2</ABN00250><ABN00260>20000000</ABN00260><ABN00275>8500000</ABN00275>" +
+          "<ABN00280>11500000</ABN00280><ABN00300>11500000</ABN00300></ABN00230></ABN00220></ABN00050></ABN00040>"
+      );
+      // 特別控除額の合計額・特例適用条文
+      expect(xml).toContain("<ABN00693>11500000</ABN00693><ABN00700>措法35条第1項</ABN00700>");
+      // 純損失は、土地の譲渡の益から差し引かない (第四表の合計 = 第一表の ⑫ = −2,450,000)
+      expect(xml).toContain("<ABN01520>-2450000</ABN01520>");
+      expect(xml).toContain("<ABB00410>-2450000</ABB00410>");
+      // 第四表 (二): 翌年以後に繰り越す損失額と、医療費控除などの計算で使う所得金額の合計額
+      // (第一表の合計は赤字なので 0 + 長期の分離譲渡 11,500,000。特別控除の前)
+      expect(xml).toContain(
+        "<ABP00010><ABP00020>2450000</ABP00020></ABP00010><ABP00310><ABP01200><ABP01445>11500000</ABP01445></ABP01200></ABP00310>"
+      );
+      const issues = crossCheckShotoku(income);
+      expect(issues.some((m) => m.includes("第四表 (一)") && m.includes("分離譲渡"))).toBe(true);
+      expect(issues.some((m) => m.includes("合計") && m.includes("違います"))).toBe(false);
+      expect(validate(xml, "RKO0010", "RKO0010-app-separate-with-loss-form")).toEqual([]);
+    });
+
+    it("所得税: 土地・建物の譲渡が全体で損の年は、申告書に入れない。台帳を変えた後で計算し直していない時は知らせる", () => {
+      const transfers = [separatePart("land", "long", 5_000_000, 8_000_000, 0)];
+      const lossReturn = appTaxReturn({ ...APP_RETURN_INPUT, separateTransfers: transfers });
+      const income = taxReturnToIncomeReturnData(lossReturn);
+      expect(income.bunri).toBeUndefined();
+      const xtx = buildShotokuShinkokuXtx(fixtureContext(), { income });
+      expect(xtx.xml).not.toContain("<KOA020-3");
+      expect(xtx.xml).toContain(`<ABB00580>${lossReturn.taxable_income}</ABB00580>`);
+
+      // 台帳 (固定資産) から求めた内容と、保存した計算の内容を比べる
+      const land: FixedAsset = {
+        ...APP_ASSET,
+        id: "land",
+        name: "架空の土地",
+        asset_account_code: "164",
+        acquisition_date: "2012-04-01",
+        acquisition_cost: 8_000_000,
+        useful_life_years: null,
+        depreciation_method: "none",
+        business_ratio: 100,
+        status: "sold",
+        disposed_at: "2025-06-30",
+        disposal_kind: "sale",
+        disposal_price: 5_000_000,
+      };
+      const saved = appTaxReturn({ ...APP_RETURN_INPUT, separateTransfers: separateTransferPartsForYear([land], 2025) });
+      expect(crossCheckSeparateTransfers(saved, [land])).toEqual([]);
+      // 計算した後で、売った代金を直した
+      expect(crossCheckSeparateTransfers(saved, [{ ...land, disposal_price: 9_000_000 }])).toHaveLength(1);
+      // 土地・建物の譲渡を計算に入れていない申告 (この機能の前に計算した行)
+      const before = crossCheckSeparateTransfers(APP_TAX_RETURN, [land]);
+      expect(before).toHaveLength(1);
+      expect(before[0]).toContain("まだ計算に入っていません");
+      // 土地・建物を手放していない年は、何も言わない
+      expect(crossCheckSeparateTransfers(APP_TAX_RETURN, [APP_ASSET])).toEqual([]);
+    });
+
+    it("第四表の特例適用条文・通算する前の額の括弧書きは、e-Tax で使える文字だけで書く", () => {
+      expect(bracketedAmount(-1_000_000)).toBe("(△1,000,000)");
+      expect(bracketedAmount(19_000_000)).toBe("(19,000,000)");
+      expect(bracketedAmount(-9_999_999_999_999).length).toBeLessThanOrEqual(20);
+      expect(separateArticleText({ jo: 35, no: 2, ko: 1 })).toBe("措法35条の2第1項");
+      expect(separateArticleText({ jo: 35, ko: 1 })).toBe("措法35条第1項");
     });
 
     it("所得税: 譲渡の赤字を事業の所得から差し引く年 (第四表は付けない)・家事の分の損は無かったものとする", () => {

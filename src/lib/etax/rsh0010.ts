@@ -12,7 +12,7 @@
  * 出していないもの:
  *   - 返還等対価に係る税額 (第一表 ⑤。売上の返品・値引きは、課税売上から差し引いて計算している)・
  *     付記事項 (割賦基準など)・基準期間の課税売上高。アプリが持っていない
- *   - 還付を受ける口座 (AAI00190)。入力する画面が無い
+ * 還付を受ける口座 (AAI00190) は、税金が戻る申告の時に、納税者情報の口座を指す (登録してある時)。
  */
 
 import type { EtaxContext, XtxDocument } from "./types";
@@ -33,6 +33,7 @@ import {
   type ShohiCommonData,
   type ShohiTags,
   buildShohiHeader1,
+  shohiHasRefund,
   buildShohiLocal,
   buildShohiPage2,
   buildShohiTax,
@@ -79,7 +80,7 @@ const KEISAN_HOHO_CODES = { kobetsu: 1, ikkatsu: 2, zengaku: 3, niwari: 8 } as c
 /** SHA010 (申告書 第一表・第二表) */
 export function buildSHA010Part(ctx: EtaxContext, d: ConsumptionTaxStandardData): XmlNode {
   const page1: Array<XmlNode | undefined> = [
-    buildShohiHeader1(ctx, TAGS),
+    buildShohiHeader1(ctx, TAGS, { refund: shohiHasRefund(d) }),
     buildShohiTax(d, TAGS, {
       after2: yen("AAJ00030", d.kojo_kadai_chosei),
       tail: [group("AAJ00170", [yen("AAJ00180", d.kazei_shisan_taika), yen("AAJ00190", d.shisan_taika)])],
@@ -113,6 +114,8 @@ export function buildConsumptionTaxStandardXtx(ctx: EtaxContext, data: Consumpti
     itSection: buildItSection(ctx, {
       procedureCode,
       kazeiKikan: { from: data.kazei_from, to: data.kazei_to },
+      // 還付先の口座は、税金が戻る申告の時だけ出す
+      refundAccount: shohiHasRefund(data),
     }),
     // RSH0010 の帳票の並び: SHA010 → SHB017 (付表 1-3) → SHB033 (付表 2-3) → SHB070 (付表 6)
     formParts: [

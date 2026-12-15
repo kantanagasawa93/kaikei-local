@@ -1,5 +1,5 @@
 /**
- * 確定申告書 (KOA020) 第一表・第二表・第四表 (損失申告用) - 令和7年分 (v23.0) の帳票を作る。
+ * 確定申告書 (KOA020) 第一表・第二表・第三表 (分離課税用)・第四表 (損失申告用) - 令和7年分 (v23.0) の帳票を作る。
  *
  * スキーマ: specs/etax/e-tax19/19XMLスキーマ/shotoku/KOA020-023.xsd
  *
@@ -13,6 +13,9 @@
  *   - 年月日・個人番号は、general の名前空間の子に分ける (parts.ts)
  *   - 第二表の繰り返しは、1 枚あたりの行数が決まっている (所得の内訳 4 / 専従者 2 / 社会保険料 3 / 親族 4)。
  *     超える分は次葉 (KOA020-2 をもう 1 つ) に回す
+ *   - 第三表 (KOA020-3) は、土地・建物の譲渡 (分離課税の短期・長期の一般分) だけを書く。第三表を付ける年は、
+ *     第一表の「課税される所得金額」(㉛) を空欄にして、「税額」(㉜) に第三表の (94) を書く (国税庁「譲渡所得の申告のしかた」)
+ *   - 第四表を付ける年は、第三表を出さない (損失申告用の手引き)。土地・建物の譲渡は、第四表 (一) の「分離譲渡」の行に書く
  *   - 第四表は (一) が KOA020-4、(二) が KOA020-5。申告の種類は第一表と同じ「確定」(損失申告の区分コードは無い)
  *   - 第一表の「区分」の欄 (給与・寡婦/ひとり親・配偶者・特定親族の人数) は、数字をそのまま書く (kubun_CD で包まない)。
  *     第二表の ○ を付ける欄 (寡婦・ひとり親・障害者・調整など) は区分の要素 (1 = 該当)
@@ -22,6 +25,7 @@ import type { EtaxContext, WarekiDate } from "./types";
 import { EMBEDDED_FORM_VERSIONS } from "./codes";
 import { type XmlNode, el, elc, ref } from "./xml-builder";
 import { itRef } from "./it-section";
+import { refundAccountRef } from "./refund-account";
 import {
   chunk,
   etaxText,
@@ -246,12 +250,12 @@ export interface IncomeReturnData {
   sonshitsu?: LossReturnData;
 
   /**
-   * 還付先の口座。**まだ XTX に出していない** (IT 部の KANPU_KINYUKIKAN と ABB00950 が要る。入力する画面も無い)。
+   * 土地・建物の譲渡 (分離課税)。益がある年だけ。第三表に書く (第四表を付ける年は、第四表 (一) の分離譲渡の行に書く)。
+   * これがある年は、kazei_shotoku (第一表の ㉛) を書かず、shotokuzei (㉜) は総合課税と分離課税の税額の合計
    */
-  kanpu_ginko?: string;
-  kanpu_shiten?: string;
-  kanpu_yokin_shubetsu?: "普通" | "当座" | "納税準備";
-  kanpu_koza_bango?: string;
+  bunri?: SeparateReturnData;
+
+  // 還付される税金の受取口座は、納税者情報 (TaxpayerInfo.refund_account) から出す (refund-account.ts)。ここには持たない
 
   // ──── 第二表 ────
   /** 所得の内訳 (ABD): 給与/雑所得の源泉徴収明細 */
@@ -336,9 +340,51 @@ export interface LossTransferData {
   long_after: number;
 }
 
+/** 土地・建物の譲渡 (分離課税) の、短期・長期 (どちらも一般分) の 1 区分 */
+export interface SeparateReturnTerm {
+  /** 収入金額 (譲渡価額の合計) */
+  income: number;
+  /** 必要経費 (取得費 + 譲渡費用) */
+  expense: number;
+  /** 差引金額 = 収入 − 必要経費 (短期と長期を通算する前。赤字はマイナス) */
+  gross: number;
+  /** 通算した後の差引金額 (0 以上。特別控除の前) */
+  net: number;
+  /** 特別控除額 */
+  special: number;
+  /** 課税される所得金額 (千円未満切捨て。第三表の (79)・(80)) */
+  kazei: number;
+  /** 税額 (第三表の (87)・(88)) */
+  zei: number;
+  /** 所得の生ずる場所 (土地・建物の所在地) */
+  place?: string;
+}
+
+/** 特例適用条文 (租税特別措置法)。35 条の 2 第 1 項 → { jo: 35, no: 2, ko: 1 } */
+export interface SeparateArticle {
+  jo: number;
+  no?: number;
+  ko?: number;
+}
+
+/** 土地・建物の譲渡 (分離課税の短期・長期譲渡所得)。軽減・特定・軽課の区分、株式・先物・山林・退職は扱わない */
+export interface SeparateReturnData {
+  /** 短期 (譲渡した年の 1 月 1 日で 5 年以下) の一般分。譲渡が無ければ省く */
+  short?: SeparateReturnTerm;
+  /** 長期 (5 年超) の一般分 */
+  long?: SeparateReturnTerm;
+  /** 総合課税の課税される所得金額 (第三表の (78)。千円未満切捨て) */
+  kazei_sogo: number;
+  /** (78) に対する税額 (第三表の (86)) */
+  zei_sogo: number;
+  /** 特例適用条文 (受ける特別控除の条文。第三表に書けるのは 3 つまで) */
+  articles?: SeparateArticle[];
+}
+
 /**
- * 第四表 (損失申告用) の入力。経常所得 (事業・給与・公的年金等) と総合課税の譲渡を扱う
- * (一時・山林・退職・分離課税の譲渡・株式・先物・雑損失・被災事業用資産・変動所得の欄は出さない)。
+ * 第四表 (損失申告用) の入力。経常所得 (事業・給与・公的年金等) と総合課税の譲渡を扱う。
+ * 土地・建物の譲渡 (分離課税) は IncomeReturnData.bunri から書く
+ * (一時・山林・退職・株式・先物・雑損失・被災事業用資産・変動所得の欄は出さない)。
  */
 export interface LossReturnData {
   /** 経常所得 (損益通算の前。赤字はマイナス)。譲渡が無い年は、第一表の合計 (⑫) と同じ */
@@ -382,6 +428,11 @@ export function settleThirdPeriod(
   const diff = Math.round(shinkokuNouzei) - Math.round(yoteiNouzei);
   if (diff < 0) return { kanpu_zeikin: -diff };
   return { osameru_zeikin: Math.floor(diff / 100) * 100 };
+}
+
+/** 税金が戻る申告か (還付される税金がある)。IT 部に還付先の口座を出すか・第一表から口座を指すかを、これで決める */
+export function incomeReturnHasRefund(d: Pick<IncomeReturnData, "kanpu_zeikin">): boolean {
+  return (d.kanpu_zeikin ?? 0) > 0;
 }
 
 // ──────────────────────────────────────────────────────────
@@ -486,7 +537,8 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
     d.sashihiki_shotokuzei ?? Math.max(0, d.shotokuzei - (d.haito_zeigaku_kojo ?? 0) - (d.jutaku_kojo ?? 0));
   const saisashihiki = d.saisashihiki_shotokuzei ?? sashihiki;
   const zeikin = group("ABB00570", [
-    yen("ABB00580", d.kazei_shotoku),
+    // 土地・建物の譲渡 (分離課税) がある年は、㉛ を空欄にして、㉜ に総合課税と分離課税の税額の合計 (第三表の (94)) を書く
+    d.bunri ? undefined : yen("ABB00580", d.kazei_shotoku),
     yen("ABB00590", d.shotokuzei),
     yen("ABB00600", d.haito_zeigaku_kojo),
     yen("ABB00650", d.jutaku_kojo),
@@ -511,7 +563,12 @@ function buildKOA020_1(ctx: EtaxContext, d: IncomeReturnData): XmlNode {
     yen("ABB00830", d.kurikoshi_sonshitsu),
   ]);
 
-  const body = group("ABB00000", [shunyu, shotoku, kojo, zeikin, sonota]);
+  // 還付される税金の受取場所 (税金が戻る申告の時だけ。口座は納税者情報から・IT 部の KANPU_KINYUKIKAN を指す)
+  const uketori = incomeReturnHasRefund(d)
+    ? group("ABB00940", [refundAccountRef(ctx.taxpayer, "ABB00950")])
+    : undefined;
+
+  const body = group("ABB00000", [shunyu, shotoku, kojo, zeikin, sonota, uketori]);
   return elc("KOA020-1", [header, body], { page: 1 });
 }
 
@@ -737,6 +794,132 @@ function buildKOA020_2(ctx: EtaxContext, d: IncomeReturnData): XmlNode[] {
 }
 
 // ──────────────────────────────────────────────────────────
+// 第三表 (分離課税用)
+// ──────────────────────────────────────────────────────────
+
+/** 所得から差し引かれる金額の合計 (第一表の ㉚ と同じ求め方) */
+function deductionTotalOf(d: IncomeReturnData): number {
+  return (
+    d.kojo_goukei ??
+    sum(
+      d.zason_kojo,
+      d.iryo_kojo,
+      d.kifu_kojo,
+      d.shakaihoken_kojo,
+      d.shokibo_kojo,
+      d.seimei_kojo,
+      d.jishin_kojo,
+      d.kafu_hitori_kojo,
+      d.kinro_shogai_kojo,
+      d.haigu_kojo,
+      d.fuyou_kojo,
+      d.tokutei_shinzoku_kojo,
+      d.kiso_kojo
+    )
+  );
+}
+
+/** 短期と長期の損益を通算した区分の、通算する前の額 (下の段に括弧書きする。「(△1,000,000)」) */
+export function bracketedAmount(amount: number): string {
+  const v = Math.round(amount);
+  return etaxText(`(${v < 0 ? "△" : ""}${Math.abs(v).toLocaleString("en-US")})`, 20);
+}
+
+const SEPARATE_TERMS = [
+  { key: "short", label: "短期・一般" },
+  { key: "long", label: "長期・一般" },
+] as const;
+
+/** 第三表の (94): 総合課税の税額 + 分離課税の税額 */
+export function separateTaxTotal(b: SeparateReturnData): number {
+  return Math.round(b.zei_sogo) + Math.round(b.short?.zei ?? 0) + Math.round(b.long?.zei ?? 0);
+}
+
+/**
+ * 第三表 (KOA020-3)。土地・建物の譲渡 (分離課税の短期・長期。どちらも一般分) を書く。
+ *
+ *   収入金額 (シ・セ) / 所得金額 (67)・(69) = 通算した後の差引金額 − 特別控除額
+ *   税金の計算: ⑫・㉚ は第一表と同じ額 / (78) 総合課税・(79) 短期・(80) 長期の課税される所得金額 / (86)〜(88) 税額 / (94) 合計
+ *   特例適用条文: 受ける特別控除の条文 (措法 = 2)
+ *   分離課税の短期・長期譲渡所得に関する事項: 区分ごとに 1 行。差引金額は通算した後の額で、通算した区分は、
+ *     通算する前の額を下の段に括弧書きする。(100) = 差引金額の合計 / (101) = 特別控除額の合計
+ */
+function buildKOA020_3(ctx: EtaxContext, d: IncomeReturnData, b: SeparateReturnData): XmlNode {
+  const header = elc("ABK00000", [
+    ref("ABK00010", "NENBUN"),
+    ref("ABK00020", "SHINKOKU_KBN"),
+    elc("ABK00030", [
+      elc("ABK00040", [ref("ABK00060", "NOZEISHA_ADR")]),
+      itRef(ctx, "ABK00066", "NOZEISHA_YAGO"),
+      itRef(ctx, "ABK00070", "NOZEISHA_NM_KN"),
+      ref("ABK00080", "NOZEISHA_NM"),
+    ]),
+  ]);
+
+  const shotokuOf = (t: SeparateReturnTerm | undefined) => (t ? Math.round(t.net) - Math.round(t.special) : undefined);
+  const rows = SEPARATE_TERMS.flatMap(({ key, label }) => {
+    const t = b[key];
+    if (!t) return [];
+    const netted = Math.round(t.net) !== Math.round(t.gross);
+    return [
+      elc("ABL00730", [
+        el("ABL00740", label),
+        text("ABL00750", t.place),
+        yen("ABL00780", t.expense),
+        yen("ABL00790", t.net),
+        netted ? el("ABL00800", bracketedAmount(t.gross)) : undefined,
+        Math.round(t.special) > 0 ? yen("ABL00850", t.special) : undefined,
+      ]),
+    ];
+  });
+  const specialTotal = Math.round(b.short?.special ?? 0) + Math.round(b.long?.special ?? 0);
+
+  const body = elc("ABL00000", [
+    group("ABL00010", [
+      group("ABL00020", [
+        group("ABL00030", [yen("ABL00040", b.short?.income)]),
+        group("ABL00060", [yen("ABL00070", b.long?.income)]),
+      ]),
+    ]),
+    group("ABL00190", [
+      group("ABL00200", [
+        group("ABL00210", [yen("ABL00220", shotokuOf(b.short))]),
+        group("ABL00240", [yen("ABL00250", shotokuOf(b.long))]),
+      ]),
+    ]),
+    elc("ABL00430", [
+      yen("ABL00440", d.goukei_shotoku),
+      yen("ABL00450", deductionTotalOf(d)),
+      elc("ABL00460", [yen("ABL00470", b.kazei_sogo), yen("ABL00480", b.short?.kazei), yen("ABL00490", b.long?.kazei)]),
+      elc("ABL00540", [yen("ABL00550", b.zei_sogo), yen("ABL00560", b.short?.zei), yen("ABL00570", b.long?.zei)]),
+      yen("ABL00620", separateTaxTotal(b)),
+    ]),
+    group(
+      "ABL00640",
+      (b.articles ?? []).slice(0, 3).map((a) =>
+        elc("ABL00650", [
+          kubun("ABL00660", 2), // 措法
+          el("ABL00670", a.jo),
+          a.no ? el("ABL00680", a.no) : undefined,
+          a.ko ? el("ABL00700", a.ko) : undefined,
+        ])
+      )
+    ),
+    group("ABL00720", [
+      ...rows,
+      rows.length > 0 ? yen("ABL00860", Math.round(b.short?.net ?? 0) + Math.round(b.long?.net ?? 0)) : undefined,
+      specialTotal > 0 ? yen("ABL00863", specialTotal) : undefined,
+    ]),
+  ]);
+  return elc("KOA020-3", [header, body], { page: 1 });
+}
+
+/** 第四表の「特例適用条文」に書く文字 (「措法35条の2第1項」) */
+export function separateArticleText(a: SeparateArticle): string {
+  return `措法${a.jo}条${a.no ? `の${a.no}` : ""}${a.ko ? `第${a.ko}項` : ""}`;
+}
+
+// ──────────────────────────────────────────────────────────
 // 第四表 (損失申告用)
 // ──────────────────────────────────────────────────────────
 
@@ -786,7 +969,7 @@ export function lossFormAmounts(loss: LossReturnData): {
  *   → 第 2 次 (山林)・第 3 次 (退職) は扱わないので第 1 次と同じ → 損失額又は所得金額 (長期は、黒字なら 1/2)
  * 差引金額・損失額又は所得金額の下段 (かっこ書きの文字の欄) は出していない。
  */
-function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
+function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData, bunri?: SeparateReturnData): XmlNode {
   const header = elc("ABM00000", [
     ref("ABM00010", "NENBUN"),
     ref("ABM00020", "SHINKOKU_KBN"),
@@ -802,24 +985,45 @@ function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
   const hasLong = !!j && (j.long_net !== 0 || j.long !== 0 || j.long_after !== 0);
 
   // 1. 損失額又は所得金額
-  const transferRow = (wrap: string, row: string, net: string, deduction: string, result: string, kind: "short" | "long") =>
-    elc(wrap, [
-      elc(row, [
-        yen(net, kind === "short" ? j!.short_net : j!.long_net)!,
-        yen(deduction, kind === "short" ? j!.short_deduction : j!.long_deduction)!,
-        yen(result, kind === "short" ? j!.short : j!.long)!,
-      ]),
+  const transferRow = (row: string, net: string, deduction: string, result: string, kind: "short" | "long") =>
+    elc(row, [
+      yen(net, kind === "short" ? j!.short_net : j!.long_net)!,
+      yen(deduction, kind === "short" ? j!.short_deduction : j!.long_deduction)!,
+      yen(result, kind === "short" ? j!.short : j!.long)!,
     ]);
+  // 土地・建物の譲渡 (分離譲渡の行)。差引金額は、短期と長期を通算した後の額 (通算した区分は、通算する前の額を
+  // 下の段に括弧書き)。損失額又は所得金額は、特別控除を差し引く前 (特別控除は、下の「特別控除額の合計額」に書く)
+  const separateRow = (
+    t: SeparateReturnTerm,
+    tags: { row: string; kubunWrap: string; kubun: string; place: string; income: string; expense: string; net: string; before: string; result: string }
+  ) =>
+    elc(tags.row, [
+      elc(tags.kubunWrap, [kubun(tags.kubun, 1)]),
+      text(tags.place, t.place),
+      yen(tags.income, t.income),
+      yen(tags.expense, t.expense),
+      yen(tags.net, t.net),
+      Math.round(t.net) !== Math.round(t.gross) ? el(tags.before, bracketedAmount(t.gross)) : undefined,
+      yen(tags.result, t.net),
+    ]);
+  const shortSeparate = bunri?.short
+    ? separateRow(bunri.short, { row: "ABN00070", kubunWrap: "ABN00083", kubun: "ABN00086", place: "ABN00090", income: "ABN00100", expense: "ABN00115", net: "ABN00120", before: "ABN00130", result: "ABN00140" })
+    : null;
+  const longSeparate = bunri?.long
+    ? separateRow(bunri.long, { row: "ABN00230", kubunWrap: "ABN00242", kubun: "ABN00244", place: "ABN00250", income: "ABN00260", expense: "ABN00275", net: "ABN00280", before: "ABN00290", result: "ABN00300" })
+    : null;
+  const shortGeneral = hasShort ? transferRow("ABN00160", "ABN00170", "ABN00190", "ABN00200", "short") : null;
+  const longGeneral = hasLong ? transferRow("ABN00320", "ABN00330", "ABN00350", "ABN00360", "long") : null;
+  const separateSpecial = Math.round(bunri?.short?.special ?? 0) + Math.round(bunri?.long?.special ?? 0);
+  const articles = (bunri?.articles ?? []).map(separateArticleText).join("、");
   const section1 = elc("ABN00010", [
     elc("ABN00020", [yen("ABN00030", v.keijo)!]),
-    hasShort || hasLong
-      ? elc("ABN00040", [
-          elc("ABN00050", [
-            hasShort ? transferRow("ABN00060", "ABN00160", "ABN00170", "ABN00190", "ABN00200", "short") : null,
-            hasLong ? transferRow("ABN00220", "ABN00320", "ABN00330", "ABN00350", "ABN00360", "long") : null,
-          ]),
-        ])
-      : null,
+    group("ABN00040", [
+      group("ABN00050", [
+        group("ABN00060", [shortSeparate, shortGeneral]),
+        group("ABN00220", [longSeparate, longGeneral]),
+      ]),
+    ]),
   ]);
 
   // 2. 損益の通算 (通算前・第 1〜3 次通算後)
@@ -842,6 +1046,8 @@ function buildKOA020_4(ctx: EtaxContext, loss: LossReturnData): XmlNode {
     ]);
   const body = elc("ABN00000", [
     section1,
+    separateSpecial > 0 ? yen("ABN00693", separateSpecial) : undefined,
+    articles ? el("ABN00700", etaxText(articles, 100)) : undefined,
     elc("ABN00780", [
       stage(
         { outer: "ABN00790", a: "ABN00800", keijo: "ABN00810", b: "ABN00820", jouto: "ABN00830", short: "ABN00840", shortLeaf: "ABN00860", long: "ABN00870", longLeaf: "ABN00890" },
@@ -903,7 +1109,7 @@ function nested(tags: readonly string[], amount: number): XmlNode {
  *   (c) 翌年分以後に繰り越す額 = (a) 前年分までに引ききれなかった損失額 − (b) 本年分で差し引く損失額
  *   3 年前 (A) の残りは繰り越せないので、(c) の欄は B・C だけ (項目の仕様書の計算式)
  */
-function buildKOA020_5(year: number, loss: LossReturnData): XmlNode {
+function buildKOA020_5(year: number, loss: LossReturnData, withSeparate = false): XmlNode {
   const header = elc("ABO00000", [ref("ABO00010", "NENBUN"), ref("ABO00020", "SHINKOKU_KBN")]);
   const rows = CARRY_SLOTS.map((slot) => {
     const row = (loss.carried ?? []).find((c) => c.year === year - slot.offset);
@@ -912,6 +1118,10 @@ function buildKOA020_5(year: number, loss: LossReturnData): XmlNode {
     return { slot, origin: year - slot.offset, available, used, present: available > 0 };
   }).filter((r) => r.present);
 
+  // 「雑損控除、医療費控除及び寄附金控除の計算で使用する所得金額の合計額」(93): 繰越損失を差し引く年と、
+  // 土地・建物の譲渡 (分離課税) がある年に書く (損失申告用の手引き: 第一表の合計 (赤字は 0) + 分離課税の所得
+  // (特別控除の前) − 本年分で差し引く損失額。分離課税の税額の計算でも、この額を使う)
+  const incomeTotal = rows.length > 0 || withSeparate ? yen("ABP01445", loss.income_after_carryforward) : undefined;
   const carryCalc =
     rows.length > 0
       ? elc("ABP00310", [
@@ -923,10 +1133,12 @@ function buildKOA020_5(year: number, loss: LossReturnData): XmlNode {
           elc("ABP00830", rows.map((r) => nested(r.slot.used, r.used))),
           group("ABP01200", [
             ...rows.filter((r) => r.slot.rest).map((r) => nested(r.slot.rest!, r.available - r.used)),
-            yen("ABP01445", loss.income_after_carryforward),
+            incomeTotal,
           ]),
         ])
-      : undefined;
+      : incomeTotal
+        ? elc("ABP00310", [elc("ABP01200", [incomeTotal])])
+        : undefined;
 
   const aoiro = Math.max(0, Math.round(loss.aoiro_sonshitsu ?? 0));
   // 純損失の全額を前の年に繰り戻す年は、繰り越す額が無いことを 0 で書く
@@ -949,12 +1161,15 @@ export function needsLossForm(loss: LossReturnData | undefined): loss is LossRet
  * KOA020 (申告書) の帳票を返す。RKO0010 (所得税の申告) の XTX に入れる。
  */
 export function buildKOA020Part(ctx: EtaxContext, data: IncomeReturnData): XmlNode {
-  const lossPages = needsLossForm(data.sonshitsu)
-    ? [buildKOA020_4(ctx, data.sonshitsu), buildKOA020_5(ctx.fiscalYear, data.sonshitsu)]
+  const withLossForm = needsLossForm(data.sonshitsu);
+  // 第四表を付ける年は、第三表を出さない (土地・建物の譲渡は、第四表 (一) の分離譲渡の行に書く)
+  const separatePages = data.bunri && !withLossForm ? [buildKOA020_3(ctx, data, data.bunri)] : [];
+  const lossPages = withLossForm
+    ? [buildKOA020_4(ctx, data.sonshitsu!, data.bunri), buildKOA020_5(ctx.fiscalYear, data.sonshitsu!, !!data.bunri)]
     : [];
   return elc(
     "KOA020",
-    [buildKOA020_1(ctx, data), ...buildKOA020_2(ctx, data), ...lossPages],
+    [buildKOA020_1(ctx, data), ...buildKOA020_2(ctx, data), ...separatePages, ...lossPages],
     formAttrs(ctx, EMBEDDED_FORM_VERSIONS.KOA020, "KOA020")
   );
 }

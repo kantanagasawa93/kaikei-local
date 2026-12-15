@@ -23,6 +23,7 @@ import type {
 } from "./index";
 import { BS_EXTRA_ROWS_MAX, type BalanceSheetExtraRow } from "./koa210";
 import type { SubsidyStatement } from "./kob210";
+import { transferStatements, type GeneralTransferStatement } from "./koc020";
 import {
   DEFAULT_SHUMOKU,
   combineWithTransfer,
@@ -34,6 +35,7 @@ import {
   transferForReturn,
 } from "@/lib/income-tax-return";
 import { computeFamilyDeductions } from "@/lib/family-deductions";
+import { SEPARATE_SPECIALS, parseSeparateDetail, type SeparateDetail, type SeparateTermResult } from "@/lib/separate-transfer";
 import { calculateSalaryIncome, incomeAdjustmentForChildren, incomeAdjustmentForPension } from "@/lib/tax-calculator";
 import { birthdayToWareki } from "./codes";
 import type { ShohiCommonData } from "./shohi-common";
@@ -45,6 +47,8 @@ import {
   type HonninInfo,
   type KifuInfo,
   type LossReturnData,
+  type SeparateReturnData,
+  type SeparateReturnTerm,
   type TransferIncomeRow,
 } from "./koa020";
 import { specialRuleFor, type ConsumptionTaxResult } from "@/lib/consumption-tax";
@@ -149,6 +153,43 @@ export interface JournalLike {
 // ──────────────────────────────────────────────────────────
 // 確定申告書 (KOA020) マッピング
 // ──────────────────────────────────────────────────────────
+
+/**
+ * 土地・建物の譲渡 (分離課税) を、申告書第三表に書く形にする (確定申告ページの計算結果から)。
+ * 益が無い年 (計算結果に税額が無い = 申告書に入れない) は undefined。
+ *   総合課税の課税される所得金額 (78) = tax_returns.taxable_income / その税額 (86) = income_tax − separate_tax
+ */
+export function separateToReturnData(
+  detail: SeparateDetail,
+  tr: Pick<TaxReturn, "taxable_income" | "income_tax" | "separate_tax">,
+): SeparateReturnData | undefined {
+  const { result, tax } = detail;
+  if (!result || !tax) return undefined;
+  const term = (t: SeparateTermResult, kazei: number, zei: number): SeparateReturnTerm | undefined =>
+    t.revenue > 0 || t.cost > 0 || t.expense > 0
+      ? {
+          income: t.revenue,
+          expense: t.cost + t.expense,
+          gross: t.gross,
+          net: t.net,
+          special: t.special,
+          kazei,
+          zei,
+          place: t.location || undefined,
+        }
+      : undefined;
+  const short = term(result.short, tax.shortTaxable, tax.shortTax);
+  const long = term(result.long, tax.longTaxable, tax.longTax);
+  if (!short && !long) return undefined;
+  const separateTax = Math.max(0, Math.round(tr.separate_tax ?? 0));
+  return {
+    short,
+    long,
+    kazei_sogo: Math.max(0, Math.round(tr.taxable_income)),
+    zei_sogo: Math.max(0, Math.round(tr.income_tax) - separateTax),
+    articles: result.specials.map((s) => SEPARATE_SPECIALS[s.kind].article),
+  };
+}
 
 /**
  * TaxReturn から IncomeReturnData (第一表の金額部分) を生成。
@@ -273,7 +314,12 @@ export function taxReturnToIncomeReturnData(
     pensionRevenue > 0 && salaryRevenue > 0
       ? incomeAdjustmentForPension(calculateSalaryIncome(salaryRevenue, tr.year), pensionIncome)
       : 0;
-  const kotekiIgai = Math.max(0, combineWithTransfer(businessIncome + salaryIncome + pensionAdjustment, transfer).total);
+  // 土地・建物の譲渡 (分離課税) の益 (特別控除の前) も、合計所得金額に入る (総合課税の赤字とは通算しない)
+  const separate = parseSeparateDetail(tr.separate_detail);
+  const bunri = separateToReturnData(separate, tr);
+  const separateNet = bunri ? Math.max(0, separate.result?.net ?? 0) : 0;
+  const kotekiIgai =
+    Math.max(0, combineWithTransfer(businessIncome + salaryIncome + pensionAdjustment, transfer).total) + separateNet;
 
   // 住宅借入金等特別控除: 申告書の欄 (ABB00650) には計算明細書の控除額を書き、差引所得税額は 0 を下回らない
   const jutaku = Math.max(0, Math.round(tr.housing_loan_credit_input ?? 0));
@@ -328,6 +374,7 @@ export function taxReturnToIncomeReturnData(
           aoiro_sonshitsu: carriedForward || undefined,
           junsonshitsu: netLoss || undefined,
           carried,
+          // 雑損控除・医療費控除・寄附金控除の計算で使う所得金額の合計額 (総所得金額等。土地・建物の譲渡の益を含む)
           income_after_carryforward: Math.max(0, totalIncome - carryUsed),
         }
       : undefined;
@@ -395,6 +442,7 @@ export function taxReturnToIncomeReturnData(
     kurimodoshi: Math.min(netLoss, amount(tr.loss_carryback)) || undefined,
 
     sonshitsu,
+    bunri,
 
     jouto_ichiji: transferRows.length > 0 ? transferRows : undefined,
     kifu,
@@ -661,6 +709,14 @@ export function fixedAssetsToDepreciationItems(
 export function subsidyYear(a: Pick<FixedAsset, "subsidy_received_on" | "acquisition_date">): number {
   const d = a.subsidy_received_on || a.acquisition_date;
   return Number(String(d).slice(0, 4));
+}
+
+/**
+ * 譲渡所得の内訳書【総合譲渡用】(KOC020) の中身: 確定申告ページで保存した譲渡所得の内訳 (tax_returns.transfer_detail)
+ * から、譲渡した資産ごとに 1 枚 (申告書の総合譲渡の欄と同じ計算結果から作る)
+ */
+export function taxReturnToTransferStatements(tr: Pick<TaxReturn, "transfer_detail">): GeneralTransferStatement[] {
+  return transferStatements(parseTransferDetail(tr.transfer_detail));
 }
 
 /**

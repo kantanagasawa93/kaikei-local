@@ -39,8 +39,34 @@ export {
   type YoteiNouzei,
 } from "./storage";
 export { buildEtaxConfirmationPdf, type EtaxPdfInput } from "./pdf";
-export { crossCheckCarriedLosses, crossCheckShotoku, crossCheckFixedAssets } from "./cross-check";
+export {
+  crossCheckCarriedLosses,
+  crossCheckSeparateTransfers,
+  crossCheckShotoku,
+  crossCheckFixedAssets,
+} from "./cross-check";
 export { buildKOB210Part, type SubsidyStatement } from "./kob210";
+export { buildKOC020Part, transferStatements, type GeneralTransferStatement } from "./koc020";
+export {
+  buildKOZ090Part,
+  buildLossCarrybackClaimXtx,
+  lossCarrybackClaimNotes,
+  lossCarrybackClaimProblems,
+  type LossCarrybackClaimData,
+} from "./koz090";
+export {
+  BANK_KIND_LABELS,
+  BRANCH_KIND_LABELS,
+  DEPOSIT_KIND_LABELS,
+  hasRefundAccount,
+  hasRefundAccountInput,
+  normalizeRefundAccount,
+  refundAccountProblems,
+  refundAccountSummary,
+  type BankKind,
+  type BranchKind,
+  type DepositKind,
+} from "./refund-account";
 export {
   taxReturnToIncomeReturnData,
   aggregateBlueReturnData,
@@ -53,6 +79,8 @@ export {
   slipsMissingPayer,
   fixedAssetsToDepreciationItems,
   fixedAssetsToSubsidyStatements,
+  taxReturnToTransferStatements,
+  separateToReturnData,
   aggregateBalanceSheet,
   buildBalanceSheet,
   type BalanceSheetAggregate,
@@ -77,8 +105,15 @@ export {
   type SenjushaInfo,
   type LossReturnData,
   type CarriedLossRow,
+  type SeparateArticle,
+  type SeparateReturnData,
+  type SeparateReturnTerm,
+  bracketedAmount,
   buildKOA020Part,
+  incomeReturnHasRefund,
   needsLossForm,
+  separateArticleText,
+  separateTaxTotal,
   settleThirdPeriod,
 } from "./koa020";
 export {
@@ -105,5 +140,5 @@ export {
   buildConsumptionTaxSimplifiedXtx,
   buildSHA020Part,
 } from "./rsh0030";
-export { type ShohiCommonData, type ShohiRateAmounts } from "./shohi-common";
+export { type ShohiCommonData, type ShohiRateAmounts, shohiHasRefund } from "./shohi-common";
 export { etaxText, findUnsupportedChars, splitPhone } from "./parts";

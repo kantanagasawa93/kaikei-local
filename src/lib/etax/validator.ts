@@ -7,6 +7,7 @@
 
 import type { TaxpayerInfo, ValidationError } from "./types";
 import { findUnsupportedChars, splitPhone } from "./parts";
+import { refundAccountProblems } from "./refund-account";
 
 /**
  * 文字列が空かどうか (trim 後)
@@ -180,6 +181,29 @@ export function validateTaxpayer(t: TaxpayerInfo | null | undefined): Validation
     if (bad.length > 0) {
       errors.push({
         field: `taxpayer.${key}`,
+        message: `${label}に、e-Tax で使えない文字があります: ${bad.join(" ")} (このままだと「〓」に置き換えて出力します)`,
+        severity: "warning",
+      });
+    }
+  }
+
+  // 還付金の受取口座 (任意)。途中まで入れてある時は、口座ごと出さないので知らせる
+  const accountProblems = refundAccountProblems(t.refund_account);
+  if (accountProblems.length > 0) {
+    errors.push({
+      field: "taxpayer.refund_account",
+      message: `還付金の受取口座: ${accountProblems.join("・")} (このままだと、口座を出力しません)`,
+      severity: "warning",
+    });
+  }
+  for (const [value, label] of [
+    [t.refund_account?.kind === "bank" ? t.refund_account.bank_name : undefined, "還付金の受取口座の金融機関名"],
+    [t.refund_account?.kind === "bank" ? t.refund_account.branch_name : undefined, "還付金の受取口座の支店名"],
+  ] as const) {
+    const bad = findUnsupportedChars(value ?? "");
+    if (bad.length > 0) {
+      errors.push({
+        field: "taxpayer.refund_account",
         message: `${label}に、e-Tax で使えない文字があります: ${bad.join(" ")} (このままだと「〓」に置き換えて出力します)`,
         severity: "warning",
       });

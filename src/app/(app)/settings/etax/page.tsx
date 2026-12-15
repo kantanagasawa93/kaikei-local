@@ -46,6 +46,12 @@ import {
   normalizePostal,
   normalizePhone,
   normalizeRiyoshaId,
+  normalizeRefundAccount,
+  refundAccountSummary,
+  BANK_KIND_LABELS,
+  BRANCH_KIND_LABELS,
+  DEPOSIT_KIND_LABELS,
+  type RefundAccount,
   type TaxpayerInfo,
   type EraName,
   type ValidationError,
@@ -75,6 +81,13 @@ const SAMPLE_TAXPAYER: TaxpayerInfo = {
   jigyo_naiyo: "小売",
   riyosha_shikibetsu_bango: "1234567890123456",
 };
+
+/** ふつうの select (Radix の Select は、アプリの WebKit を自動で操作する時に開けないので使わない) */
+const SELECT_CLASS =
+  "h-9 w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring dark:bg-input/30";
+
+/** 口座番号などの、数字だけの欄 (全角の数字は半角に) */
+const digitsOnly = (s: string, max: number): string => s.normalize("NFKC").replace(/\D/g, "").slice(0, max);
 
 /**
  * フィールド直下にエラーメッセージを1件表示する小コンポーネント。
@@ -140,6 +153,14 @@ export default function EtaxSettingsPage() {
     if (!dirty) setDirty(true);
   };
 
+  /** 還付金の受取口座の欄を書き換える (種類の既定: 銀行・支店・普通) */
+  const account: RefundAccount = form.refund_account ?? { kind: "bank" };
+  const ua = (patch: Partial<RefundAccount>) => {
+    setForm((p) => ({ ...p, refund_account: { ...(p.refund_account ?? { kind: "bank" }), ...patch } }));
+    if (!dirty) setDirty(true);
+  };
+  const accountSummary = refundAccountSummary(form.refund_account);
+
   const validationErrors = useMemo(
     () => (loaded ? validateTaxpayer(form) : []),
     [form, loaded]
@@ -174,6 +195,8 @@ export default function EtaxSettingsPage() {
         jigyosho_phone: form.jigyosho_phone
           ? normalizePhone(form.jigyosho_phone)
           : form.jigyosho_phone,
+        // 何も入れていない口座は保存しない
+        refund_account: normalizeRefundAccount(form.refund_account),
       };
       await saveTaxpayerInfo(normalized);
       setForm(normalized);
@@ -631,11 +654,161 @@ export default function EtaxSettingsPage() {
         </CardContent>
       </Card>
 
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">還付金の受取口座 (任意)</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <p className="text-sm text-muted-foreground">
+            税金が戻る申告書 (所得税・消費税) と、純損失の繰戻し還付請求書にだけ入れます。納める申告書には入れません。
+            ご本人名義の口座だけが使えます (名義が氏名のフリガナと合わないと振り込まれません)。
+            入れなければ、e-Tax の画面で入力します。
+          </p>
+          <div className="flex gap-4 text-sm">
+            <label className="flex items-center gap-1.5">
+              <input
+                type="radio"
+                name="refund-account-kind"
+                checked={account.kind !== "yucho"}
+                onChange={() => ua({ kind: "bank" })}
+              />
+              銀行・信用金庫など
+            </label>
+            <label className="flex items-center gap-1.5">
+              <input
+                type="radio"
+                name="refund-account-kind"
+                checked={account.kind === "yucho"}
+                onChange={() => ua({ kind: "yucho" })}
+              />
+              ゆうちょ銀行 (記号・番号)
+            </label>
+          </div>
+
+          {account.kind === "yucho" ? (
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <Label htmlFor="refund-yucho-kigo">記号 (5 桁)</Label>
+                <Input
+                  id="refund-yucho-kigo"
+                  value={account.yucho_kigo ?? ""}
+                  onChange={(e) => ua({ yucho_kigo: digitsOnly(e.target.value, 5) })}
+                  placeholder="12345"
+                  inputMode="numeric"
+                />
+              </div>
+              <div>
+                <Label htmlFor="refund-yucho-bango">番号 (8 桁まで)</Label>
+                <Input
+                  id="refund-yucho-bango"
+                  value={account.yucho_bango ?? ""}
+                  onChange={(e) => ua({ yucho_bango: digitsOnly(e.target.value, 8) })}
+                  placeholder="12345671"
+                  inputMode="numeric"
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-2 gap-4">
+              <div>
+                <Label htmlFor="refund-bank-name">金融機関の名前</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="refund-bank-name"
+                    value={account.bank_name ?? ""}
+                    onChange={(e) => ua({ bank_name: e.target.value })}
+                    placeholder="サンプル"
+                  />
+                  <select
+                    className={`${SELECT_CLASS} w-24 shrink-0`}
+                    aria-label="金融機関の種類"
+                    value={account.bank_kind ?? "1"}
+                    onChange={(e) => ua({ bank_kind: e.target.value as RefundAccount["bank_kind"] })}
+                  >
+                    {Object.entries(BANK_KIND_LABELS).map(([code, label]) => (
+                      <option key={code} value={code}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <Label htmlFor="refund-branch-name">支店の名前</Label>
+                <div className="flex gap-2">
+                  <Input
+                    id="refund-branch-name"
+                    value={account.branch_name ?? ""}
+                    onChange={(e) => ua({ branch_name: e.target.value })}
+                    placeholder="千代田"
+                  />
+                  <select
+                    className={`${SELECT_CLASS} w-24 shrink-0`}
+                    aria-label="本店・支店の種類"
+                    value={account.branch_kind ?? "2"}
+                    onChange={(e) => ua({ branch_kind: e.target.value as RefundAccount["branch_kind"] })}
+                  >
+                    {Object.entries(BRANCH_KIND_LABELS).map(([code, label]) => (
+                      <option key={code} value={code}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div>
+                <Label htmlFor="refund-deposit-kind">預金の種類</Label>
+                <select
+                  id="refund-deposit-kind"
+                  className={SELECT_CLASS}
+                  value={account.deposit_kind ?? "1"}
+                  onChange={(e) => ua({ deposit_kind: e.target.value as RefundAccount["deposit_kind"] })}
+                >
+                  {Object.entries(DEPOSIT_KIND_LABELS).map(([code, label]) => (
+                    <option key={code} value={code}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <Label htmlFor="refund-account-number">口座番号</Label>
+                <Input
+                  id="refund-account-number"
+                  value={account.account_number ?? ""}
+                  onChange={(e) => ua({ account_number: digitsOnly(e.target.value, 10) })}
+                  placeholder="1234567"
+                  inputMode="numeric"
+                />
+              </div>
+            </div>
+          )}
+          {dirty && <FieldError errors={fieldMap["taxpayer.refund_account"]} />}
+          {accountSummary && (
+            <p className="text-xs text-muted-foreground">
+              申告書・請求書に書く内容: {accountSummary} (「銀行」「支店」などの語は、種類の欄から書きます)
+            </p>
+          )}
+          {form.refund_account && (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setForm((p) => ({ ...p, refund_account: undefined }));
+                setDirty(true);
+              }}
+            >
+              口座の入力を消す
+            </Button>
+          )}
+        </CardContent>
+      </Card>
+
       <div className="rounded-md bg-muted/50 border p-4 text-xs space-y-1 text-muted-foreground">
         <p className="font-medium text-foreground">🔐 プライバシーについて</p>
         <p>
-          この情報はローカルDB (kaikei.db) にのみ保存されます。利用者識別番号・マイナンバー等は
-          クラウドには送信されません。バックアップ ZIP にも含まれるので、取扱いに注意してください。
+          この情報はローカルDB (kaikei.db) にのみ保存されます。利用者識別番号・還付金の受取口座は
+          クラウドには送信されません (マイナンバーは保存しません)。バックアップ ZIP にも含まれるので、取扱いに注意してください。
         </p>
         <p>
           郵便番号の住所検索 (🔍 ボタン) を押した時のみ、外部の

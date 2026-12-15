@@ -29,6 +29,7 @@ import {
   Image as ImageIcon,
   Info,
   Link2,
+  Trash2,
   Undo2,
   Upload,
   X,
@@ -41,9 +42,13 @@ import { formatSqliteDate, todayLocal } from "@/lib/date-utils";
 import { findMatchingRule, recordRuleApplication } from "@/lib/auto-rules";
 import {
   BankTxAlreadyHandledError,
+  deleteStatementRows,
+  deleteUnrecordedStatementRows,
   importBankTransactions,
   journalizeBankTransaction,
   loadStatementImports,
+  peekStatementDelete,
+  undoStatementDelete,
   undoStatementImport,
   type StatementImportRow,
 } from "@/lib/bank-journal";
@@ -114,6 +119,8 @@ export default function TransactionsPage() {
   const [importSettlements, setImportSettlements] = useState<Map<string, ImportSettlement>>(new Map());
   // Round 41: 銀行口座の出金 → 同じ金額の、カードの請求 (明細 id → 根拠)
   const [settlementEvidence, setSettlementEvidence] = useState<Map<string, SettlementEvidence>>(new Map());
+  // Round 42: 直前に消した明細 (「削除を取り消す」で戻るもの)
+  const [lastDelete, setLastDelete] = useState<{ count: number; bankAccountIds: string[]; older: number } | null>(null);
 
   const selectedAccount = bankAccounts.find((a) => a.id === selectedAccountId);
   const isCardAccount = selectedAccount?.account_type === "credit_card";
@@ -178,6 +185,12 @@ export default function TransactionsPage() {
       setImports([]);
       setImportSettlements(new Map());
       setSettlementEvidence(new Map());
+    }
+    try {
+      setLastDelete(await peekStatementDelete());
+    } catch (e) {
+      console.warn("[transactions] 取り消しの履歴を読めませんでした:", e);
+      setLastDelete(null);
     }
   }
 
@@ -255,7 +268,7 @@ export default function TransactionsPage() {
     const ok = await confirmDialog(
       `「${record.file_name ?? "この取り込み"}」で入った明細のうち、まだ何もしていない ${removable} 件を消します。` +
         (record.handled > 0 ? `仕訳にした・領収書に結び付けた ${record.handled} 件は残ります。` : "") +
-        "同じ CSV をもう一度取り込めば、消した明細は戻ります。",
+        "同じ CSV をもう一度取り込めば、消した明細は戻ります (「削除を取り消す」でも戻せます)。",
       "取り込みを取り消す",
     );
     if (!ok) return;
@@ -268,6 +281,65 @@ export default function TransactionsPage() {
       );
     } catch (e) {
       toast.error(`取り消せませんでした: ${(e as Error)?.message || String(e)}`);
+    } finally {
+      await loadTransactions();
+    }
+  }
+
+  /** 除外した明細を 1 件消す (「削除を取り消す」で戻せる) */
+  async function handleDeleteRow(transaction: BankTransaction) {
+    if (busyIds.current.has(transaction.id)) return;
+    busyIds.current.add(transaction.id);
+    try {
+      const r = await deleteStatementRows([transaction.id]);
+      if (r.removed > 0) toast.success("明細を消しました（上の「削除を取り消す」で戻せます）");
+      else toast.info("この明細は、仕訳にしたか領収書に結び付けてあるので消せません");
+    } catch (e) {
+      toast.error((e as Error)?.message || String(e));
+    } finally {
+      busyIds.current.delete(transaction.id);
+      await loadTransactions();
+    }
+  }
+
+  /** 取り込みの記録が無い明細 (前の版で取り込んだもの) のうち、まだ何もしていないものを、まとめて消す */
+  async function handleDeleteUnrecorded(removable: number, handled: number) {
+    if (!selectedAccountId || removable <= 0) return;
+    const ok = await confirmDialog(
+      `取り込みの記録が無い明細のうち、まだ何もしていない ${removable} 件を消します。` +
+        (handled > 0 ? `仕訳にした・領収書に結び付けた ${handled} 件は残ります。` : "") +
+        "消した後で、同じ CSV を取り込み直してください。消した明細は「削除を取り消す」でも戻せます。",
+      "記録の無い明細を消す",
+    );
+    if (!ok) return;
+    try {
+      const r = await deleteUnrecordedStatementRows(selectedAccountId);
+      toast.success(
+        r.kept > 0 ? `${r.removed} 件を消しました（仕訳にした・結び付けた ${r.kept} 件は残しました）` : `${r.removed} 件を消しました`,
+      );
+    } catch (e) {
+      toast.error((e as Error)?.message || String(e));
+    } finally {
+      await loadTransactions();
+    }
+  }
+
+  /** 直前の削除 (1 件・まとめて・取り込みの取り消し) を取り消す */
+  async function handleUndoDelete() {
+    try {
+      const r = await undoStatementDelete();
+      if (!r) toast.info("取り消せる削除はありません");
+      else if (r.restored === 0) {
+        toast.info("戻す明細はありませんでした（同じ CSV を取り込み直してあるか、口座が削除されています）");
+      } else {
+        toast.success(
+          r.skipped > 0
+            ? `${r.restored} 件を戻しました（${r.skipped} 件は、取り込み直してあるので戻していません）`
+            : `${r.restored} 件を戻しました`,
+        );
+      }
+    } catch (e) {
+      toast.error(`戻せませんでした: ${(e as Error)?.message || String(e)}`);
     } finally {
       await loadTransactions();
     }
@@ -355,6 +427,14 @@ export default function TransactionsPage() {
   const filteredTransactions = transactions.filter(
     (t) => !monthFilter || t.date.startsWith(monthFilter)
   );
+  // 取り込みの記録が無い明細 (記録を残すようになる前の版で取り込んだもの)
+  const unrecorded = transactions.filter((t) => !t.import_id);
+  const unrecordedHandled = unrecorded.filter((t) => t.status === "matched" || !!t.journal_id).length;
+  const unrecordedRemovable = unrecorded.length - unrecordedHandled;
+  // 直前の削除が、どの口座の明細か (いま開いている口座だけなら、名前は出さない)
+  const lastDeleteAccounts = lastDelete
+    ? lastDelete.bankAccountIds.filter((id) => id !== selectedAccountId).map((id) => bankAccounts.find((a) => a.id === id)?.name ?? "削除した口座")
+    : [];
 
   return (
     <div className="space-y-6">
@@ -525,12 +605,50 @@ export default function TransactionsPage() {
       </Card>
 
       {/* 取り込みの記録 (CSV ごと) */}
-      {imports.length > 0 && (
+      {(imports.length > 0 || unrecorded.length > 0) && (
         <Card>
           <CardHeader>
             <CardTitle className="text-lg">取り込みの記録</CardTitle>
           </CardHeader>
           <CardContent>
+            {unrecorded.length > 0 && (
+              <div
+                className={`flex flex-wrap items-start justify-between gap-x-3 gap-y-1 ${imports.length > 0 ? "mb-2 border-b pb-2" : ""}`}
+              >
+                <div className="min-w-0 flex-1 basis-80 space-y-0.5">
+                  <p className="text-sm">取り込みの記録が無い明細 {unrecorded.length} 件</p>
+                  <p className="text-xs text-muted-foreground">
+                    {unrecordedRemovable > 0 ? (
+                      <>
+                        記録を残すようになる前の版で取り込んだ明細です
+                        {unrecordedHandled > 0 ? ` (うち ${unrecordedHandled} 件は、仕訳にしたか領収書に結び付けたもの)` : ""}。
+                        金額や入金・出金が CSV と違っている時は、まだ何もしていない明細を消してから、同じ CSV を取り込み直してください。
+                      </>
+                    ) : (
+                      <>
+                        記録を残すようになる前の版で取り込んだ明細です。どれも、仕訳にしたか領収書に結び付けてあるので、
+                        ここからは消せません。
+                      </>
+                    )}
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 shrink-0 text-xs"
+                  disabled={unrecordedRemovable <= 0}
+                  onClick={() => handleDeleteUnrecorded(unrecordedRemovable, unrecordedHandled)}
+                  title={
+                    unrecordedRemovable > 0
+                      ? "取り込みの記録が無い明細のうち、まだ何もしていないものを消す"
+                      : "取り込みの記録が無い明細は、すべて仕訳にしたか領収書に結び付けてあります"
+                  }
+                >
+                  <Trash2 className="h-3 w-3 mr-1" />
+                  {unrecordedRemovable > 0 ? `${unrecordedRemovable} 件を消す` : "消せる明細なし"}
+                </Button>
+              </div>
+            )}
             <ul className="divide-y">
               {(showAllImports ? imports : imports.slice(0, IMPORTS_SHOWN)).map((m) => {
                 const removable = m.remaining - m.handled;
@@ -563,7 +681,12 @@ export default function TransactionsPage() {
                           <span className="[overflow-wrap:anywhere]">
                             引き落とし: {settlement.match.tx.date} {settlement.match.accountName}「{settlement.match.tx.description}」
                             {formatCurrency(settlement.match.tx.amount)} (
-                            {settlement.match.basis === "statement_total" ? "今回の請求額と同じ金額" : "利用の合計と同じ金額"}・
+                            {settlement.match.basis === "statement_total"
+                              ? "今回の請求額と同じ金額"
+                              : settlement.match.basis === "combined"
+                                ? `ほかの明細 (${[...new Set(settlement.match.others ?? [])].map((n) => `「${n}」`).join("・")}) と足した額と同じ金額`
+                                : "利用の合計と同じ金額"}
+                            ・
                             {settlement.match.tx.status === "matched"
                               ? "仕訳済み"
                               : settlement.match.tx.status === "ignored"
@@ -631,7 +754,7 @@ export default function TransactionsPage() {
           どちらにも当たらない行は、自動登録ルールで科目を「未払金」にすると、次から同じように仕訳できます。
         </p>
       )}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Input
           type="month"
           value={monthFilter}
@@ -641,6 +764,19 @@ export default function TransactionsPage() {
           aria-label="月で絞り込む"
           title="月で絞り込む (例: 2026-04)"
         />
+        {lastDelete && lastDelete.count > 0 && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-muted-foreground">
+            <span className="[overflow-wrap:anywhere]">
+              直前に消した明細: {lastDelete.count} 件
+              {lastDeleteAccounts.length > 0 ? ` (${[...new Set(lastDeleteAccounts)].map((n) => `「${n}」`).join("・")})` : ""}
+              {lastDelete.older > 0 ? ` ・ その前の削除があと ${lastDelete.older} 回` : ""}
+            </span>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={handleUndoDelete}>
+              <Undo2 className="h-3 w-3 mr-1" />
+              削除を取り消す
+            </Button>
+          </div>
+        )}
       </div>
 
       {filteredTransactions.length === 0 ? (
@@ -776,7 +912,7 @@ export default function TransactionsPage() {
                             variant="ghost"
                             onClick={() => handleIgnoreWithRuleReject(t)}
                             className="h-7 text-xs"
-                            title="この明細を除外する (仕訳にしない)"
+                            title="この明細を除外する (仕訳にしない)。除外した明細は、消すこともできます"
                             aria-label="除外する"
                           >
                             <X className="h-3 w-3" />
@@ -784,15 +920,27 @@ export default function TransactionsPage() {
                         </div>
                       )}
                       {t.status === "ignored" && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          onClick={() => setStatus(t.id, "ignored", "unmatched")}
-                          className="h-7 text-xs"
-                          title="除外をやめて、未処理に戻す"
-                        >
-                          戻す
-                        </Button>
+                        <div className="flex gap-1">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => setStatus(t.id, "ignored", "unmatched")}
+                            className="h-7 text-xs"
+                            title="除外をやめて、未処理に戻す"
+                          >
+                            戻す
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => handleDeleteRow(t)}
+                            className="h-7 text-xs text-muted-foreground"
+                            title="この明細を消す (「削除を取り消す」で戻せます)"
+                            aria-label="この明細を消す"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
                       )}
                       {linked && (
                         <Button

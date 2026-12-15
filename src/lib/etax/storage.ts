@@ -3,7 +3,7 @@
  *
  * 保存形式: id = "taxpayer_info", value = JSON 文字列化した TaxpayerInfo
  *
- * 利用者識別番号を含むため、バックアップ範囲 (kaikei.db) には入るが、
+ * 利用者識別番号・還付金の受取口座を含むため、バックアップ範囲 (kaikei.db) には入るが、
  * ネットワーク送信はしない (ローカルのみ)。
  */
 
@@ -32,29 +32,11 @@ export async function loadTaxpayerInfo(): Promise<TaxpayerInfo | null> {
 
 /**
  * TaxpayerInfo を保存。既存行があれば update、無ければ insert。
+ * 保存できなかった時は投げる (localDb は失敗しても投げないので、error を見る。「保存しました」と出して失わない)
  */
 export async function saveTaxpayerInfo(info: TaxpayerInfo): Promise<void> {
-  const { db } = await import("@/lib/localDb");
-  const value = JSON.stringify(info);
-  const { data: existing } = await db
-    .from("app_settings")
-    .select("id")
-    .eq("id", STORAGE_KEY)
-    .single();
-  if (existing) {
-    await db
-      .from("app_settings")
-      .update({ value, updated_at: new Date().toISOString() })
-      .eq("id", STORAGE_KEY);
-  } else {
-    await db
-      .from("app_settings")
-      .insert({
-        id: STORAGE_KEY,
-        value,
-        updated_at: new Date().toISOString(),
-      });
-  }
+  const { setSetting } = await import("@/lib/app-settings");
+  await setSetting(STORAGE_KEY, JSON.stringify(info));
 }
 
 /**

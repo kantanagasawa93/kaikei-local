@@ -487,8 +487,10 @@ describe("土地・建物を手放した時の内訳 (分離課税。計算に�
     });
     expect(separateTransferPartsForYear([land, sold()], 2026)).toEqual([
       {
+        id: "land",
         name: "資材置き場 (架空)",
         assetKind: "土地",
+        land: true,
         term: "long",
         acquiredAt: "2019-12-31",
         disposedAt: "2026-06-30",
@@ -520,7 +522,9 @@ describe("土地・建物を手放した時の内訳 (分離課税。計算に�
     // 償却: 2020 年 9 か月 345,000 + 2021〜2025 年 460,000 × 5 + 2026 年 6 か月 230,000 = 2,875,000
     expect(bookValueAtDisposal(shop())).toBe(7_125_000);
     expect(separateTransferPartsForYear([shop()], 2026)[0]).toMatchObject({
+      id: "shop",
       assetKind: "建物",
+      land: false,
       term: "long",
       revenue: 9_000_000,
       cost: 7_125_000,

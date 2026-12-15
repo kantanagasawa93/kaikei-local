@@ -5,7 +5,9 @@ import {
   carriedLossesFromReturns,
   computeIncomeTaxReturn,
   donationDeductionOf,
+  carrybackClaimFromReturns,
   estimateLossCarryback,
+  lossCarrybackClaim,
   looksLikeBusinessPayment,
   parseDeductionDetail,
   parseLossDetail,
@@ -611,6 +613,48 @@ describe("純損失の繰戻し還付 (所得税法 140 条)", () => {
     expect(estimateLossCarryback(4_000_000, 372_500, 1_234_567)).toEqual({ used: 1_234_567, refund: 193_500 });
     expect(estimateLossCarryback(0, 0, 500_000)).toEqual({ used: 0, refund: 0 });
     expect(estimateLossCarryback(4_000_000, 372_500, 0)).toEqual({ used: 0, refund: 0 });
+  });
+
+  it("請求書の計算書の欄: 税額は百円未満切捨て (⑬・㉑)・繰戻し後の所得は千円未満切捨て (⑮)", () => {
+    // ⑦ 4,000,000 → ⑩ 4,000,000 × 20% − 427,500 = 372,500 / ⑮ 3,000,000 → ⑱ 3,000,000 × 10% − 97,500 = 202,500
+    expect(lossCarrybackClaim(4_000_000, 372_500, 1_000_000)).toEqual({
+      used: 1_000_000,
+      prevTaxable: 4_000_000,
+      prevTax: 372_500,
+      prevTaxTotal: 372_500,
+      prevTaxBeforeWithholding: 372_500,
+      afterTaxable: 3_000_000,
+      afterTax: 202_500,
+      afterTaxTotal: 202_500,
+      refund: 170_000,
+    });
+    // ⑦ 1,001,000 → ⑩ 50,050 → ⑬ 50,000。1,500 円を繰り戻す: ⑮ 999,500 → 999,000 → ⑱ 49,950 → ㉑ 49,900 → ㉒ 100
+    expect(lossCarrybackClaim(1_001_000, 50_050, 1_500)).toMatchObject({
+      prevTax: 50_050,
+      prevTaxTotal: 50_000,
+      afterTaxable: 999_000,
+      afterTax: 49_950,
+      afterTaxTotal: 49_900,
+      refund: 100,
+    });
+    // 500 円を繰り戻す: ⑮ 1,000,500 → 1,000,000 → ⑱ 50,000 → ㉒ 0 (端数を切り捨てないと 50 円になる)
+    expect(lossCarrybackClaim(1_001_000, 50_050, 500)).toMatchObject({ afterTaxable: 1_000_000, afterTaxTotal: 50_000, refund: 0 });
+    // 繰り戻せるのは ⑦ まで。全部を繰り戻すと ⑮ は 0
+    expect(lossCarrybackClaim(800_000, 40_000, 2_000_000)).toMatchObject({ used: 800_000, afterTaxable: 0, afterTaxTotal: 0, refund: 40_000 });
+  });
+
+  it("前の年の申告から: ⑭ は所得税額 − 住宅借入金等特別控除。前の年が白色なら使えない", () => {
+    const prev = { return_type: "blue" as const, taxable_income: 4_000_000, income_tax: 372_500, housing_loan_credit: 100_000 };
+    // ⑭ 272,500 ≥ ⑬ − ㉑ = 170,000
+    expect(carrybackClaimFromReturns(prev, 1_000_000)).toMatchObject({ prevTaxBeforeWithholding: 272_500, refund: 170_000 });
+    // 控除が多くて ⑭ 72,500 → 還付は 72,500 まで
+    expect(carrybackClaimFromReturns({ ...prev, housing_loan_credit: 300_000 }, 1_000_000)).toMatchObject({
+      prevTaxBeforeWithholding: 72_500,
+      refund: 72_500,
+    });
+    expect(carrybackClaimFromReturns({ ...prev, housing_loan_credit: null }, 1_000_000)?.refund).toBe(170_000);
+    expect(carrybackClaimFromReturns({ ...prev, return_type: "white" }, 1_000_000)).toBeNull();
+    expect(carrybackClaimFromReturns(null, 1_000_000)).toBeNull();
   });
 
   it("繰り戻す額は純損失まで。繰り戻した分は翌年に繰り越さない", () => {

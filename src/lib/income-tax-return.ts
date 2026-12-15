@@ -25,6 +25,13 @@
  *   家事で使っていた割合の分 (レジャーなど、生活に通常必要でない使い方をしていた時だけ入れる) の損は、
  *   ほかの譲渡の益からだけ差し引ける (経常所得からは引けない。所得税法 69 条 2 項)
  *
+ * 土地・建物の譲渡 (分離課税。separate-transfer.ts): ほかの所得と分けて税額を計算する。
+ *   - 益 (短期と長期を通算した後・特別控除の前) は、合計所得金額と総所得金額等に入る (基礎控除・配偶者控除・寄附金の 40%)
+ *   - 事業などの赤字・繰り越した純損失は、この益からは差し引けない。この譲渡の損も、ほかの所得からは差し引けない
+ *   - 所得控除は総合課税の所得から先に引き、引き切れない分を 短期 → 長期の順に差し引く
+ *   - 税率は 短期 30%・長期 15%。申告書の「税額」(㉜) は、総合課税の税額と合わせた額 (第三表の (94))
+ *   - tax_returns.taxable_income は総合課税の分だけ (第三表の (78))。分離課税の税額は separate_tax に持つ
+ *
  * 家族の控除 (配偶者・扶養・特定親族・障害者・寡婦・ひとり親) は、家族の情報 (FamilyInfo) から計算する (family-deductions.ts)。
  * 寄附金控除 = (寄附金の合計と、総所得金額等の 40% の少ない方) − 2,000 円
  */
@@ -50,6 +57,19 @@ import {
   INCOME_ADJUSTMENT_SALARY_THRESHOLD,
   spouseDeductionCap,
 } from "@/lib/tax-calculator";
+import {
+  SEPARATE_RATE_PERCENT,
+  SEPARATE_SPECIALS,
+  computeSeparateTransfer,
+  heldOverTenYears,
+  separateSpecialArticleText,
+  separateTax,
+  type SeparateDetail,
+  type SeparateTax,
+  type SeparateTransferChoices,
+  type SeparateTransferPart,
+  type SeparateTransferResult,
+} from "@/lib/separate-transfer";
 
 export { INCOME_ADJUSTMENT_SALARY_THRESHOLD };
 
@@ -95,23 +115,92 @@ export interface DeductionDetail {
 }
 
 /**
- * 純損失の繰戻し還付の見込み (所得税法 140 条)。青色申告の年の純損失を前の年 (青色) の所得から差し引いて、
- * 前の年の所得税を計算し直した差額が戻る。復興特別所得税・住民税は戻らない (住民税は繰越しだけ)。
+ * 純損失の繰戻しによる還付金額の計算 (所得税法 140 条。「純損失の金額の繰戻しによる所得税の還付請求書」の計算書の欄)。
+ * 青色申告の年の純損失を前の年 (青色) の課税される所得金額から差し引いて、前の年の所得税を計算し直した差額が戻る。
+ * 復興特別所得税・住民税は戻らない (住民税は繰越しだけ)。
+ *
+ *   ⑦ 前の年の課税される所得金額 → ⑩ ⑦ に対する税額 → ⑬ 計 (百円未満切捨て)
+ *   ⑭ 前の年の、源泉徴収税額を差し引く前の所得税額 (税額控除の後)
+ *   ⑮ = ⑦ − ⑤ 繰り戻す額 (千円未満切捨て) → ⑱ ⑮ に対する税額 → ㉑ 計 (百円未満切捨て)
+ *   ㉒ 還付金額 = ⑬ − ㉑ と ⑭ の少ない方
+ * (端数処理は e-Tax の項目の仕様書 KOZ090 Ver7x: FJI00290・FJI00440 = 百円未満切捨て / FJI00350 = 千円未満切捨て)
+ * 山林所得・退職所得・変動所得のある人の欄は扱わない。
+ */
+export interface LossCarrybackClaim {
+  /** ⑤ 前の年に繰り戻す額 (前の年の課税される所得金額まで) */
+  used: number;
+  /** ⑦ 前の年の課税される所得金額 */
+  prevTaxable: number;
+  /** ⑩ ⑦ に対する税額 */
+  prevTax: number;
+  /** ⑬ 計 (百円未満切捨て) */
+  prevTaxTotal: number;
+  /** ⑭ 源泉徴収税額を差し引く前の所得税額 */
+  prevTaxBeforeWithholding: number;
+  /** ⑮ 繰戻し後の課税される所得金額 (千円未満切捨て) */
+  afterTaxable: number;
+  /** ⑱ ⑮ に対する税額 */
+  afterTax: number;
+  /** ㉑ 計 (百円未満切捨て) */
+  afterTaxTotal: number;
+  /** ㉒ 純損失の金額の繰戻しによる還付金額 */
+  refund: number;
+}
+
+/**
  * @param prevTaxableIncome 前の年の課税される所得金額
  * @param prevIncomeTax 前の年の所得税額 (税額控除の後・源泉徴収税額を差し引く前)。還付はこの額まで
  * @param loss 繰り戻す純損失の額
  */
+export function lossCarrybackClaim(prevTaxableIncome: number, prevIncomeTax: number, loss: number): LossCarrybackClaim {
+  const floor100 = (n: number) => Math.floor(n / 100) * 100;
+  const prevTaxable = Math.max(0, Math.round(prevTaxableIncome));
+  const used = Math.min(Math.max(0, Math.round(loss)), prevTaxable);
+  const prevTax = calculateIncomeTax(prevTaxable);
+  const prevTaxTotal = floor100(prevTax);
+  const prevTaxBeforeWithholding = Math.max(0, Math.round(prevIncomeTax));
+  const afterTaxable = Math.floor((prevTaxable - used) / 1000) * 1000;
+  const afterTax = calculateIncomeTax(afterTaxable);
+  const afterTaxTotal = floor100(afterTax);
+  const refund = used === 0 ? 0 : Math.max(0, Math.min(prevTaxTotal - afterTaxTotal, prevTaxBeforeWithholding));
+  return { used, prevTaxable, prevTax, prevTaxTotal, prevTaxBeforeWithholding, afterTaxable, afterTax, afterTaxTotal, refund };
+}
+
+/** 前の年の申告のうち、繰戻し還付の計算に使う列 */
+export type CarrybackPrevReturn = Pick<
+  TaxReturn,
+  "return_type" | "taxable_income" | "income_tax" | "housing_loan_credit" | "separate_tax"
+>;
+
+/**
+ * 前の年の、源泉徴収税額を差し引く前の所得税額 (繰戻し還付の上限 ⑭)。総合課税の所得に対する税額から、
+ * 住宅借入金等特別控除を差し引いた額 (このアプリが扱う税額控除はこれだけ)。
+ * 土地・建物の譲渡 (分離課税) の税額は入らない (繰り戻せるのは、課税総所得金額などに対する税額だけ。
+ * 税額控除は、総合課税の税額から先に差し引く)
+ */
+export function taxBeforeWithholdingForCarryback(prev: Omit<CarrybackPrevReturn, "return_type" | "taxable_income">): number {
+  const amount = (v: number | null | undefined) => Math.max(0, Math.round(Number(v) || 0));
+  return Math.max(0, amount(prev.income_tax) - amount(prev.separate_tax) - amount(prev.housing_loan_credit));
+}
+
+/**
+ * 前の年の申告 (このアプリの計算) から、繰戻し還付の計算をする。前の年が青色申告でない時は null (繰戻しは使えない)。
+ * ⑦ は総合課税の課税される所得金額 (tax_returns.taxable_income)、⑭ は taxBeforeWithholdingForCarryback
+ */
+export function carrybackClaimFromReturns(prev: CarrybackPrevReturn | null | undefined, loss: number): LossCarrybackClaim | null {
+  if (!prev || prev.return_type !== "blue") return null;
+  const amount = (v: number | null | undefined) => Math.max(0, Math.round(Number(v) || 0));
+  return lossCarrybackClaim(amount(prev.taxable_income), taxBeforeWithholdingForCarryback(prev), loss);
+}
+
+/** 繰戻し還付の見込み (繰り戻す額と還付金額だけ) */
 export function estimateLossCarryback(
   prevTaxableIncome: number,
   prevIncomeTax: number,
   loss: number,
 ): { used: number; refund: number } {
-  const taxable = Math.max(0, Math.round(prevTaxableIncome));
-  const used = Math.min(Math.max(0, Math.round(loss)), taxable);
-  if (used === 0) return { used: 0, refund: 0 };
-  const before = calculateIncomeTax(taxable);
-  const after = calculateIncomeTax(Math.floor((taxable - used) / 1000) * 1000);
-  return { used, refund: Math.max(0, Math.min(before - after, Math.max(0, Math.round(prevIncomeTax)))) };
+  const { used, refund } = lossCarrybackClaim(prevTaxableIncome, prevIncomeTax, loss);
+  return { used, refund };
 }
 
 /** 源泉徴収票の種類 (古い行・不明な値は給与) */
@@ -648,8 +737,10 @@ export interface IncomeTaxReturnInput {
   carriedLosses?: CarriedLossInput[];
   /** 事業用の資産を売った・下取りに出した (固定資産台帳の手放した資産。transferPartsForYear) */
   transfers?: TransferPart[];
-  /** 手放した土地・建物の名前 (分離課税なので、この計算には入れない) */
-  separateTransfers?: string[];
+  /** 手放した土地・建物 (分離課税。固定資産台帳から。separateTransferPartsForYear) */
+  separateTransfers?: SeparateTransferPart[];
+  /** 土地・建物ごとに利用者が決めること (受ける特別控除・所在地)。資産の id で引く */
+  separateChoices?: SeparateTransferChoices;
 }
 
 export interface IncomeTaxReturnResult {
@@ -680,7 +771,11 @@ export interface IncomeTaxReturnResult {
   transferIncome: number;
   /** 総所得金額 = 経常所得と総合譲渡の損益通算の後 (赤字はマイナス。申告書の合計 ⑫) */
   grossIncome: number;
-  /** 合計所得金額 (損益通算の後・繰越損失を差し引く前。0 未満は 0) */
+  /** 土地・建物の譲渡 (分離課税)。手放した土地・建物が無ければ null */
+  separate: SeparateTransferResult | null;
+  /** 分離課税の税額 (土地・建物の譲渡に益がある年だけ。損の年・無い年は null = 申告書第三表を付けない) */
+  separateTax: SeparateTax | null;
+  /** 合計所得金額 (損益通算の後・繰越損失を差し引く前。総合課税の分は 0 未満なら 0。土地・建物の譲渡の益を含む) */
   totalIncome: number;
   /** その年の純損失 (青色申告だけ。翌年以後に繰り越すか、前の年に繰り戻す) */
   netLoss: number;
@@ -689,8 +784,10 @@ export interface IncomeTaxReturnResult {
   /** 前の年から繰り越した損失と、この年に差し引いた額 */
   lossCarryforward: CarriedLoss[];
   lossCarryforwardUsed: number;
-  /** 繰越損失を差し引いた後の所得 (医療費控除などの計算に使う総所得金額等) */
+  /** 繰越損失を差し引いた後の、総合課税の所得 (ここから所得控除を差し引く) */
   incomeAfterCarryforward: number;
+  /** 総所得金額等 = 繰越損失を差し引いた後の所得 + 土地・建物の譲渡の益 (寄附金控除の 40% の基準) */
+  incomeBaseForDeductions: number;
   basicDeduction: number;
   /** 社会保険料控除 (源泉徴収票 + 画面の入力) */
   socialInsurance: number;
@@ -715,8 +812,11 @@ export interface IncomeTaxReturnResult {
   furusatoTotal: number;
   donationDeduction: number;
   deductionTotal: number;
+  /** 課税される所得金額 (総合課税の分。土地・建物の譲渡がある年は第三表の (78)) */
   taxableIncome: number;
-  /** 算出所得税額 (課税される所得金額に対する税額) */
+  /** 総合課税の課税される所得金額に対する税額 (第三表の (86)) */
+  generalIncomeTax: number;
+  /** 算出所得税額 (申告書の ㉜。総合課税の税額 + 分離課税の税額 = 第三表の (94)) */
   incomeTax: number;
   /** 住宅借入金等特別控除の額 (百円未満切捨て・120 万円まで。申告書の欄に書く額) */
   housingLoanCreditInput: number;
@@ -760,7 +860,12 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
   // 給与と年金の両方がある時の所得金額調整控除は、年金の所得から決まるので、ここでは差し引く前の額で見る
   const pensionRevenue = slips.pensionRevenue;
   const transfer = computeTransferIncome(input.transfers ?? []);
-  const otherIncomeForPension = combineWithTransfer(businessIncome + salaryAfterDeduction - adjChild, transfer).total;
+  // 土地・建物の譲渡 (分離課税)。通算した後の益 (特別控除の前) は、合計所得金額に入る
+  const separate = computeSeparateTransfer(input.separateTransfers ?? [], input.separateChoices ?? {});
+  const separateNet = separate?.net ?? 0;
+  const otherBase = combineWithTransfer(businessIncome + salaryAfterDeduction - adjChild, transfer).total;
+  // 総合課税の赤字は、土地・建物の益からは差し引けない (益がある年は、赤字を 0 にしてから足す)
+  const otherIncomeForPension = separateNet > 0 ? Math.max(0, otherBase) + separateNet : otherBase;
   const pensionIncome =
     pensionRevenue > 0 ? calculatePensionIncome(pensionRevenue, slips.pensionOver65, otherIncomeForPension) : 0;
   const adjPension = incomeAdjustmentForPension(salaryAfterDeduction, pensionIncome);
@@ -770,16 +875,20 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
   const ordinaryIncome = businessIncome + salaryIncome + pensionIncome;
   const grossIncome = combineWithTransfer(ordinaryIncome, transfer).total;
   const transferIncome = transferForReturn(ordinaryIncome, transfer).income;
-  const totalIncome = Math.max(0, grossIncome);
+  // 合計所得金額 = 総合課税の合計 (赤字は 0。土地・建物の益とは通算できない) + 土地・建物の譲渡の益 (特別控除の前)
+  const generalIncome = Math.max(0, grossIncome);
+  const totalIncome = generalIncome + separateNet;
   const netLoss = input.returnType === "blue" && grossIncome < 0 ? -grossIncome : 0;
   const lossCarryback = Math.min(netLoss, int(input.lossCarryback));
   // 基礎控除は合計所得金額 (青色申告特別控除・損益通算の後、繰越損失を差し引く前) で判定する
   const basicDeduction = calculateBasicDeduction(totalIncome, input.year);
 
-  // 前の年から繰り越した純損失は、所得控除より先に、古い年の分から差し引く
-  const lossCarryforward = applyLossCarryforward(totalIncome, input.carriedLosses ?? []);
+  // 前の年から繰り越した純損失は、所得控除より先に、古い年の分から差し引く (土地・建物の譲渡の益からは差し引けない)
+  const lossCarryforward = applyLossCarryforward(generalIncome, input.carriedLosses ?? []);
   const lossCarryforwardUsed = lossCarryforward.reduce((a, l) => a + l.used, 0);
-  const incomeAfterCarryforward = totalIncome - lossCarryforwardUsed;
+  const incomeAfterCarryforward = generalIncome - lossCarryforwardUsed;
+  // 総所得金額等 (寄附金控除の 40% の基準) には、土地・建物の譲渡の益 (特別控除の前) も入る
+  const incomeBaseForDeductions = incomeAfterCarryforward + separateNet;
 
   const socialInsurance =
     slips.salarySocialInsurance + slips.pensionSocialInsurance + int(input.extraSocialInsurance);
@@ -796,11 +905,11 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
   const disabilityDeduction = family?.disability ?? 0;
   const widowDeduction = family?.widow ?? 0;
 
-  // 寄附金控除: 総所得金額等 (繰越損失を差し引いた後) の 40% まで
+  // 寄附金控除: 総所得金額等 (繰越損失を差し引いた後。土地・建物の譲渡の益を含む) の 40% まで
   const donations = (input.donations ?? []).filter((d) => int(d.amount) > 0);
   const donationTotal = donations.reduce((a, d) => a + int(d.amount), 0);
   const furusatoTotal = donations.filter((d) => d.furusato).reduce((a, d) => a + int(d.amount), 0);
-  const donationDeduction = donationDeductionOf(donationTotal, incomeAfterCarryforward);
+  const donationDeduction = donationDeductionOf(donationTotal, incomeBaseForDeductions);
 
   const deductionTotal =
     basicDeduction +
@@ -815,8 +924,13 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
     int(input.medical) +
     int(input.smallBusiness) +
     donationDeduction;
-  const taxableIncome = Math.max(0, Math.floor((incomeAfterCarryforward - deductionTotal) / 1000) * 1000);
-  const incomeTax = calculateIncomeTax(taxableIncome);
+  // 所得控除は、総合課税の所得から先に差し引く。引き切れない分は、土地・建物の譲渡の所得から (短期 → 長期の順)
+  const afterDeductions = incomeAfterCarryforward - deductionTotal;
+  const taxableIncome = Math.max(0, Math.floor(afterDeductions / 1000) * 1000);
+  const generalIncomeTax = calculateIncomeTax(taxableIncome);
+  // 土地・建物の譲渡の税額 (益がある年だけ。全体で損の年は、申告書に入れない)
+  const separateTaxResult = separate && separateNet > 0 ? separateTax(separate, Math.max(0, -afterDeductions)) : null;
+  const incomeTax = generalIncomeTax + (separateTaxResult?.tax ?? 0);
 
   // 住宅借入金等特別控除 (税額控除)。申告書の欄は百円未満切捨て・120 万円まで。
   // 差引所得税額は 0 未満にならない (引き切れない分は、住民税から差し引かれることがある)
@@ -887,11 +1001,22 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
         : `繰り戻す額は、この年の純損失 (${yen(netLoss)}) までです。`,
     );
   }
-  if ((input.separateTransfers ?? []).length > 0) {
-    notes.push(
-      `土地・建物 (${(input.separateTransfers ?? []).join("・")}) を手放しています。土地・建物の譲渡は分離課税で、` +
-        "申告書第三表と譲渡所得の内訳書が要ります。この計算には入れていません (税務署か税理士に確かめてください)。",
-    );
+  if (separate) {
+    notes.push(...separate.problems);
+    if (separate.uncomputed.length > 0) {
+      notes.push(
+        `土地・建物 (${separate.uncomputed.join("・")}) は、取得費を求められないので、譲渡所得の計算に入れていません` +
+          " (家事でも使っていた建物で、家事の分の償却費相当額を、このアプリでは求められません)。" +
+          "税額と合計所得金額が変わるので、税務署か税理士に確かめてください。",
+      );
+    }
+    if (housingLoanCreditInput > 0 && separate.specials.some((s) => s.kind === "s35")) {
+      notes.push(
+        "居住用財産の 3,000 万円の特別控除と、住宅借入金等特別控除は、同じ年には受けられません" +
+          " (新しい家に住み始めた年・その前の 2 年・後の 3 年に、前の家の譲渡でこの特別控除を受ける時も、住宅借入金等特別控除は使えません)。" +
+          "どちらかを外してください。",
+      );
+    }
   }
 
   // ── 計算に入れたこと・申告の時にすること ──
@@ -911,7 +1036,7 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
         (forward > 0 ? "翌年以後も毎年確定申告をすると、所得から差し引けます。" : "") +
         (lossCarryback > 0
           ? ` 前の年に繰り戻す ${yen(lossCarryback)} は、確定申告書と一緒に「純損失の金額の繰戻しによる所得税の還付請求書」を` +
-            "期限内に出します (この請求書は e-Tax 用のファイルに入りません。e-Tax の「申請・届出」か書面で出してください)。" +
+            "期限内に出します (確定申告とは別の手続きです。請求書のファイルは、e-Tax ページで作れます)。" +
             "住民税には繰戻しが無いので、住民税ではこの分も繰り越されます。"
           : " 前の年も青色申告で所得税を納めていた時は、繰り越す代わりに前の年の所得税の還付を受けられます (純損失の繰戻し還付)。"),
     );
@@ -939,13 +1064,87 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
           ? ` 家事の分の損 ${yen(disallowed)} は、ほかの譲渡の益から引き切れなかったので、無かったものとしました` +
             "(生活に通常必要でない資産の損は、事業や給与の所得からは差し引けません)。"
           : "") +
-        " 申告の時は「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」も付けます (e-Tax の画面で作ります)。",
+        " 申告の時は「譲渡所得の内訳書（確定申告書付表）【総合譲渡用】」も付けます (e-Tax 用のファイルに、資産ごとに 1 枚入れます)。",
     );
     if (ordinaryIncome < 0 && (transfer.short > 0 || transfer.long > 0)) {
       info.push(
         "事業などの赤字を譲渡所得から差し引きました (損益通算。短期 → 長期の順。長期は差し引いた後に 1/2)。" +
           "申告書の「総合譲渡・一時」(⑪) には差し引いた後の額を書くので、①〜⑪ の合計と合計 (⑫) は一致しません" +
           "(国税庁「損益の通算の計算書」の書き方どおり)。",
+      );
+    }
+  }
+  if (separate) {
+    const names = [...new Set(separate.parts.map((p) => p.name))].join("・");
+    if (separateTaxResult) {
+      const termText = (label: string, t: SeparateTransferResult["short"]) =>
+        t.revenue > 0 || t.cost > 0 || t.expense > 0
+          ? `${label}: 収入 ${yen(t.revenue)} − 取得費 ${yen(t.cost)}${t.expense > 0 ? ` − 譲渡費用 ${yen(t.expense)}` : ""}` +
+            ` = ${t.gross < 0 ? `△${yen(-t.gross)}` : yen(t.gross)}`
+          : null;
+      const terms = [
+        termText("短期 (譲渡した年の 1 月 1 日で 5 年以下)", separate.short),
+        termText("長期 (5 年超)", separate.long),
+      ].filter(Boolean);
+      const offset = Math.max(0, -separate.short.gross) + Math.max(0, -separate.long.gross);
+      const taxParts = [
+        separateTaxResult.shortTaxable > 0
+          ? `短期 ${yen(separateTaxResult.shortTaxable)} × ${SEPARATE_RATE_PERCENT.short}% = ${yen(separateTaxResult.shortTax)}`
+          : null,
+        separateTaxResult.longTaxable > 0
+          ? `長期 ${yen(separateTaxResult.longTaxable)} × ${SEPARATE_RATE_PERCENT.long}% = ${yen(separateTaxResult.longTax)}`
+          : null,
+      ].filter(Boolean);
+      const fromSeparate = separateTaxResult.deductionShort + separateTaxResult.deductionLong;
+      info.push(
+        `土地・建物の譲渡 (${names}) を、ほかの所得と分けて計算しました (分離課税)。${terms.join(" / ")}。` +
+          (offset > 0 ? `短期と長期の損益を通算して、益は ${yen(separate.net)} です。` : "") +
+          (separate.specialTotal > 0
+            ? `特別控除 ${yen(separate.specialTotal)} (${separate.specials.map((s) => SEPARATE_SPECIALS[s.kind].short).join("・")}) を差し引きました。`
+            : "") +
+          (fromSeparate > 0
+            ? `所得控除のうち、ほかの所得から引き切れなかった ${yen(fromSeparate)} を、この所得から差し引きました (短期 → 長期の順)。`
+            : "") +
+          (taxParts.length > 0
+            ? `税額は ${taxParts.join("・")} (所得税。住民税は別に、短期 9%・長期 5%)。`
+            : "この譲渡に所得税はかかりません。") +
+          `益 ${yen(separate.net)} (特別控除の前) は合計所得金額に入るので、基礎控除・配偶者控除などの判定にも使っています。` +
+          // 第四表 (損失申告用) を付ける年は、第三表を出さない (第四表 (一) の分離譲渡の行に書く)
+          (netLoss > 0 || lossCarryforward.some((l) => l.available > 0)
+            ? " e-Tax 用のファイルでは、第四表 (損失申告用) の「分離譲渡」の行に書きます (第四表を付ける年は、第三表を出しません)。"
+            : " e-Tax 用のファイルには、申告書第三表 (分離課税用) を入れます。") +
+          "「譲渡所得の内訳書【土地・建物用】」は入らないので、e-Tax で読み込んだ後に帳票を追加して、下の内訳を入れてください。",
+      );
+      if (separate.specials.length > 0) {
+        info.push(
+          "特別控除は、要件に当てはまる時だけ受けられます (このアプリは判定しません)。申告書に条文 " +
+            `(${separate.specials.map((s) => separateSpecialArticleText(s.kind)).join("・")}) を書き、決められた書類を付けます。` +
+            "要件と書類は、国税庁のタックスアンサーか税務署で確かめてください。",
+        );
+      }
+      const reduced = separate.parts.filter(
+        (p) => p.special === "s35" && p.term === "long" && heldOverTenYears(p.acquiredAt, p.disposedAt),
+      );
+      if (reduced.length > 0 && separateTaxResult.longTaxable > 0) {
+        info.push(
+          `「${[...new Set(reduced.map((p) => p.name))].join("・")}」は、10 年を超えて持っていた居住用財産です。税率が低くなる特例 ` +
+            "(6,000 万円までの部分が 10%。措法 31 条の 3) を受けられることがあります。この計算は 15% のままなので、" +
+            "受ける時は e-Tax の画面で申告書を直してください。",
+        );
+      }
+      if (netLoss > 0) {
+        info.push("事業などの赤字 (純損失) は、土地・建物の譲渡の益からは差し引けません (赤字は、繰り越すか繰り戻します)。");
+      }
+      if (lossCarryforward.some((l) => l.available > l.used)) {
+        info.push("前の年から繰り越した損失は、土地・建物の譲渡の益からは差し引けません。");
+      }
+    } else if (separate.parts.length > 0) {
+      info.push(
+        `土地・建物の譲渡 (${names}) は、` +
+          (separate.ignoredLoss > 0 ? `合わせて ${yen(separate.ignoredLoss)} の損でした。` : "益が出ませんでした。") +
+          "土地・建物の譲渡の損は、事業や給与などの所得からは差し引けず、翌年にも繰り越せません" +
+          " (住んでいた家を売った時の特例を除く。このアプリでは扱いません)。申告書には入れていません" +
+          " (売ったことを申告書に書いておく時は、e-Tax の画面で第三表と内訳書を足します)。",
       );
     }
   }
@@ -968,7 +1167,7 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
   }
   if (donationTotal > 0) {
     // 控除の計算に入る寄附金 = 寄附金の合計と、総所得金額等の 40% の少ない方
-    const cap = Math.floor((Math.max(0, incomeAfterCarryforward) * 40) / 100);
+    const cap = Math.floor((Math.max(0, incomeBaseForDeductions) * 40) / 100);
     const counted = Math.min(donationTotal, cap);
     const capped = counted < donationTotal;
     info.push(
@@ -977,7 +1176,7 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
         : `寄附金 ${yen(donationTotal)} は、寄附金控除になりませんでした` +
           (capped ? "。" : ` (${yen(DONATION_FLOOR)} を超えた分が控除になります)。`)) +
         (capped
-          ? `寄附金控除に入れられるのは、総所得金額等 (${yen(Math.max(0, incomeAfterCarryforward))}) の 40% までです` +
+          ? `寄附金控除に入れられるのは、総所得金額等 (${yen(Math.max(0, incomeBaseForDeductions))}) の 40% までです` +
             ` (寄附金 ${yen(donationTotal)} のうち ${yen(counted)})。`
           : "") +
         (furusatoTotal > 0
@@ -1026,12 +1225,15 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
     transfer,
     transferIncome,
     grossIncome,
+    separate,
+    separateTax: separateTaxResult,
     totalIncome,
     netLoss,
     lossCarryback,
     lossCarryforward,
     lossCarryforwardUsed,
     incomeAfterCarryforward,
+    incomeBaseForDeductions,
     basicDeduction,
     socialInsurance,
     lifeInsurance,
@@ -1048,6 +1250,7 @@ export function computeIncomeTaxReturn(input: IncomeTaxReturnInput): IncomeTaxRe
     donationDeduction,
     deductionTotal,
     taxableIncome,
+    generalIncomeTax,
     incomeTax,
     housingLoanCreditInput,
     housingLoanCredit,
@@ -1079,6 +1282,9 @@ export function taxReturnColumns(input: IncomeTaxReturnInput, r: IncomeTaxReturn
     total_income: r.totalIncome,
     transfer_income: r.transferIncome,
     transfer_detail: r.transfer ? JSON.stringify(r.transfer) : null,
+    // 土地・建物の譲渡 (分離課税): 利用者の選択 (特別控除・所在地) と計算結果。手放した土地・建物が無い年は null
+    separate_detail: separateDetailJson(input, r),
+    separate_tax: r.separateTax?.tax ?? 0,
     net_loss: r.netLoss,
     loss_carryback: r.lossCarryback,
     loss_carryforward_used: r.lossCarryforwardUsed,
@@ -1110,6 +1316,20 @@ export function taxReturnColumns(input: IncomeTaxReturnInput, r: IncomeTaxReturn
     extra_withholding: int(input.extraWithholding),
     tax_due: r.taxDue,
   };
+}
+
+/** tax_returns.separate_detail に保存する JSON。手放した土地・建物が無く、選択も無い年は null */
+function separateDetailJson(input: IncomeTaxReturnInput, r: IncomeTaxReturnResult): string | null {
+  // 選択は、この年に手放した資産の分だけを残す (台帳で取り消した資産の選択を持ち越さない)
+  const ids = new Set((input.separateTransfers ?? []).map((p) => p.id));
+  const choices: SeparateTransferChoices = {};
+  for (const [id, c] of Object.entries(input.separateChoices ?? {})) {
+    const location = (c.location ?? "").trim();
+    if (!ids.has(id) || (!c.special && !location)) continue;
+    choices[id] = { ...(c.special ? { special: c.special } : {}), ...(location ? { location } : {}) };
+  }
+  if (!r.separate && Object.keys(choices).length === 0) return null;
+  return JSON.stringify({ choices, result: r.separate, tax: r.separateTax } satisfies SeparateDetail);
 }
 
 /** tax_returns.deduction_detail (家族と寄附金) を読む。壊れた値・古い行は空 */

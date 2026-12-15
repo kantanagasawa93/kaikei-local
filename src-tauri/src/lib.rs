@@ -1366,6 +1366,12 @@ fn sql_migrations() -> Vec<Migration> {
             sql: migrations::SCHEMA_V21_SQL,
             kind: MigrationKind::Up,
         },
+        Migration {
+            version: 22,
+            description: "separate_transfer_tax",
+            sql: migrations::SCHEMA_V22_SQL,
+            kind: MigrationKind::Up,
+        },
     ]
 }
 

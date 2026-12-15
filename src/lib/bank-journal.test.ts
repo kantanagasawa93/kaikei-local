@@ -1,6 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { installTestDb, type TestDb } from "@/test-stubs/test-db";
 import {
+  countUnrecordedStatementRows,
+  deleteStatementRows,
+  deleteUnrecordedStatementRows,
+  peekStatementDelete,
+  undoStatementDelete,
   BankTxAlreadyHandledError,
   createRuleFromChoice,
   fallbackJournalChoice,
@@ -236,6 +241,125 @@ describe("明細の取り込み・仕訳化 (DB)", () => {
     expect(await loadStatementImports("bank")).toMatchObject([{ id: importId, row_count: 2, added_count: 1, remaining: 1 }]);
     await undoStatementImport(importId!);
     expect(txRows().map((r) => r.id)).toEqual(["old"]);
+  });
+
+  it("明細を 1 件ずつ消す: まだ何もしていない明細だけ。「削除を取り消す」で、同じ id・状態・取り込みの記録のまま戻る", async () => {
+    const { importId } = await importBankTransactions("bank", [
+      parsed("2025-04-01", "コンビニ", 500),
+      parsed("2025-04-02", "電車", 1_100, { suggested_account_name: "旅費交通費" }),
+      parsed("2025-04-03", "家事の買い物", 2_000),
+    ]);
+    t.raw.exec("UPDATE bank_transactions SET status = 'ignored' WHERE description = '家事の買い物'");
+    const before = txRows();
+    const train = before.find((r) => r.description === "電車")!;
+    const journalId = await journalizeBankTransaction(train, { account_type: "bank" });
+    const excluded = before.find((r) => r.description === "家事の買い物")!;
+
+    // 仕訳にした明細は消さない
+    expect(await deleteStatementRows([train.id])).toEqual({ removed: 0, kept: 1 });
+    expect(await peekStatementDelete()).toBeNull();
+
+    expect(await deleteStatementRows([excluded.id])).toEqual({ removed: 1, kept: 0 });
+    expect(txRows().map((r) => r.description)).toEqual(["コンビニ", "電車"]);
+    expect(await peekStatementDelete()).toEqual({ count: 1, bankAccountIds: ["bank"], older: 0 });
+    // 取り込みの記録は残る (ほかの明細がある)
+    expect(await loadStatementImports("bank")).toMatchObject([{ id: importId, remaining: 2, handled: 1 }]);
+
+    expect(await undoStatementDelete()).toEqual({ restored: 1, skipped: 0 });
+    expect(txRows()).toEqual(
+      before.map((r) => (r.id === train.id ? { ...r, status: "matched", journal_id: journalId } : r)),
+    );
+    expect(await peekStatementDelete()).toBeNull();
+    expect(await undoStatementDelete()).toBeNull();
+  });
+
+  it("取り込みで入った明細が 1 件も残らなくなったら、取り込みの記録も消す。取り消すと、記録ごと戻る", async () => {
+    const { importId } = await importBankTransactions(
+      "card",
+      [parsed("2025-04-01", "架空の文具店", 500), parsed("2025-04-02", "架空の本屋", 1_100)],
+      { fileName: "card-2025-04.csv", statementTotal: 1_600, paymentDate: "2025-05-27" },
+    );
+    const before = txRows();
+    const record = t.all("SELECT * FROM bank_statement_imports");
+    expect(await deleteStatementRows([before[0].id])).toEqual({ removed: 1, kept: 0 });
+    expect(t.scalar("SELECT COUNT(*) FROM bank_statement_imports")).toBe(1);
+    expect(await deleteStatementRows([before[1].id])).toEqual({ removed: 1, kept: 0 });
+    expect(t.scalar("SELECT COUNT(*) FROM bank_statement_imports")).toBe(0);
+    expect(await peekStatementDelete()).toMatchObject({ count: 1, older: 1 });
+
+    // 新しい方から 1 回ずつ戻す
+    expect(await undoStatementDelete()).toEqual({ restored: 1, skipped: 0 });
+    expect(t.all("SELECT * FROM bank_statement_imports")).toEqual(record);
+    expect(txRows()).toEqual([before[1]]);
+    expect(await undoStatementDelete()).toEqual({ restored: 1, skipped: 0 });
+    expect(txRows()).toEqual(before);
+    expect(await loadStatementImports("card")).toMatchObject([{ id: importId, remaining: 2, statement_total: 1_600 }]);
+  });
+
+  it("取り込みの取り消しも、「削除を取り消す」で戻せる", async () => {
+    const { importId } = await importBankTransactions("bank", [parsed("2025-04-01", "コンビニ", 500), parsed("2025-04-02", "電車", 300)]);
+    const before = txRows();
+    expect(await undoStatementImport(importId!)).toEqual({ removed: 2, kept: 0 });
+    expect(txRows()).toEqual([]);
+    expect(await undoStatementDelete()).toEqual({ restored: 2, skipped: 0 });
+    expect(txRows()).toEqual(before);
+    expect((await loadStatementImports("bank")).map((m) => m.id)).toEqual([importId]);
+  });
+
+  it("消した後で同じ CSV を取り込み直してあれば、取り消しても二重にしない。前からある同じ内容の明細は、別の明細として戻す", async () => {
+    const csv = [parsed("2025-04-01", "コンビニ", 500), parsed("2025-04-01", "コンビニ", 500), parsed("2025-04-02", "電車", 300)];
+    await importBankTransactions("bank", csv);
+    const before = txRows();
+    const [twinA] = before.filter((r) => r.description === "コンビニ");
+    const train = before.find((r) => r.description === "電車")!;
+
+    // 同じ日・同じ摘要・同じ金額の 2 件のうち 1 件を消して戻す → 2 件に戻る (残っていた方と同じ、とは数えない)
+    await deleteStatementRows([twinA.id]);
+    expect(txRows()).toHaveLength(2);
+    expect(await undoStatementDelete()).toEqual({ restored: 1, skipped: 0 });
+    const byId = (rows: BankTransaction[]) => [...rows].sort((a, b) => a.id.localeCompare(b.id));
+    expect(byId(txRows())).toEqual(byId(before));
+
+    // 消した後で、同じ CSV を取り込み直した (消した 2 件が、新しい id で入る)
+    await deleteStatementRows([twinA.id, train.id]);
+    expect(await importBankTransactions("bank", csv)).toMatchObject({ added: 2, skipped: 1 });
+    t.raw.exec(
+      `UPDATE bank_transactions SET created_at = '2099-01-01 00:00:00' WHERE id NOT IN (${before.map((r) => `'${r.id}'`).join(",")})`,
+    );
+    expect(await undoStatementDelete()).toEqual({ restored: 0, skipped: 2 });
+    expect(txRows()).toHaveLength(3);
+  });
+
+  it("取り込みの記録が無い明細 (前の版で取り込んだもの) を、まとめて消す。仕訳にした明細と、記録のある明細は残す", async () => {
+    t.raw.exec(
+      `INSERT INTO bank_transactions (id, bank_account_id, date, description, amount, is_income, status, category) VALUES
+         ('old-1', 'bank', '2025-01-05', '前からある明細', 800, 0, 'unmatched', NULL),
+         ('old-2', 'bank', '2025-01-06', '除外した明細', 900, 0, 'ignored', NULL),
+         ('old-3', 'bank', '2025-01-07', '電車', 1100, 0, 'unmatched', '旅費交通費'),
+         ('old-card', 'card', '2025-01-08', 'ほかの口座の明細', 700, 0, 'unmatched', NULL)`,
+    );
+    await importBankTransactions("bank", [parsed("2025-02-01", "記録のある明細", 500)]);
+    const old3 = txRows().find((r) => r.id === "old-3")!;
+    await journalizeBankTransaction(old3, { account_type: "bank" });
+    const before = txRows();
+
+    expect(await countUnrecordedStatementRows("bank")).toEqual({ total: 3, removable: 2 });
+    expect(await countUnrecordedStatementRows("card")).toEqual({ total: 1, removable: 1 });
+    expect(await deleteUnrecordedStatementRows("bank")).toEqual({ removed: 2, kept: 1 });
+    expect(txRows().map((r) => r.description).sort()).toEqual(["ほかの口座の明細", "記録のある明細", "電車"].sort());
+    expect(await countUnrecordedStatementRows("bank")).toEqual({ total: 1, removable: 0 });
+    expect(await deleteUnrecordedStatementRows("bank")).toEqual({ removed: 0, kept: 1 });
+
+    expect(await undoStatementDelete()).toEqual({ restored: 2, skipped: 0 });
+    expect(txRows()).toEqual(before);
+  });
+
+  it("口座ごと削除した後は、消した明細を戻さない (履歴からは外す)", async () => {
+    await importBankTransactions("card", [parsed("2025-04-01", "架空の文具店", 500)]);
+    await deleteStatementRows(txRows().map((r) => r.id));
+    t.raw.exec("DELETE FROM bank_accounts WHERE id = 'card'");
+    expect(await undoStatementDelete()).toEqual({ restored: 0, skipped: 1 });
+    expect(await peekStatementDelete()).toBeNull();
   });
 
   it("出金: 経費 / 普通預金。消費税は税区分に従う", async () => {
